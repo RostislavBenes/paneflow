@@ -56,6 +56,7 @@ pub struct DisplayTerminal {
     pub(crate) row_iterator: OwnedHandle<sys::GhosttyRenderStateRowIterator>,
     pub(crate) gesture: Option<crate::selection_gesture::GestureHandle>,
     pub(crate) client_hands: crate::client_pointer::ClientHands,
+    pub(crate) last_output_start: Option<crate::client_pointer::TrackedCell>,
     pub(crate) search: Option<crate::native_search::NativeSearch>,
     pub(crate) terminal: OwnedHandle<sys::GhosttyTerminal>,
     pub(crate) snapshot_cache: SnapshotCache,
@@ -261,6 +262,7 @@ impl DisplayTerminal {
             );
         }
         self.callbacks.push(BackendEvent::Reset);
+        self.last_output_start = None;
         self.clipboard_watch = crate::clipboard_watch::ClipboardWatch::default();
         self.history_clear_pending = false;
         self.invalidate_search_rail();

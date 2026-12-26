@@ -137,6 +137,7 @@ impl DisplayTerminal {
             mouse_encoder_modes: None,
             mouse_encoder_size: None,
             gesture: None,
+            last_output_start: None,
             client_hands: crate::client_pointer::ClientHands::default(),
             search: None,
             terminal,
