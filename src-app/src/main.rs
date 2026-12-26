@@ -357,6 +357,7 @@ struct PaneFlowApp {
     tab_menu_open: Option<TabContextMenu>,
     detached_menu: Option<crate::app::sidebar::detached::DetachedMenu>,
     pane_menu_open: Option<PaneContextMenu>,
+    terminal_menu_open: Option<TerminalContextMenu>,
     pane_buttons_menu_open: Option<PaneButtonsMenu>,
     pending_pane_focus: Option<Entity<PaneGroup>>,
     user_moved_focus: bool,

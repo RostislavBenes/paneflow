@@ -2275,6 +2275,7 @@ every modal answers Enter and Escape.
 | Command palette | `secondary-shift-p` |
 | Open a project file | `secondary-p`, outside a terminal and a text field |
 | Insert a path at the terminal cursor | `secondary-shift-i` |
+| Copy the output of the last command | `secondary-shift-o` |
 | Settings | `secondary-,` |
 
 ### 6.2 Pointer

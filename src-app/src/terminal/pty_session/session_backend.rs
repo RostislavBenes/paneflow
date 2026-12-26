@@ -214,6 +214,18 @@ impl TerminalSessionBackend {
         self.ghostty.select_all_text()
     }
 
+    pub(crate) fn select_last_output(&self) -> SelectionCopy {
+        self.ghostty.select_last_output()
+    }
+
+    pub(crate) fn output_at(&self, point: Point, seen: SeenCell) -> SelectionCopy {
+        self.ghostty.output_at(point, seen)
+    }
+
+    pub(crate) fn select_output_at(&self, point: Point, seen: SeenCell, text: Arc<str>) {
+        self.ghostty.select_output_at(point, seen, text);
+    }
+
     pub(crate) fn selection_for_copy(&self) -> SelectionCopy {
         self.ghostty.selection_for_copy()
     }

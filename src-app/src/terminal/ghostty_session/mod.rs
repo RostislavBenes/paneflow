@@ -26,7 +26,7 @@ use paneflow_host::{HostClient, HostClientError, InputOrigin};
 
 use super::clipboard_gate::ClipboardGate;
 use super::host_link::{CheckpointPayload, HostAttachment, HostLinkEnd, HostLinkState};
-use super::marks::{CommandMark, Osc133Scanner, RawMark, SharedMarkRing};
+use super::marks::{CommandMark, MarkKind, Osc133Scanner, RawMark, SharedMarkRing};
 use super::pty_session::SelectionCopy;
 use super::scroll_motion::ScrollRefusal;
 use super::service_detector::ServiceOutputTail;
@@ -916,6 +916,21 @@ impl GhosttySession {
             .flatten()
     }
 
+    pub(super) fn select_last_output(&self) -> SelectionCopy {
+        output_copy(self.request_within(WHOLE_BUFFER_TIMEOUT, RuntimeMessage::SelectLastOutput))
+    }
+
+    pub(super) fn output_at(&self, point: Point, seen: ghostty::SeenCell) -> SelectionCopy {
+        output_copy(self.request(|reply| RuntimeMessage::OutputAt { point, seen, reply }))
+    }
+
+    pub(super) fn select_output_at(&self, point: Point, seen: ghostty::SeenCell, text: Arc<str>) {
+        let _ = self
+            .inner
+            .mailbox
+            .try_send_control(RuntimeMessage::SelectOutputAt { point, seen, text });
+    }
+
     pub(super) fn bind_runtime(&self, runtime_id: Option<&'static str>) {
         let _ = self
             .inner
@@ -1317,6 +1332,23 @@ impl GhosttySession {
             .try_send_control(command(reply_tx))
             .ok()?;
         reply_rx.recv_timeout(timeout).ok()
+    }
+}
+
+fn output_copy(reply: Option<OutputReply>) -> SelectionCopy {
+    match reply {
+        Some(Ok(Some(text))) if !text.is_empty() => SelectionCopy::Text(text),
+        Some(Err(ghostty::GhosttyError::LimitExceeded { limit, .. })) => {
+            SelectionCopy::TooLarge { limit }
+        }
+        Some(Err(error)) => {
+            log::warn!(
+                target: "paneflow::terminal::ghostty",
+                "the command output could not be read: {error}"
+            );
+            SelectionCopy::Empty
+        }
+        Some(Ok(_)) | None => SelectionCopy::Empty,
     }
 }
 

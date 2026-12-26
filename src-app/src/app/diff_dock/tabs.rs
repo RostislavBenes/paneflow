@@ -139,7 +139,10 @@ impl PaneFlowApp {
             &terminal,
             |this, terminal, event: &TerminalEvent, cx| match event {
                 TerminalEvent::ChildExited => cx.notify(),
-                TerminalEvent::OpenCodePath { .. }
+                TerminalEvent::OpenContextMenu(_)
+                | TerminalEvent::SelectionCopied
+                | TerminalEvent::Notice(_)
+                | TerminalEvent::OpenCodePath { .. }
                 | TerminalEvent::PickCodePath { .. }
                 | TerminalEvent::TreeFileDropped { .. } => {
                     this.handle_terminal_event(terminal, event, cx);

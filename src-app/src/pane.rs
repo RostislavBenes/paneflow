@@ -199,6 +199,7 @@ fn redraw_group_on_change(
         TerminalEvent::CwdChanged(_)
         | TerminalEvent::ServiceDetected(_)
         | TerminalEvent::SelectionCopied
+        | TerminalEvent::OpenContextMenu(_)
         | TerminalEvent::Notice(_)
         | TerminalEvent::NoticeOver(_)
         | TerminalEvent::OpenMarkdownPath(_)

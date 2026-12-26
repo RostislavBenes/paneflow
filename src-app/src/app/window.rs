@@ -162,6 +162,12 @@ pub(crate) struct PaneContextMenu {
     pub(crate) position: Point<Pixels>,
 }
 
+#[derive(Clone)]
+pub(crate) struct TerminalContextMenu {
+    pub(crate) terminal: gpui::WeakEntity<crate::terminal::TerminalView>,
+    pub(crate) request: crate::terminal::TerminalMenuRequest,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct FocusReturn(Option<gpui::WeakFocusHandle>);
 

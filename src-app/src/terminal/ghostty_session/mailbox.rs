@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) type OutputReply = ghostty::Result<Option<String>>;
+
 pub(super) enum RuntimeMessage {
     Output(Vec<u8>),
     Eof,
@@ -55,8 +57,19 @@ pub(super) enum RuntimeMessage {
         offset: usize,
         reply: SyncSender<Result<ghostty::RowWindow, String>>,
     },
-    SelectionText(SyncSender<Result<Option<String>, ghostty::GhosttyError>>),
+    SelectionText(SyncSender<OutputReply>),
     SelectAll(SyncSender<Result<Option<String>, String>>),
+    SelectLastOutput(SyncSender<OutputReply>),
+    OutputAt {
+        point: Point,
+        seen: ghostty::SeenCell,
+        reply: SyncSender<OutputReply>,
+    },
+    SelectOutputAt {
+        point: Point,
+        seen: ghostty::SeenCell,
+        text: Arc<str>,
+    },
     HyperlinkHover {
         point: Point,
         seen: ghostty::SeenCell,

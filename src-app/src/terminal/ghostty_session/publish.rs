@@ -42,6 +42,14 @@ pub(super) fn feed_recording_marks(
             .feed(&rest[..consumed])
             .map_err(|error| format!("Ghostty VT feed failed: {error}"))?;
         if let Some(mark) = mark {
+            if mark.kind == MarkKind::Output
+                && let Err(error) = terminal.mark_output_start()
+            {
+                log::warn!(
+                    target: "paneflow::terminal::ghostty",
+                    "the start of a command output could not be kept: {error}"
+                );
+            }
             record_command_mark(inner, terminal, mark);
             emitted = true;
         }
