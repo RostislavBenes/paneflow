@@ -9,7 +9,7 @@ use gpui::{
 use crate::app::files_tree;
 use crate::app::menu_icons as icon;
 use crate::pane::PaneSurface;
-use crate::terminal::MenuOutput;
+use crate::terminal::MenuCopy;
 use crate::ui_primitives::action_menu::{ActionMenu, MenuHandlers, MenuItem};
 use crate::{
     PaneContextMenu, PaneFlowApp, TabContextMenu, TabKey, TerminalContextMenu, WorkspaceContextMenu,
@@ -118,7 +118,7 @@ pub(crate) enum PaneMenuAction {
 #[derive(Clone)]
 pub(crate) enum TerminalMenuAction {
     Copy,
-    CopyOutput(MenuOutput),
+    CopyCommand(MenuCopy),
     Paste,
 }
 
@@ -803,20 +803,38 @@ impl PaneFlowApp {
                 .shortcut(shortcut("terminal_copy"))
                 .mnemonic('c')
         });
-        let copy_output = match &menu.request.output {
-            MenuOutput::None => MenuItem::disabled("Copy Output"),
-            output => MenuItem::new(
-                "Copy Output",
-                TerminalMenuAction::CopyOutput(output.clone()),
-            ),
+        let part = |label: &'static str, copy: &MenuCopy, action: &str| {
+            match copy {
+                MenuCopy::None => MenuItem::disabled(label),
+                copy => MenuItem::new(label, TerminalMenuAction::CopyCommand(copy.clone())),
+            }
+            .shortcut(shortcut(action))
         };
+        let request = &menu.request;
         ActionMenu::new()
             .items(copy)
             .item(
-                copy_output
-                    .shortcut(shortcut("terminal_copy_last_output"))
+                part(
+                    "Copy Command",
+                    &request.command,
+                    "terminal_copy_last_command",
+                )
+                .describe("Copy the command under the pointer")
+                .mnemonic('m'),
+            )
+            .item(
+                part("Copy Output", &request.output, "terminal_copy_last_output")
                     .describe("Copy the output of the command under the pointer")
                     .mnemonic('o'),
+            )
+            .item(
+                part(
+                    "Copy Command and Output",
+                    &request.command_and_output,
+                    "terminal_copy_last_command_and_output",
+                )
+                .describe("Copy the command under the pointer and its output")
+                .mnemonic('a'),
             )
             .item(
                 MenuItem::new("Paste", TerminalMenuAction::Paste)
@@ -837,8 +855,8 @@ impl PaneFlowApp {
             gpui::Focusable::focus_handle(view, cx).focus(window, cx);
             match action {
                 TerminalMenuAction::Copy => view.handle_copy(window, cx),
-                TerminalMenuAction::CopyOutput(output) => {
-                    view.copy_clicked_output(output.clone(), cx);
+                TerminalMenuAction::CopyCommand(copy) => {
+                    view.copy_clicked_command(copy.clone(), cx);
                 }
                 TerminalMenuAction::Paste => view.handle_paste(window, cx),
             }

@@ -2,18 +2,263 @@ use paneflow_libghostty_sys as sys;
 
 use crate::engine::DisplayTerminal;
 use crate::handles::check;
+use crate::navigation::MAX_SELECTION_BYTES;
+use crate::screen_format::{CellContent, PromptRow, cell_content, prompt_row, row_flag};
 use crate::selection::empty_selection;
 use crate::snapshot_ffi::{TerminalCursorAtPrompt, TerminalCursorY, TerminalRows, terminal_get};
 use crate::{GhosttyError, Point, Result, SelectionRange};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandPart {
+    Command,
+    Output,
+    CommandAndOutput,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommandOutput {
+pub struct CommandText {
     pub range: SelectionRange,
     pub text: String,
 }
 
+const RIGHT_PROMPT_GAP: usize = 2;
+const RIGHT_PROMPT_MARGIN: usize = 2;
+
+struct PromptRows {
+    first: i32,
+    last: i32,
+}
+
 impl DisplayTerminal {
-    pub fn output_at(&self, line: i32) -> Result<Option<CommandOutput>> {
+    pub fn command_part_at(&self, line: i32, part: CommandPart) -> Result<Option<CommandText>> {
+        if part == CommandPart::Output {
+            return self.output_at(line);
+        }
+        if self.shows_alternate_screen()? {
+            return Ok(None);
+        }
+        let Some(command) = self.command_at(line)? else {
+            return Ok(None);
+        };
+        self.with_output(command, part)
+    }
+
+    pub fn last_command_part(&self, part: CommandPart) -> Result<Option<CommandText>> {
+        if part == CommandPart::Output {
+            return self.last_output();
+        }
+        if self.shows_alternate_screen()? {
+            return Ok(None);
+        }
+        let Some(command) = self.last_command()? else {
+            return Ok(None);
+        };
+        self.with_output(command, part)
+    }
+
+    fn with_output(
+        &self,
+        (rows, command): (PromptRows, CommandText),
+        part: CommandPart,
+    ) -> Result<Option<CommandText>> {
+        if part != CommandPart::CommandAndOutput {
+            return Ok(Some(command));
+        }
+        let below = rows.last + 1;
+        let output = if below < self.screen_rows()? && self.prompt_row(below)? == PromptRow::None {
+            self.derive_output(below)?
+        } else {
+            None
+        };
+        let Some(output) = output else {
+            return Ok(Some(command));
+        };
+        let output = self.read_output(&output)?;
+        if output.text.is_empty() {
+            return Ok(Some(command));
+        }
+        let text = format!("{}\n{}", command.text, output.text);
+        if text.len() > MAX_SELECTION_BYTES {
+            return Err(too_large());
+        }
+        Ok(Some(CommandText {
+            range: SelectionRange {
+                end: output.range.end,
+                ..command.range
+            },
+            text,
+        }))
+    }
+
+    fn command_at(&self, line: i32) -> Result<Option<(PromptRows, CommandText)>> {
+        let on_prompt = self.prompt_row(line)? != PromptRow::None;
+        if !on_prompt {
+            let Some(output) = self.derive_output(line)? else {
+                return Ok(None);
+            };
+            let range = self.selection_range_of(&output)?;
+            if line < range.start.line || line > range.end.line {
+                return Ok(None);
+            }
+            if self.last_output_start_line()?.is_some_and(|start| line >= start) {
+                return self.last_command();
+            }
+        }
+        let Some(rows) = self.prompt_rows_at_or_above(line)? else {
+            return Ok(None);
+        };
+        if self.current_prompt_line()?.is_some_and(|current| rows.first >= current) {
+            return Ok(None);
+        }
+        Ok(self.typed_in(&rows)?.map(|command| (rows, command)))
+    }
+
+    fn last_command(&self) -> Result<Option<(PromptRows, CommandText)>> {
+        let oldest = self.oldest_line()?;
+        if let Some(started) = &self.last_output_start {
+            let Some(start) = started.now()? else {
+                return Ok(None);
+            };
+            let above = self.point_from_grid_ref(&start)?.line - 1;
+            if self.screen_was_cleared(above + 1)?
+                || above < oldest
+                || self.prompt_row(above)? == PromptRow::None
+            {
+                return Ok(None);
+            }
+            let Some(rows) = self.prompt_rows_at_or_above(above)? else {
+                return Ok(None);
+            };
+            return Ok(self.typed_in(&rows)?.map(|command| (rows, command)));
+        }
+        let mut line = match self.current_prompt_line()? {
+            Some(prompt) => prompt - 1,
+            None => self.cursor_line()?,
+        };
+        while line >= oldest {
+            let Some(rows) = self.prompt_rows_at_or_above(line)? else {
+                return Ok(None);
+            };
+            line = rows.first - 1;
+            if let Some(command) = self.typed_in(&rows)? {
+                return Ok(Some((rows, command)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn prompt_rows_at_or_above(&self, line: i32) -> Result<Option<PromptRows>> {
+        let oldest = self.oldest_line()?;
+        let mut last = line;
+        while self.prompt_row(last)? == PromptRow::None {
+            if last == oldest {
+                return Ok(None);
+            }
+            last -= 1;
+        }
+        let mut first = last;
+        while self.prompt_row(first)? != PromptRow::Start {
+            if first == oldest {
+                return Ok(None);
+            }
+            first -= 1;
+        }
+        let rows = self.screen_rows()?;
+        while last + 1 < rows && self.prompt_row(last + 1)? == PromptRow::Continuation {
+            last += 1;
+        }
+        Ok(Some(PromptRows { first, last }))
+    }
+
+    fn typed_in(&self, rows: &PromptRows) -> Result<Option<CommandText>> {
+        let mut text = String::new();
+        let mut range: Option<SelectionRange> = None;
+        let mut line = rows.first;
+        while line <= rows.last {
+            let unmarked = self.is_unmarked(line)?;
+            let mut typed = self.typed_columns(line)?;
+            let mut end = line;
+            while end < rows.last && self.row_wraps(end)? {
+                end += 1;
+                if let Some((first, last)) = self.typed_columns(end)? {
+                    let start = typed.map_or(first, |(start, _)| start);
+                    typed = Some((start, last));
+                }
+            }
+            line = end + 1;
+            let part = match typed {
+                Some((start, end)) => SelectionRange {
+                    start,
+                    end,
+                    rectangle: false,
+                },
+                None if range.is_some() => {
+                    text.push('\n');
+                    continue;
+                }
+                None => continue,
+            };
+            if range.is_some() {
+                text.push('\n');
+            }
+            let typed = self.bounded_text_of(&sys::GhosttySelection {
+                start: self.grid_ref(part.start)?,
+                end: self.grid_ref(part.end)?,
+                rectangle: false,
+            })?;
+            text.push_str(if unmarked {
+                without_drawn_prompt(&typed)
+            } else {
+                &typed
+            });
+            if text.len() > MAX_SELECTION_BYTES {
+                return Err(too_large());
+            }
+            range = Some(SelectionRange {
+                start: range.map_or(part.start, |range| range.start),
+                ..part
+            });
+        }
+        let text = without_padding(&text);
+        Ok(range
+            .filter(|_| !text.is_empty())
+            .map(|range| CommandText {
+                range,
+                text,
+            }))
+    }
+
+    fn typed_columns(&self, line: i32) -> Result<Option<(Point, Point)>> {
+        let columns = self.grid_geometry()?.cols;
+        let mut typed: Option<(usize, usize)> = None;
+        let mut before_gap = None;
+        let mut last_written = None;
+        for column in 0..columns {
+            let content = cell_content(&self.grid_ref(Point::new(line, column))?)?;
+            match content {
+                CellContent::Prompt => {
+                    typed = None;
+                    before_gap = None;
+                }
+                CellContent::Typed => {
+                    if last_written.is_some_and(|last| column - last > RIGHT_PROMPT_GAP) {
+                        before_gap = Some(typed);
+                    }
+                    typed = Some((typed.map_or(column, |(first, _)| first), column));
+                }
+                CellContent::Other => continue,
+            }
+            last_written = Some(column);
+        }
+        if let (Some(left), Some((_, last))) = (before_gap, typed)
+            && last + RIGHT_PROMPT_MARGIN >= columns
+        {
+            typed = left;
+        }
+        Ok(typed.map(|(first, last)| (Point::new(line, first), Point::new(line, last))))
+    }
+
+    fn output_at(&self, line: i32) -> Result<Option<CommandText>> {
         let Some(output) = self.derive_output(line)? else {
             return Ok(None);
         };
@@ -24,7 +269,7 @@ impl DisplayTerminal {
         self.read_output(&output).map(Some)
     }
 
-    pub fn last_output(&self) -> Result<Option<CommandOutput>> {
+    fn last_output(&self) -> Result<Option<CommandText>> {
         if self.shows_alternate_screen()? {
             return Ok(None);
         }
@@ -39,7 +284,7 @@ impl DisplayTerminal {
     pub fn mark_output_start(&mut self) -> Result<()> {
         self.last_output_start = None;
         if !self.shows_alternate_screen()? {
-            let cursor = i32::from(terminal_get::<TerminalCursorY>(self.terminal.raw())?);
+            let cursor = self.cursor_line()?;
             self.last_output_start = Some(self.track(Point::new(cursor, 0))?);
         }
         Ok(())
@@ -51,19 +296,65 @@ impl DisplayTerminal {
         let Some(start) = &self.last_output_start else {
             return match prompt {
                 Some(prompt) => Ok((prompt > oldest).then(|| prompt - 1)),
-                None => {
-                    let rows = terminal_get::<TerminalRows>(self.terminal.raw())?;
-                    Ok(Some(i32::from(rows) - 1))
-                }
+                None => Ok(Some(self.screen_rows()? - 1)),
             };
         };
         let start = match start.now()? {
             Some(start) => self.point_from_grid_ref(&start)?.line,
             None => oldest,
         };
-        let cursor = i32::from(terminal_get::<TerminalCursorY>(self.terminal.raw())?);
-        let screen_was_cleared = start > prompt.unwrap_or(cursor);
-        Ok(Some(if screen_was_cleared { 0 } else { start }))
+        Ok(Some(if self.screen_was_cleared(start)? {
+            0
+        } else {
+            start
+        }))
+    }
+
+    fn last_output_start_line(&self) -> Result<Option<i32>> {
+        let Some(started) = &self.last_output_start else {
+            return Ok(None);
+        };
+        started
+            .now()?
+            .map(|start| Ok(self.point_from_grid_ref(&start)?.line))
+            .transpose()
+    }
+
+    fn screen_was_cleared(&self, last_output_start: i32) -> Result<bool> {
+        let bottom = match self.current_prompt_line()? {
+            Some(prompt) => prompt,
+            None => self.cursor_line()?,
+        };
+        Ok(last_output_start > bottom)
+    }
+
+    fn cursor_line(&self) -> Result<i32> {
+        terminal_get::<TerminalCursorY>(self.terminal.raw()).map(i32::from)
+    }
+
+    fn screen_rows(&self) -> Result<i32> {
+        terminal_get::<TerminalRows>(self.terminal.raw()).map(i32::from)
+    }
+
+    fn prompt_row(&self, line: i32) -> Result<PromptRow> {
+        let start = self.grid_ref(Point::new(line, 0))?;
+        Ok(match prompt_row(&start)? {
+            PromptRow::None if cell_content(&start)? == CellContent::Typed => {
+                PromptRow::Continuation
+            }
+            row => row,
+        })
+    }
+
+    fn is_unmarked(&self, line: i32) -> Result<bool> {
+        prompt_row(&self.grid_ref(Point::new(line, 0))?).map(|row| row == PromptRow::None)
+    }
+
+    fn row_wraps(&self, line: i32) -> Result<bool> {
+        row_flag(
+            &self.grid_ref(Point::new(line, 0))?,
+            sys::GhosttyRowData_GHOSTTY_ROW_DATA_WRAP,
+        )
     }
 
     fn current_prompt_line(&self) -> Result<Option<i32>> {
@@ -94,18 +385,40 @@ impl DisplayTerminal {
         Ok(Some(output))
     }
 
-    fn read_output(&self, output: &sys::GhosttySelection) -> Result<CommandOutput> {
-        Ok(CommandOutput {
+    fn read_output(&self, output: &sys::GhosttySelection) -> Result<CommandText> {
+        Ok(CommandText {
             range: self.selection_range_of(output)?,
             text: self.bounded_text_of(output)?,
         })
     }
 }
 
+fn without_drawn_prompt(line: &str) -> &str {
+    let (first, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let is_drawn = first == ">>" || (!first.is_empty() && first.chars().all(|c| !c.is_ascii()));
+    if is_drawn { rest } else { line }
+}
+
+fn without_padding(text: &str) -> String {
+    let padding = text.len() - text.trim_start_matches(' ').len();
+    let unpadded = |line: &str| {
+        let spaces = line.len() - line.trim_start_matches(' ').len();
+        line[spaces.min(padding)..].to_owned()
+    };
+    let lines: Vec<_> = text.lines().map(unpadded).collect();
+    lines.join("\n").trim().to_owned()
+}
+
+fn too_large() -> GhosttyError {
+    GhosttyError::LimitExceeded {
+        resource: "command text",
+        limit: MAX_SELECTION_BYTES,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::navigation::MAX_SELECTION_BYTES;
     use crate::{SnapshotDecoder, SnapshotRestore, TerminalAppearance, WindowSize};
 
     const PROMPT: &str = "\x1b]133;A;redraw=last\x07$ ";
@@ -140,14 +453,14 @@ mod tests {
 
         fn at(&self, line: i32) -> Option<String> {
             self.0
-                .output_at(line)
+                .command_part_at(line, CommandPart::Output)
                 .expect("output at a line")
                 .map(|output| output.text)
         }
 
         fn last(&self) -> Option<String> {
             self.0
-                .last_output()
+                .last_command_part(CommandPart::Output)
                 .expect("last output")
                 .map(|output| output.text)
         }
@@ -317,7 +630,10 @@ mod tests {
             .expect("room for the history");
         let line = format!("{}\r\n", "x".repeat(199));
         shell.run("big", &line.repeat(MAX_SELECTION_BYTES / 200 + 10));
-        for output in [shell.0.last_output(), shell.0.output_at(0)] {
+        for output in [
+            shell.0.last_command_part(CommandPart::Output),
+            shell.0.command_part_at(0, CommandPart::Output),
+        ] {
             assert!(
                 matches!(
                     output,
@@ -329,5 +645,176 @@ mod tests {
                 "{output:?}"
             );
         }
+    }
+
+    const INPUT: &str = "\x1b]133;B\x07";
+
+    fn command_and_both(shell: &Shell, line: i32) -> (Option<String>, Option<String>) {
+        let part = |part| {
+            shell
+                .0
+                .command_part_at(line, part)
+                .expect("a part of the command")
+                .map(|part| part.text)
+        };
+        (
+            part(CommandPart::Command),
+            part(CommandPart::CommandAndOutput),
+        )
+    }
+
+    fn last_command_and_both(shell: &Shell) -> (Option<String>, Option<String>) {
+        let part = |part| {
+            shell
+                .0
+                .last_command_part(part)
+                .expect("a part of the last command")
+                .map(|part| part.text)
+        };
+        (
+            part(CommandPart::Command),
+            part(CommandPart::CommandAndOutput),
+        )
+    }
+
+    fn typed(command: &str) -> String {
+        format!("{INPUT}{command}")
+    }
+
+    fn both(command: &str, both: &str) -> (Option<String>, Option<String>) {
+        (some(command), some(both))
+    }
+
+    #[test]
+    fn a_command_is_copied_without_its_prompt_from_its_line_or_its_output() {
+        let mut shell = Shell::new(30, 12);
+        shell.run(&typed("echo one"), "1a\r\n1b\r\n");
+        shell.run(&typed("cd x"), "");
+        shell.feed(&typed("half"));
+        for shell in [&shell, &shell.reopened()] {
+            for line in 0..=2 {
+                assert_eq!(
+                    command_and_both(shell, line),
+                    both("echo one", "echo one\n1a\n1b"),
+                    "line {line}"
+                );
+            }
+            assert_eq!(command_and_both(shell, 3), both("cd x", "cd x"));
+            assert_eq!(last_command_and_both(shell), both("cd x", "cd x"));
+            for line in [4, 5, 11] {
+                assert_eq!(command_and_both(shell, line), (None, None), "line {line}");
+            }
+        }
+        let range = shell
+            .0
+            .command_part_at(1, CommandPart::CommandAndOutput)
+            .expect("the command")
+            .expect("a command")
+            .range;
+        assert_eq!((range.start, range.end.line), (Point::new(0, 2), 2));
+    }
+
+    #[test]
+    fn a_command_over_several_lines_keeps_its_line_breaks_only() {
+        let mut shell = Shell::new(12, 14);
+        shell.feed("\r\n~/work\r\n$ ");
+        let next = "\r\n\x1b]133;P;k=s\x07> \x1b]133;B\x07";
+        shell.run(
+            &typed(&format!("for i in 1 2; do{next}  echo $i{next}done")),
+            "1\r\n2\r\n",
+        );
+        let command = "for i in 1 2; do\n  echo $i\ndone";
+        for shell in [&shell, &shell.reopened()] {
+            for line in 0..=7 {
+                assert_eq!(
+                    command_and_both(shell, line),
+                    both(command, &format!("{command}\n1\n2")),
+                    "line {line}"
+                );
+            }
+        }
+        shell.resize(40, 14);
+        assert_eq!(
+            last_command_and_both(&shell),
+            both(command, &format!("{command}\n1\n2"))
+        );
+    }
+
+    #[test]
+    fn powershell_lines_lose_the_continuation_prompt_it_draws_itself() {
+        for drawn in [">>", "\u{2219}"] {
+            let mut shell = Shell::new(24, 9);
+            shell.run(
+                &format!(
+                    "{INPUT}foreach ($i in 1) {{\x1b[2;1H{drawn} echo '>> $i'\x1b[3;1H{drawn}\x1b[4;1H{drawn} }}"
+                ),
+                "1\r\n",
+            );
+            let command = "foreach ($i in 1) {\necho '>> $i'\n\n}";
+            for line in 0..=4 {
+                assert_eq!(
+                    command_and_both(&shell, line),
+                    both(command, &format!("{command}\n1")),
+                    "line {line}"
+                );
+            }
+        }
+        let mut shell = Shell::new(24, 9);
+        shell.run(&format!("{INPUT}ls |\x1b[2;1Hsort -Unique"), "");
+        assert_eq!(last_command_and_both(&shell).0, some("ls |\nsort -Unique"));
+    }
+
+    #[test]
+    fn lines_a_shell_aligned_under_its_prompt_lose_the_same_padding() {
+        let mut shell = Shell::new(24, 9);
+        let command = "  for i in 1\r\n      echo $i\r\n  end";
+        shell.run(&typed(command), "1\r\n");
+        assert_eq!(
+            last_command_and_both(&shell).0,
+            some("for i in 1\n    echo $i\nend")
+        );
+    }
+
+    #[test]
+    fn a_right_prompt_is_no_part_of_the_command() {
+        let mut shell = Shell::new(30, 9);
+        let right = "\x1b[25G12:00\r\x1b[2C";
+        shell.run(&format!("{INPUT}{right}ls -l"), "a\r\n");
+        shell.feed(&format!("{INPUT}{right}\r\n{PROMPT}"));
+        shell.run(&format!("{INPUT}{right}echo a\x1b[4Cb"), "");
+        assert_eq!(command_and_both(&shell, 0), both("ls -l", "ls -l\na"));
+        assert_eq!(command_and_both(&shell, 2), (None, None));
+        assert_eq!(command_and_both(&shell, 3).0, some("echo a    b"));
+    }
+
+    #[test]
+    fn a_prompt_that_never_ends_gives_its_output_but_no_command() {
+        let mut shell = Shell::new(30, 6);
+        shell.run("ls", "a\r\n");
+        assert_eq!(command_and_both(&shell, 1), (None, None));
+        assert_eq!(last_command_and_both(&shell), (None, None));
+        assert_eq!(shell.at(1), some("a"));
+    }
+
+    #[test]
+    fn the_last_command_is_never_an_older_one() {
+        let mut shell = Shell::new(20, 5);
+        assert_eq!(last_command_and_both(&shell), (None, None));
+        shell.run(&typed("one"), "1a\r\n1b\r\n1c\r\n1d\r\n1e\r\n");
+        shell.feed(&format!("{INPUT}\r\n{PROMPT}{INPUT}\r\n{PROMPT}"));
+        assert_eq!(
+            last_command_and_both(&shell),
+            both("one", "one\n1a\n1b\n1c\n1d\n1e")
+        );
+        assert_eq!(
+            last_command_and_both(&shell.reopened()),
+            last_command_and_both(&shell)
+        );
+        shell.run(&typed("clear; ls"), "\x1b[H\x1b[2J\x1b[3Ja\r\nb\r\n");
+        assert_eq!(last_command_and_both(&shell), (None, None));
+        shell.start(&typed("vim"));
+        shell.feed("\x1b[?1049hfull");
+        assert_eq!(last_command_and_both(&shell), (None, None));
+        assert_eq!(command_and_both(&shell, 0), (None, None));
     }
 }

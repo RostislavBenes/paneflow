@@ -59,15 +59,20 @@ pub(super) enum RuntimeMessage {
     },
     SelectionText(SyncSender<OutputReply>),
     SelectAll(SyncSender<Result<Option<String>, String>>),
-    SelectLastOutput(SyncSender<OutputReply>),
-    OutputAt {
-        point: Point,
-        seen: ghostty::SeenCell,
+    SelectLastCommand {
+        part: ghostty::CommandPart,
         reply: SyncSender<OutputReply>,
     },
-    SelectOutputAt {
+    CommandAt {
         point: Point,
         seen: ghostty::SeenCell,
+        part: ghostty::CommandPart,
+        reply: SyncSender<OutputReply>,
+    },
+    SelectCommandAt {
+        point: Point,
+        seen: ghostty::SeenCell,
+        part: ghostty::CommandPart,
         text: Arc<str>,
     },
     HyperlinkHover {

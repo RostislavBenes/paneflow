@@ -10,7 +10,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent, TouchPhase, Window,
 };
 
-use paneflow_terminal_ghostty as ghostty;
+use paneflow_terminal_ghostty::{self as ghostty, CommandPart};
 
 use crate::app::diff_dock::code::spawn_blocking_then;
 use crate::terminal::types::{
@@ -86,18 +86,20 @@ fn multiline_paste_prompt(lines: usize) -> String {
 }
 
 pub(super) const NO_OUTPUT_NOTICE: &str = "The last command has no output to copy.";
+pub(super) const NO_COMMAND_NOTICE: &str = "There is no last command to copy.";
 
 #[derive(Clone)]
-pub(crate) struct ClickedOutput {
+pub(crate) struct ClickedCommand {
     point: Point,
     seen: ghostty::SeenCell,
+    part: CommandPart,
     text: Arc<str>,
 }
 
 #[derive(Clone)]
-pub(crate) enum MenuOutput {
+pub(crate) enum MenuCopy {
     None,
-    Text(ClickedOutput),
+    Text(ClickedCommand),
     TooLarge { limit: usize },
 }
 
@@ -105,7 +107,27 @@ pub(crate) enum MenuOutput {
 pub(crate) struct TerminalMenuRequest {
     pub(crate) position: gpui::Point<gpui::Pixels>,
     pub(crate) has_selection: bool,
-    pub(crate) output: MenuOutput,
+    pub(crate) command: MenuCopy,
+    pub(crate) output: MenuCopy,
+    pub(crate) command_and_output: MenuCopy,
+}
+
+fn menu_copy(
+    backend: &super::TerminalSessionBackend,
+    point: Point,
+    seen: &ghostty::SeenCell,
+    part: CommandPart,
+) -> MenuCopy {
+    match backend.command_at(point, seen.clone(), part) {
+        SelectionCopy::Empty => MenuCopy::None,
+        SelectionCopy::Text(text) => MenuCopy::Text(ClickedCommand {
+            point,
+            seen: seen.clone(),
+            part,
+            text: text.into(),
+        }),
+        SelectionCopy::TooLarge { limit } => MenuCopy::TooLarge { limit },
+    }
 }
 
 pub(super) fn selection_too_large_notice(limit: usize) -> String {
@@ -1261,6 +1283,19 @@ impl TerminalView {
         }
     }
 
+    pub(super) fn handle_left_release(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_pressed_here =
+            self.selecting || self.held_buttons.contains(&ReportedMouseButton::Left);
+        if was_pressed_here {
+            self.handle_mouse_up(event, window, cx);
+        }
+    }
+
     pub(super) fn handle_mouse_up(
         &mut self,
         event: &MouseUpEvent,
@@ -1431,28 +1466,27 @@ impl TerminalView {
         let backend = self.terminal.session_backend();
         cx.spawn(
             async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                let output = cx
+                let (command, output, command_and_output) = cx
                     .background_executor()
                     .spawn(async move {
-                        let Some(seen) = seen else {
-                            return MenuOutput::None;
+                        let copy = |part| match &seen {
+                            Some(seen) => menu_copy(&backend, point, seen, part),
+                            None => MenuCopy::None,
                         };
-                        match backend.output_at(point, seen.clone()) {
-                            SelectionCopy::Empty => MenuOutput::None,
-                            SelectionCopy::Text(text) => MenuOutput::Text(ClickedOutput {
-                                point,
-                                seen,
-                                text: text.into(),
-                            }),
-                            SelectionCopy::TooLarge { limit } => MenuOutput::TooLarge { limit },
-                        }
+                        (
+                            copy(CommandPart::Command),
+                            copy(CommandPart::Output),
+                            copy(CommandPart::CommandAndOutput),
+                        )
                     })
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     cx.emit(TerminalEvent::OpenContextMenu(TerminalMenuRequest {
                         position,
                         has_selection: view.terminal.session_backend().has_selection(),
+                        command,
                         output,
+                        command_and_output,
                     }));
                 });
             },
@@ -1460,34 +1494,48 @@ impl TerminalView {
         .detach();
     }
 
-    pub(crate) fn copy_clicked_output(&mut self, output: MenuOutput, cx: &mut Context<Self>) {
-        match output {
-            MenuOutput::None => {}
-            MenuOutput::Text(ClickedOutput { point, seen, text }) => {
-                self.terminal
-                    .session_backend()
-                    .select_output_at(point, seen, Arc::clone(&text));
-                self.output_copied(text.to_string(), cx);
+    pub(crate) fn copy_clicked_command(&mut self, copy: MenuCopy, cx: &mut Context<Self>) {
+        match copy {
+            MenuCopy::None => {}
+            MenuCopy::Text(ClickedCommand {
+                point,
+                seen,
+                part,
+                text,
+            }) => {
+                self.terminal.session_backend().select_command_at(
+                    point,
+                    seen,
+                    part,
+                    Arc::clone(&text),
+                );
+                self.command_copied(text.to_string(), cx);
             }
-            MenuOutput::TooLarge { limit } => {
+            MenuCopy::TooLarge { limit } => {
                 cx.emit(TerminalEvent::Notice(selection_too_large_notice(limit)));
             }
         }
     }
 
-    pub(super) fn copy_last_output(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn copy_last_command(&mut self, part: CommandPart, cx: &mut Context<Self>) {
         let backend = self.terminal.session_backend();
         cx.spawn(
             async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let copy = cx
                     .background_executor()
-                    .spawn(async move { backend.select_last_output() })
+                    .spawn(async move { backend.select_last_command(part) })
                     .await;
                 let _ = this.update(cx, |view, cx| match copy {
                     SelectionCopy::Empty => {
-                        cx.emit(TerminalEvent::Notice(NO_OUTPUT_NOTICE.to_owned()));
+                        let notice = match part {
+                            CommandPart::Output => NO_OUTPUT_NOTICE,
+                            CommandPart::Command | CommandPart::CommandAndOutput => {
+                                NO_COMMAND_NOTICE
+                            }
+                        };
+                        cx.emit(TerminalEvent::Notice(notice.to_owned()));
                     }
-                    SelectionCopy::Text(text) => view.output_copied(text, cx),
+                    SelectionCopy::Text(text) => view.command_copied(text, cx),
                     SelectionCopy::TooLarge { limit } => {
                         cx.emit(TerminalEvent::Notice(selection_too_large_notice(limit)));
                     }
@@ -1497,7 +1545,7 @@ impl TerminalView {
         .detach();
     }
 
-    fn output_copied(&mut self, text: String, cx: &mut Context<Self>) {
+    fn command_copied(&mut self, text: String, cx: &mut Context<Self>) {
         #[cfg(target_os = "linux")]
         cx.write_to_primary(ClipboardItem::new_string(text.clone()));
         crate::user_clipboard::copy(cx, ClipboardItem::new_string(text));

@@ -83,7 +83,7 @@ pub use client_pointer::{ClientPointer, PointerOutcome, SelectedText};
 #[cfg(ghostty_native)]
 pub use color::{PALETTE_LEN, PaletteMask, default_palette, generate_palette};
 #[cfg(ghostty_native)]
-pub use command_output::CommandOutput;
+pub use command_output::{CommandPart, CommandText};
 #[cfg(ghostty_native)]
 pub use engine::{FeedStop, HistoryClear, Reached};
 pub use error::{GhosttyError, Result};

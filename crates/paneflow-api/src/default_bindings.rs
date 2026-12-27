@@ -530,6 +530,9 @@ pub fn context_for(action: &str) -> Option<Option<&'static str>> {
         | crate::methods::config::ENTER_MODE
         | crate::methods::config::EXIT_MODE
         | crate::methods::config::EXIT_ALL_MODES => Some(None),
+        "terminal_copy_last_command" | "terminal_copy_last_command_and_output" => {
+            Some(Some("Terminal"))
+        }
         _ => DEFAULTS
             .iter()
             .chain(MACOS_PLATFORM_DEFAULTS)

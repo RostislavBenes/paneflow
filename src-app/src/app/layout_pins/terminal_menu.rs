@@ -3,20 +3,22 @@ use gpui::{ClipboardItem, TestAppContext, point, px};
 use super::Rig;
 use crate::app::diff_dock::DiffDockTab;
 use crate::app::sidebar::context_menu::TerminalMenuAction;
-use crate::terminal::{MenuOutput, TerminalEvent, TerminalMenuRequest};
+use crate::terminal::{MenuCopy, TerminalEvent, TerminalMenuRequest};
 
-fn open_menu(rig: &mut Rig<'_>, has_selection: bool, output: MenuOutput) {
+fn open_menu(rig: &mut Rig<'_>, has_selection: bool, output: MenuCopy) {
     let name = rig.names()[0].1.clone();
     let terminal = rig.terminal(&name);
     let request = menu_request(has_selection, output);
     rig.act(|app, _, cx| app.handle_terminal_event(terminal, &request, cx));
 }
 
-fn menu_request(has_selection: bool, output: MenuOutput) -> TerminalEvent {
+fn menu_request(has_selection: bool, output: MenuCopy) -> TerminalEvent {
     TerminalEvent::OpenContextMenu(TerminalMenuRequest {
         position: point(px(300.), px(200.)),
         has_selection,
-        output,
+        command: MenuCopy::None,
+        output: output.clone(),
+        command_and_output: output,
     })
 }
 
@@ -43,18 +45,25 @@ fn pin_the_terminal_menu_offers_only_what_can_be_copied(cx: &mut TestAppContext)
     }
     let mut rig = Rig::mount(cx);
     rig.workspace("alpha");
-    open_menu(&mut rig, false, MenuOutput::None);
+    open_menu(&mut rig, false, MenuCopy::None);
     assert_eq!(
         rows(&mut rig),
-        [row("Copy Output", false), row("Paste", true)]
+        [
+            row("Copy Command", false),
+            row("Copy Output", false),
+            row("Copy Command and Output", false),
+            row("Paste", true)
+        ]
     );
 
-    open_menu(&mut rig, true, MenuOutput::TooLarge { limit: 400_000 });
+    open_menu(&mut rig, true, MenuCopy::TooLarge { limit: 400_000 });
     assert_eq!(
         rows(&mut rig),
         [
             row("Copy", true),
+            row("Copy Command", false),
             row("Copy Output", true),
+            row("Copy Command and Output", true),
             row("Paste", true)
         ]
     );
@@ -70,11 +79,11 @@ fn pin_a_terminal_menu_choice_closes_it_and_gives_the_terminal_focus(cx: &mut Te
     rig.workspace("alpha");
     let name = rig.names()[0].1.clone();
     let terminal = rig.terminal(&name);
-    open_menu(&mut rig, false, MenuOutput::TooLarge { limit: 400_000 });
+    open_menu(&mut rig, false, MenuCopy::TooLarge { limit: 400_000 });
     rig.act(|app, window, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string("kept".to_owned()));
         let menu = app.terminal_menu_open.clone().expect("the menu is open");
-        let action = TerminalMenuAction::CopyOutput(menu.request.output.clone());
+        let action = TerminalMenuAction::CopyCommand(menu.request.output.clone());
         app.run_terminal_menu_action(&menu.terminal, &action, window, cx);
         assert!(app.terminal_menu_open.is_none());
         assert!(gpui::Focusable::focus_handle(terminal.read(cx), cx).is_focused(window));
@@ -105,13 +114,18 @@ fn pin_a_dock_terminal_opens_the_menu_and_reports_a_copy(cx: &mut TestAppContext
     });
     rig.act(|_, _, cx| {
         terminal.update(cx, |_, cx| {
-            cx.emit(menu_request(false, MenuOutput::None));
+            cx.emit(menu_request(false, MenuCopy::None));
             cx.emit(TerminalEvent::SelectionCopied);
         });
     });
     assert_eq!(
         rows(&mut rig),
-        [row("Copy Output", false), row("Paste", true)]
+        [
+            row("Copy Command", false),
+            row("Copy Output", false),
+            row("Copy Command and Output", false),
+            row("Paste", true)
+        ]
     );
     assert_eq!(rig.toasts(), ["Copied"]);
 }

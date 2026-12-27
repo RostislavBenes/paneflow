@@ -53,6 +53,69 @@ mod tests {
         assert_eq!(reported, vec![dir.display().to_string()]);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_bash_prompt_tells_the_typed_command_apart_even_after_a_redraw() {
+        use paneflow_terminal_ghostty::{
+            CommandPart, DisplayTerminal, TerminalAppearance, WindowSize,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let rcfile = root.path().join("bashrc");
+        std::fs::write(&rcfile, paneflow_launch::shell::BASH_OSC7).unwrap();
+        for prompt in [
+            r"$ ",
+            r"~/work\n$ ",
+            "~/work\n$ ",
+            r"$(printf main)\n$ ",
+            r"$(printf 'a\nb')$ ",
+        ] {
+            let output = std::process::Command::new("bash")
+                .args([
+                    "--norc",
+                    "--noprofile",
+                    "-c",
+                    "source \"$1\"; PS1=$2; __paneflow_osc133_input; __paneflow_osc133_input; printf '%s' \"${PS1@P}\"",
+                    "paneflow-osc133-test",
+                ])
+                .arg(&rcfile)
+                .arg(prompt)
+                .env("HOME", root.path())
+                .env_remove("PANEFLOW_BIN_DIR")
+                .output()
+                .unwrap();
+            let drawn = String::from_utf8(output.stdout)
+                .unwrap()
+                .replace(['\u{1}', '\u{2}'], "")
+                .replace('\n', "\r\n");
+            assert_eq!(drawn.matches("\x1b]133;B").count(), 1, "{drawn:?}");
+            let last_line = drawn.rsplit("\r\n").next().unwrap();
+            let redraw = if prompt.contains("a\\nb") {
+                String::new()
+            } else {
+                format!("\r\x1b[K{last_line}")
+            };
+
+            let mut terminal = DisplayTerminal::new(
+                WindowSize::new(40, 12, 8, 16).unwrap(),
+                100,
+                TerminalAppearance::default(),
+            )
+            .unwrap();
+            terminal
+                .feed(
+                    format!("\x1b]133;A;redraw=last\x07{drawn}{redraw}ls -l\r\n\x1b]133;C\x07")
+                        .as_bytes(),
+                )
+                .unwrap();
+            let command = terminal
+                .last_command_part(CommandPart::Command)
+                .unwrap()
+                .map(|command| command.text);
+            assert_eq!(command.as_deref(), Some("ls -l"), "{prompt:?}: {drawn:?}");
+        }
+    }
+
     fn prompt_mark(script: &str, function: &str) -> Vec<u8> {
         let body = &script[script.find(function).expect("the prompt hook exists")..];
         let start = body.find("printf '").expect("the hook prints its mark") + "printf '".len();

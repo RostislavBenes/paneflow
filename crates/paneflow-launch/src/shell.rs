@@ -54,6 +54,10 @@ if [[ -o interactive ]]; then
             precmd_functions=(${precmd_functions:#__paneflow_osc133_precmd} __paneflow_osc133_precmd)
         fi
         printf '\e]133;A;redraw=1\a'
+        local prompt_start=$'%{\e]133;P;k=i\a%}' next_start=$'%{\e]133;P;k=s\a%}'
+        local input_start=$'%{\e]133;B\a%}'
+        PROMPT="${prompt_start}${${PROMPT//"$prompt_start"/}//"$input_start"/}${input_start}"
+        PROMPT2="${next_start}${${PROMPT2//"$next_start"/}//"$input_start"/}${input_start}"
     }
     __paneflow_osc133_preexec() {
         printf '\e]133;C\a'
@@ -97,6 +101,23 @@ __paneflow_path_prepend() {
 __paneflow_osc133_precmd() {
     printf '\e]133;A;redraw=last\a'
 }
+__paneflow_osc133_input() {
+    local first='\[\e]133;P;k=i\a\]' next='\[\e]133;P;k=s\a\]' input='\[\e]133;B\a\]'
+    local prompt="${PS1-}" more="${PS2-}" head last
+    prompt="${prompt//"$first"/}"
+    prompt="${prompt//"$next"/}"
+    prompt="${prompt//"$input"/}"
+    more="${more//"$next"/}"
+    more="${more//"$input"/}"
+    last="${prompt##*$'\n'}"
+    last="${last##*\\n}"
+    head="${prompt%"$last"}"
+    if [[ -n "$head" && ! ( "$head" == *['`(']* && "$last" == *['`)']* ) ]]; then
+        prompt="${head}${next}${last}"
+    fi
+    PS1="${first}${prompt}${input}"
+    PS2="${next}${more}${input}"
+}
 __paneflow_resume() {
     local handoff="${__paneflow_resume_handoff-}"
     __paneflow_resume_handoff=
@@ -106,6 +127,11 @@ __paneflow_resume() {
 }
 PS0=$'\e]133;C\a'"${PS0-}"
 PROMPT_COMMAND="__paneflow_resume;__paneflow_osc133_precmd;__paneflow_osc7;__paneflow_path_prepend${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+if [[ "$(declare -p PROMPT_COMMAND)" == "declare -a"* ]]; then
+    PROMPT_COMMAND+=(__paneflow_osc133_input)
+else
+    PROMPT_COMMAND+=$'\n__paneflow_osc133_input'
+fi
 __paneflow_path_prepend
 "#;
 
@@ -130,6 +156,13 @@ if status is-interactive
     end
     function __paneflow_osc133_prompt --on-event fish_prompt
         printf '\e]133;A;redraw=1\a'
+    end
+    if functions -q fish_prompt; and not functions -q __paneflow_user_prompt
+        functions -c fish_prompt __paneflow_user_prompt
+        function fish_prompt
+            set -l prompt (__paneflow_user_prompt | string collect --no-trim-newlines)
+            printf '\e]133;P;k=i\a%s\e]133;B\a' "$prompt"
+        end
     end
     function __paneflow_osc133_preexec --on-event fish_preexec
         printf '\e]133;C\a'
@@ -238,7 +271,12 @@ if (-not $global:__paneflow_prompt_wrapped) {
             [Console]::Write("$([char]27)]7;$__paneflow_cwd_uri$([char]7)")
         }
         __paneflow_path_prepend
-        $__paneflow_out
+        $__paneflow_text = [string](@($__paneflow_out)[-1])
+        if ($__paneflow_text) {
+            "$([char]27)]133;P;k=i$([char]7)$__paneflow_text$([char]27)]133;B$([char]7)"
+        } else {
+            $__paneflow_out
+        }
     }
     $global:__paneflow_prompt_wrapped = $true
 }
