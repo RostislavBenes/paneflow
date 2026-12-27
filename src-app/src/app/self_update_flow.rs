@@ -124,6 +124,10 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn request_update_check(&mut self, cx: &mut Context<Self>) {
+        if !update::UPDATES_ENABLED {
+            self.show_toast(update::UPDATES_DISABLED_NOTICE, cx);
+            return;
+        }
         self.self_update.dismissed_version = None;
         self.self_update.manual_check = Some(ManualUpdateCheck::Checking);
         self.self_update.check_trigger.request();

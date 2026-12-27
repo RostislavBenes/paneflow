@@ -247,6 +247,8 @@ impl PaneFlowApp {
         let checking = self.self_update.manual_check == Some(ManualUpdateCheck::Checking);
         let status = if checking {
             "Checking…".to_string()
+        } else if !crate::update::UPDATES_ENABLED {
+            crate::update::UPDATES_DISABLED_NOTICE.to_string()
         } else {
             match &self.self_update.update_status {
                 Some(UpdateStatus::Available { version, .. }) => format!("{version} available"),
@@ -262,7 +264,7 @@ impl PaneFlowApp {
             kit::Tone::Secondary,
             kit::Size::Small,
             false,
-            !checking,
+            crate::update::UPDATES_ENABLED && !checking,
             ink,
         )
         .on_activate(cx.listener(|this, _: &ClickEvent, _, cx| {

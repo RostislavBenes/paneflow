@@ -13,6 +13,11 @@ fn run_update_and_exit() -> i32 {
     use crate::update::checker::{UpdateStatus, check_github_release};
     use crate::update::install_method::{self, InstallMethod};
 
+    if !crate::update::UPDATES_ENABLED {
+        eprintln!("paneflow-update: updates are turned off in this build");
+        return 5;
+    }
+
     let method = install_method::detect();
     log::info!("--update-and-exit: install method = {method:?}");
 
