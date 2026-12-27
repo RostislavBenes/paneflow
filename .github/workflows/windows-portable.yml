@@ -1,0 +1,89 @@
+name: windows-portable
+
+on:
+  push:
+    tags: ["win-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+cache-mode: none
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  build:
+    name: Portable Windows x86_64 build
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/fetch-libghostty
+
+      - name: Setup MSVC developer environment
+        run: ./scripts/msvc-dev-env.ps1 -Arch x64
+
+      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
+        with:
+          toolchain: "1.100.0"
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build the app and its server
+        run: cargo build --release -p paneflow-app -p paneflow-server --locked --target $env:TARGET
+
+      - uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5
+        with:
+          go-version-file: native/paneflow-net-tailscale/go.mod
+          cache: false
+
+      - name: Build the built-in Tailscale provider
+        shell: bash
+        run: bash scripts/build-net-tailscale.sh "$TARGET" "target/$TARGET/release"
+
+      - name: Stage the portable folder
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = "target/$env:TARGET/release"
+          $built = "target/embed-build/$env:TARGET/release-min"
+          $root = New-Item -ItemType Directory -Force -Path 'target/portable/PaneFlow'
+          $bin = New-Item -ItemType Directory -Force -Path (Join-Path $root 'bin')
+          foreach ($name in @('paneflow.exe', 'paneflow-server.exe', 'paneflow-net-tailscale.exe', 'NET_TAILSCALE_LICENSES.txt')) {
+            Copy-Item -LiteralPath (Join-Path $release $name) -Destination $root
+          }
+          foreach ($name in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+            Copy-Item -LiteralPath $name -Destination $root
+          }
+          $helpers = @(Select-Xml -Path 'packaging/wix/main.wxs' -XPath "//w:Component[@Id='HelperBinaries']/w:File" -Namespace @{ w = 'http://schemas.microsoft.com/wix/2006/wi' })
+          if ($helpers.Count -eq 0) { throw 'packaging/wix/main.wxs lists no HelperBinaries file' }
+          foreach ($helper in $helpers) {
+            $name = $helper.Node.GetAttribute('Name')
+            $source = if ($name -in @('paneflow-ai-hook.exe', 'paneflow-resume.exe')) { $name } else { 'paneflow-shim.exe' }
+            Copy-Item -LiteralPath (Join-Path $built $source) -Destination (Join-Path $bin $name)
+          }
+
+      - name: Check that the server starts from the portable folder
+        run: |
+          & target/portable/PaneFlow/paneflow-server.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload the portable folder
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paneflow-windows-portable
+          path: target/portable/
+          if-no-files-found: error
+          retention-days: 30
