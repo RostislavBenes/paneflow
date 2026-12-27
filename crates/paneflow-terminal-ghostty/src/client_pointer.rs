@@ -47,10 +47,10 @@ pub struct SelectedText {
     pub bytes: usize,
 }
 
-struct TrackedCell(OwnedHandle<sys::GhosttyTrackedGridRef>);
+pub(crate) struct TrackedCell(OwnedHandle<sys::GhosttyTrackedGridRef>);
 
 impl TrackedCell {
-    fn now(&self) -> Result<Option<sys::GhosttyGridRef>> {
+    pub(crate) fn now(&self) -> Result<Option<sys::GhosttyGridRef>> {
         let mut reference: sys::GhosttyGridRef = unsafe { std::mem::zeroed() };
         let result =
             unsafe { sys::ghostty_tracked_grid_ref_snapshot(self.0.raw(), &mut reference) };
@@ -344,7 +344,7 @@ impl DisplayTerminal {
             .transpose()
     }
 
-    fn track(&self, point: Point) -> Result<TrackedCell> {
+    pub(crate) fn track(&self, point: Point) -> Result<TrackedCell> {
         let mut raw: sys::GhosttyTrackedGridRef = std::ptr::null_mut();
         let point = ghostty_point(
             sys::GhosttyPointTag_GHOSTTY_POINT_TAG_SCREEN,

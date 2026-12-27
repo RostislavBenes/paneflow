@@ -23,6 +23,7 @@ mod settings_writes;
 mod sidebar;
 mod surfaces;
 mod team_tokens;
+mod terminal_menu;
 mod worker;
 mod worktree_flows;
 mod worktrees;

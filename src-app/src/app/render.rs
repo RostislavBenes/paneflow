@@ -1321,6 +1321,10 @@ impl Render for PaneFlowApp {
             app_content = app_content.child(self.render_pane_context_menu(menu, ui, window, cx));
         }
 
+        if let Some(menu) = self.terminal_menu_open.clone() {
+            app_content = app_content.child(self.render_terminal_context_menu(menu, window, cx));
+        }
+
         if let Some(menu) = self.pane_buttons_menu_open {
             app_content = app_content.child(self.render_pane_buttons_menu(menu, window, cx));
         }

@@ -9,8 +9,11 @@ use gpui::{
 use crate::app::files_tree;
 use crate::app::menu_icons as icon;
 use crate::pane::PaneSurface;
+use crate::terminal::MenuOutput;
 use crate::ui_primitives::action_menu::{ActionMenu, MenuHandlers, MenuItem};
-use crate::{PaneContextMenu, PaneFlowApp, TabContextMenu, TabKey, WorkspaceContextMenu};
+use crate::{
+    PaneContextMenu, PaneFlowApp, TabContextMenu, TabKey, TerminalContextMenu, WorkspaceContextMenu,
+};
 
 use super::SidebarRow;
 
@@ -110,6 +113,13 @@ pub(crate) enum PaneMenuAction {
     ToggleMaximized,
     ToggleFloating,
     Close,
+}
+
+#[derive(Clone)]
+pub(crate) enum TerminalMenuAction {
+    Copy,
+    CopyOutput(MenuOutput),
+    Paste,
 }
 
 pub(crate) fn clamped_context_menu_position(
@@ -778,6 +788,83 @@ impl PaneFlowApp {
             window,
             cx,
         )
+    }
+
+    pub(crate) fn terminal_menu(
+        &self,
+        menu: &TerminalContextMenu,
+    ) -> ActionMenu<TerminalMenuAction> {
+        let shortcut = |action: &str| {
+            self.shortcut_for_action(action)
+                .map(|label| label.to_string().into())
+        };
+        let copy = menu.request.has_selection.then(|| {
+            MenuItem::new("Copy", TerminalMenuAction::Copy)
+                .shortcut(shortcut("terminal_copy"))
+                .mnemonic('c')
+        });
+        let copy_output = match &menu.request.output {
+            MenuOutput::None => MenuItem::disabled("Copy Output"),
+            output => MenuItem::new(
+                "Copy Output",
+                TerminalMenuAction::CopyOutput(output.clone()),
+            ),
+        };
+        ActionMenu::new()
+            .items(copy)
+            .item(
+                copy_output
+                    .shortcut(shortcut("terminal_copy_last_output"))
+                    .describe("Copy the output of the command under the pointer")
+                    .mnemonic('o'),
+            )
+            .item(
+                MenuItem::new("Paste", TerminalMenuAction::Paste)
+                    .shortcut(shortcut("terminal_paste"))
+                    .mnemonic('p'),
+            )
+    }
+
+    pub(crate) fn run_terminal_menu_action(
+        &mut self,
+        terminal: &gpui::WeakEntity<crate::terminal::TerminalView>,
+        action: &TerminalMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_menu_open = None;
+        let _ = terminal.update(cx, |view, cx| {
+            gpui::Focusable::focus_handle(view, cx).focus(window, cx);
+            match action {
+                TerminalMenuAction::Copy => view.handle_copy(window, cx),
+                TerminalMenuAction::CopyOutput(output) => {
+                    view.copy_clicked_output(output.clone(), cx);
+                }
+                TerminalMenuAction::Paste => view.handle_paste(window, cx),
+            }
+        });
+    }
+
+    pub(crate) fn render_terminal_context_menu(
+        &self,
+        menu: TerminalContextMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if menu.terminal.upgrade().is_none() {
+            return div().into_any_element();
+        }
+        let actions = self.terminal_menu(&menu);
+        let terminal = menu.terminal.clone();
+        let id = SharedString::from(format!("terminal-context-menu-{}", terminal.entity_id()));
+        let handlers = self.menu_handlers(
+            cx,
+            move |this, action, window, cx| {
+                this.run_terminal_menu_action(&terminal, action, window, cx);
+            },
+            |this| this.terminal_menu_open = None,
+        );
+        render_context_menu(id, actions, menu.request.position, handlers, window, cx)
     }
 
     fn surface_context_path(surface: &PaneSurface, cx: &App) -> Option<PathBuf> {

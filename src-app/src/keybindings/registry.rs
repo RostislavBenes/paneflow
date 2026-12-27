@@ -16,8 +16,8 @@ use crate::{
     RevealWorkspaceInFileManager, ScrollPageDown, ScrollPageUp, SearchNext, SearchPrev,
     SelectWorkspace1, SelectWorkspace2, SelectWorkspace3, SelectWorkspace4, SelectWorkspace5,
     SelectWorkspace6, SelectWorkspace7, SelectWorkspace8, SelectWorkspace9, SplitEqualize,
-    SplitHorizontally, SplitVertically, StopSession, TerminalCopy, TerminalPaste,
-    TerminalSelectAll, ToggleFloatingPane, ToggleSearch, ToggleZoom, UndoClosePane,
+    SplitHorizontally, SplitVertically, StopSession, TerminalCopy, TerminalCopyLastOutput,
+    TerminalPaste, TerminalSelectAll, ToggleFloatingPane, ToggleSearch, ToggleZoom, UndoClosePane,
 };
 use crate::{MoveWorkspaceToSpace, NewSpace, NextSpace, PreviousSpace};
 
@@ -326,6 +326,12 @@ pub(super) const ACTIONS: &[ActionMeta] = &[
         group: ShortcutGroup::Terminal,
     },
     ActionMeta {
+        name: "terminal_copy_last_output",
+        factory: || Box::new(TerminalCopyLastOutput),
+        description: "Copy last command output",
+        group: ShortcutGroup::Terminal,
+    },
+    ActionMeta {
         name: "scroll_page_up",
         factory: || Box::new(ScrollPageUp),
         description: "Scroll up",
@@ -629,6 +635,7 @@ pub(super) fn context_for_action(name: &str) -> Option<&'static str> {
         "terminal_copy"
         | "terminal_paste"
         | "terminal_select_all"
+        | "terminal_copy_last_output"
         | "scroll_page_up"
         | "scroll_page_down"
         | "jump_prev_prompt"

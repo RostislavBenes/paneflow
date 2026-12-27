@@ -440,6 +440,14 @@ impl PaneFlowApp {
             terminal::TerminalEvent::SelectionCopied => {
                 self.show_toast("Copied", cx);
             }
+            terminal::TerminalEvent::OpenContextMenu(request) => {
+                self.dismiss_transient_surfaces();
+                self.terminal_menu_open = Some(crate::TerminalContextMenu {
+                    terminal: terminal.downgrade(),
+                    request: request.clone(),
+                });
+                cx.notify();
+            }
             terminal::TerminalEvent::Notice(message) => {
                 self.push_toast(
                     message.clone(),

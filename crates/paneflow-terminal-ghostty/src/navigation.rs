@@ -25,7 +25,11 @@ impl DisplayTerminal {
         let Some(selection) = self.active_selection()? else {
             return Ok(None);
         };
-        let output = self.text_of(&selection)?;
+        self.bounded_text_of(&selection).map(Some)
+    }
+
+    pub(crate) fn bounded_text_of(&self, selection: &sys::GhosttySelection) -> Result<String> {
+        let output = self.text_of(selection)?;
         if output.total > MAX_SELECTION_BYTES {
             return Err(GhosttyError::LimitExceeded {
                 resource: "selection text",
@@ -33,7 +37,6 @@ impl DisplayTerminal {
             });
         }
         String::from_utf8(output.bytes)
-            .map(Some)
             .map_err(|_| GhosttyError::InvalidUtf8("selection text"))
     }
 

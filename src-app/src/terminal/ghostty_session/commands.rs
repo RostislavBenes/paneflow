@@ -309,6 +309,25 @@ pub(super) fn handle_terminal_command(
         RuntimeMessage::SelectAll(reply) => {
             let _ = reply.send(select_all_text(inner, terminal));
         }
+        RuntimeMessage::SelectLastOutput(reply) => {
+            let _ = reply.send(select_last_output(inner, terminal));
+        }
+        RuntimeMessage::OutputAt { point, seen, reply } => {
+            gate.catch_up(inner, terminal);
+            let _ = reply.send(
+                output_seen_at(inner, terminal, point, &seen)
+                    .map(|output| output.map(|output| output.text)),
+            );
+        }
+        RuntimeMessage::SelectOutputAt { point, seen, text } => {
+            gate.catch_up(inner, terminal);
+            if let Err(error) = select_output_seen_at(inner, terminal, point, &seen, &text) {
+                log::warn!(
+                    target: "paneflow::terminal::ghostty",
+                    "the copied output could not be highlighted: {error}"
+                );
+            }
+        }
         RuntimeMessage::HyperlinkHover { point, seen } => {
             let link = hyperlink_zone_at(inner, terminal, gate, point, &seen);
             let _ = inner
@@ -528,18 +547,71 @@ fn hyperlink_seen_at(
     }
 }
 
+fn abandon_gesture(
+    inner: &SessionInner,
+    terminal: &mut ghostty::DisplayTerminal,
+) -> ghostty::Result<()> {
+    terminal.gesture_reset()?;
+    let mut gesture = lock_gesture(inner);
+    gesture.in_flight = None;
+    gesture.applied = None;
+    Ok(())
+}
+
+fn select_command_output(
+    inner: &SessionInner,
+    terminal: &mut ghostty::DisplayTerminal,
+    range: ghostty::SelectionRange,
+) -> ghostty::Result<()> {
+    lock_gesture(inner).restart(None);
+    abandon_gesture(inner, terminal)?;
+    terminal.set_selection(range)?;
+    publish_gesture_selection(inner, terminal.selection_range()?);
+    Ok(())
+}
+
+fn select_last_output(
+    inner: &SessionInner,
+    terminal: &mut ghostty::DisplayTerminal,
+) -> OutputReply {
+    let Some(output) = terminal.last_output()? else {
+        return Ok(None);
+    };
+    select_command_output(inner, terminal, output.range)?;
+    Ok(Some(output.text))
+}
+
+fn output_seen_at(
+    inner: &SessionInner,
+    terminal: &ghostty::DisplayTerminal,
+    point: Point,
+    seen: &ghostty::SeenCell,
+) -> ghostty::Result<Option<ghostty::CommandOutput>> {
+    let point = shown_now(inner, ghostty_point(point), Some(seen), ghostty::Aim::Line);
+    match point {
+        Some(point) => terminal.output_at(point.line),
+        None => Ok(None),
+    }
+}
+
+fn select_output_seen_at(
+    inner: &SessionInner,
+    terminal: &mut ghostty::DisplayTerminal,
+    point: Point,
+    seen: &ghostty::SeenCell,
+    text: &str,
+) -> ghostty::Result<()> {
+    match output_seen_at(inner, terminal, point, seen)? {
+        Some(output) if output.text == text => select_command_output(inner, terminal, output.range),
+        _ => Ok(()),
+    }
+}
+
 fn select_all_text(
     inner: &SessionInner,
     terminal: &mut ghostty::DisplayTerminal,
 ) -> Result<Option<String>, String> {
-    terminal
-        .gesture_reset()
-        .map_err(|error| error.to_string())?;
-    {
-        let mut gesture = lock_gesture(inner);
-        gesture.in_flight = None;
-        gesture.applied = None;
-    }
+    abandon_gesture(inner, terminal).map_err(|error| error.to_string())?;
     if !terminal.select_all().map_err(|error| error.to_string())? {
         update_shared_selection(inner, None);
         return Ok(None);
@@ -709,6 +781,43 @@ mod tests {
         assert!(range.start.line.0 < 0, "{range:?}");
         assert!(range.end.line.0 >= 0, "{range:?}");
         session.shutdown();
+    }
+
+    #[test]
+    fn the_last_output_is_selected_and_returned_without_its_prompt() {
+        let size = TerminalWindowSize::new(80, 8, 8, 16);
+        let (session, _pending, _events) = GhosttySession::pending(size);
+        let mut terminal = ghostty::DisplayTerminal::new(
+            window_size(size).expect("window size"),
+            100,
+            ghostty::TerminalAppearance::default(),
+        )
+        .expect("terminal");
+        let mut scanner = Osc133Scanner::default();
+        let mut feed = |terminal: &mut ghostty::DisplayTerminal, bytes: &[u8]| {
+            feed_recording_marks(&session.inner, terminal, &mut scanner, bytes)
+                .expect("output must parse");
+        };
+        feed(
+            &mut terminal,
+            b"\x1b]133;A\x07$ one\r\n\x1b]133;C\x071a\r\n\x1b]133;A\x07$ two\r\n\x1b]133;C\x072a\r\n2b\r\n\x1b]133;A\x07$ ",
+        );
+        feed(&mut terminal, b"\r\n\x1b]133;A\x07$ ");
+        assert_eq!(
+            select_last_output(&session.inner, &mut terminal).expect("last output"),
+            Some("2a\n2b".to_owned()),
+            "an empty prompt runs no command"
+        );
+        let range = session
+            .selection_range()
+            .expect("the copied output must be selected");
+        assert_eq!(range.end.line.0 - range.start.line.0, 1);
+
+        feed(&mut terminal, b"cd x\r\n\x1b]133;C\x07\x1b]133;A\x07$ ");
+        assert_eq!(
+            select_last_output(&session.inner, &mut terminal).expect("last output"),
+            None
+        );
     }
 
     #[test]

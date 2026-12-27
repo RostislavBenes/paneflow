@@ -3,6 +3,7 @@ use paneflow_api::methods::surface::{
     SurfaceEvent, WheelUnit,
 };
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::{
     ClipboardEntry, ClipboardItem, Context, ExternalPaths, Focusable, KeyDownEvent, KeyUpEvent,
@@ -82,6 +83,29 @@ fn multiline_paste_prompt(lines: usize) -> String {
     } else {
         format!("Paste {lines} lines?")
     }
+}
+
+pub(super) const NO_OUTPUT_NOTICE: &str = "The last command has no output to copy.";
+
+#[derive(Clone)]
+pub(crate) struct ClickedOutput {
+    point: Point,
+    seen: ghostty::SeenCell,
+    text: Arc<str>,
+}
+
+#[derive(Clone)]
+pub(crate) enum MenuOutput {
+    None,
+    Text(ClickedOutput),
+    TooLarge { limit: usize },
+}
+
+#[derive(Clone)]
+pub(crate) struct TerminalMenuRequest {
+    pub(crate) position: gpui::Point<gpui::Pixels>,
+    pub(crate) has_selection: bool,
+    pub(crate) output: MenuOutput,
 }
 
 pub(super) fn selection_too_large_notice(limit: usize) -> String {
@@ -943,6 +967,11 @@ impl TerminalView {
             return;
         }
 
+        if event.button == MouseButton::Right {
+            self.request_context_menu(event.position, cx);
+            return;
+        }
+
         if event.button != MouseButton::Left {
             return;
         }
@@ -1371,7 +1400,7 @@ impl TerminalView {
         cx.notify();
     }
 
-    pub(super) fn handle_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn handle_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus_handle(cx).is_focused(window) {
             if self.search_field_focused(window, cx) {
                 self.search_input
@@ -1390,6 +1419,92 @@ impl TerminalView {
                 cx.emit(TerminalEvent::Notice(selection_too_large_notice(limit)));
             }
         }
+    }
+
+    fn request_context_menu(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let PointedCell { pointer, seen, .. } = self.pointed_at(position);
+        let point = pointer.cell;
+        let backend = self.terminal.session_backend();
+        cx.spawn(
+            async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let output = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let Some(seen) = seen else {
+                            return MenuOutput::None;
+                        };
+                        match backend.output_at(point, seen.clone()) {
+                            SelectionCopy::Empty => MenuOutput::None,
+                            SelectionCopy::Text(text) => MenuOutput::Text(ClickedOutput {
+                                point,
+                                seen,
+                                text: text.into(),
+                            }),
+                            SelectionCopy::TooLarge { limit } => MenuOutput::TooLarge { limit },
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    cx.emit(TerminalEvent::OpenContextMenu(TerminalMenuRequest {
+                        position,
+                        has_selection: view.terminal.session_backend().has_selection(),
+                        output,
+                    }));
+                });
+            },
+        )
+        .detach();
+    }
+
+    pub(crate) fn copy_clicked_output(&mut self, output: MenuOutput, cx: &mut Context<Self>) {
+        match output {
+            MenuOutput::None => {}
+            MenuOutput::Text(ClickedOutput { point, seen, text }) => {
+                self.terminal
+                    .session_backend()
+                    .select_output_at(point, seen, Arc::clone(&text));
+                self.output_copied(text.to_string(), cx);
+            }
+            MenuOutput::TooLarge { limit } => {
+                cx.emit(TerminalEvent::Notice(selection_too_large_notice(limit)));
+            }
+        }
+    }
+
+    pub(super) fn copy_last_output(&mut self, cx: &mut Context<Self>) {
+        let backend = self.terminal.session_backend();
+        cx.spawn(
+            async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let copy = cx
+                    .background_executor()
+                    .spawn(async move { backend.select_last_output() })
+                    .await;
+                let _ = this.update(cx, |view, cx| match copy {
+                    SelectionCopy::Empty => {
+                        cx.emit(TerminalEvent::Notice(NO_OUTPUT_NOTICE.to_owned()));
+                    }
+                    SelectionCopy::Text(text) => view.output_copied(text, cx),
+                    SelectionCopy::TooLarge { limit } => {
+                        cx.emit(TerminalEvent::Notice(selection_too_large_notice(limit)));
+                    }
+                });
+            },
+        )
+        .detach();
+    }
+
+    fn output_copied(&mut self, text: String, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        cx.write_to_primary(ClipboardItem::new_string(text.clone()));
+        crate::user_clipboard::copy(cx, ClipboardItem::new_string(text));
+        self.start_copy_flash();
+        self.terminal.dirty = true;
+        cx.emit(TerminalEvent::SelectionCopied);
+        cx.notify();
     }
 
     pub(super) fn handle_select_all(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1416,7 +1531,7 @@ impl TerminalView {
         self.search_active && self.search_input.read(cx).focus_handle.is_focused(window)
     }
 
-    pub(super) fn handle_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn handle_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus_handle(cx).is_focused(window) {
             if self.search_field_focused(window, cx) {
                 self.search_input

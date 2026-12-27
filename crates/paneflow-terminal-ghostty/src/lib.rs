@@ -42,6 +42,7 @@ native_modules!(
     clipboard_watch,
     client_pointer,
     color,
+    command_output,
     constructor,
     engine,
     formatter,
@@ -81,6 +82,8 @@ pub use cell_offset::CellOffset;
 pub use client_pointer::{ClientPointer, PointerOutcome, SelectedText};
 #[cfg(ghostty_native)]
 pub use color::{PALETTE_LEN, PaletteMask, default_palette, generate_palette};
+#[cfg(ghostty_native)]
+pub use command_output::CommandOutput;
 #[cfg(ghostty_native)]
 pub use engine::{FeedStop, HistoryClear, Reached};
 pub use error::{GhosttyError, Result};

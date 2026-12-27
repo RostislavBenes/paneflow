@@ -210,6 +210,11 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         context: Some("Terminal"),
     },
     DefaultBinding {
+        key: "secondary-shift-o",
+        action_name: "terminal_copy_last_output",
+        context: Some("Terminal"),
+    },
+    DefaultBinding {
         key: "shift-pageup",
         action_name: "scroll_page_up",
         context: Some("Terminal"),

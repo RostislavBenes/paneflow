@@ -447,6 +447,7 @@ impl PaneFlowApp {
             tab_menu_open: None,
             detached_menu: None,
             pane_menu_open: None,
+            terminal_menu_open: None,
             pane_buttons_menu_open: None,
             pending_pane_focus: None,
             user_moved_focus: false,
