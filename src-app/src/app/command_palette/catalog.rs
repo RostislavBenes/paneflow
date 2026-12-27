@@ -1196,6 +1196,22 @@ pub(crate) const COMMANDS: &[Command] = &[
         kind: Kind::Action("terminal_copy_last_output"),
     },
     Command {
+        label: "Copy last command",
+        icon: Some("icons/palette/copy-01.svg"),
+        keywords: "clipboard terminal input typed",
+        needs: Needs::Terminal,
+        section: Section::Terminal,
+        kind: Kind::Action("terminal_copy_last_command"),
+    },
+    Command {
+        label: "Copy last command and output",
+        icon: Some("icons/palette/copy-01.svg"),
+        keywords: "clipboard terminal result",
+        needs: Needs::Terminal,
+        section: Section::Terminal,
+        kind: Kind::Action("terminal_copy_last_command_and_output"),
+    },
+    Command {
         label: "Insert path",
         icon: Some("icons/palette/folder-search.svg"),
         keywords: "file folder directory browse fuzzy find cwd picker",

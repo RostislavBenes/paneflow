@@ -45,6 +45,7 @@ pub(crate) const KEY_CONTRACTS: &[KeyContract] = keys![
     GhosttyCellData_GHOSTTY_CELL_DATA_HAS_HYPERLINK => "bool": bool,
     GhosttyCellData_GHOSTTY_CELL_DATA_HAS_STYLING => "bool": bool,
     GhosttyCellData_GHOSTTY_CELL_DATA_HAS_TEXT => "bool": bool,
+    GhosttyCellData_GHOSTTY_CELL_DATA_SEMANTIC_CONTENT => "GhosttyCellSemanticContent": sys::GhosttyCellSemanticContent,
     GhosttyCellData_GHOSTTY_CELL_DATA_WIDE => "GhosttyCellWide": sys::GhosttyCellWide,
     GhosttyFormatterOption_GHOSTTY_FORMATTER_OPT_EMIT => "GhosttyFormatterFormat": sys::GhosttyFormatterFormat,
     GhosttyFormatterOption_GHOSTTY_FORMATTER_OPT_EXTRAS => "GhosttyFormatterExtras": sys::GhosttyFormatterExtras,

@@ -818,7 +818,14 @@ fn edge(reference: &sys::GhosttyGridRef) -> Result<Edge> {
     })
 }
 
-pub(crate) fn starts_a_prompt(reference: &sys::GhosttyGridRef) -> Result<bool> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptRow {
+    None,
+    Start,
+    Continuation,
+}
+
+pub(crate) fn prompt_row(reference: &sys::GhosttyGridRef) -> Result<PromptRow> {
     let mut row = 0;
     check("grid_ref_row", unsafe {
         sys::ghostty_grid_ref_row(reference, &mut row)
@@ -831,10 +838,47 @@ pub(crate) fn starts_a_prompt(reference: &sys::GhosttyGridRef) -> Result<bool> {
             (&raw mut prompt).cast(),
         )
     })?;
-    Ok(prompt == sys::GhosttyRowSemanticPrompt_GHOSTTY_ROW_SEMANTIC_PROMPT)
+    Ok(match prompt {
+        sys::GhosttyRowSemanticPrompt_GHOSTTY_ROW_SEMANTIC_PROMPT => PromptRow::Start,
+        sys::GhosttyRowSemanticPrompt_GHOSTTY_ROW_SEMANTIC_PROMPT_CONTINUATION => {
+            PromptRow::Continuation
+        }
+        _ => PromptRow::None,
+    })
 }
 
-fn row_flag(reference: &sys::GhosttyGridRef, data: sys::GhosttyRowData) -> Result<bool> {
+pub(crate) fn starts_a_prompt(reference: &sys::GhosttyGridRef) -> Result<bool> {
+    prompt_row(reference).map(|row| row == PromptRow::Start)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CellContent {
+    Prompt,
+    Typed,
+    Other,
+}
+
+pub(crate) fn cell_content(reference: &sys::GhosttyGridRef) -> Result<CellContent> {
+    let mut cell = 0;
+    check("grid_ref_cell", unsafe {
+        sys::ghostty_grid_ref_cell(reference, &mut cell)
+    })?;
+    let mut content = sys::GhosttyCellSemanticContent_GHOSTTY_CELL_SEMANTIC_OUTPUT;
+    check("cell_get_semantic_content", unsafe {
+        sys::ghostty_cell_get(
+            cell,
+            sys::GhosttyCellData_GHOSTTY_CELL_DATA_SEMANTIC_CONTENT,
+            (&raw mut content).cast(),
+        )
+    })?;
+    Ok(match content {
+        sys::GhosttyCellSemanticContent_GHOSTTY_CELL_SEMANTIC_PROMPT => CellContent::Prompt,
+        sys::GhosttyCellSemanticContent_GHOSTTY_CELL_SEMANTIC_INPUT => CellContent::Typed,
+        _ => CellContent::Other,
+    })
+}
+
+pub(crate) fn row_flag(reference: &sys::GhosttyGridRef, data: sys::GhosttyRowData) -> Result<bool> {
     let mut row = 0;
     check("grid_ref_row", unsafe {
         sys::ghostty_grid_ref_row(reference, &mut row)

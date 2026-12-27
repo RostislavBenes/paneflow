@@ -309,22 +309,32 @@ pub(super) fn handle_terminal_command(
         RuntimeMessage::SelectAll(reply) => {
             let _ = reply.send(select_all_text(inner, terminal));
         }
-        RuntimeMessage::SelectLastOutput(reply) => {
-            let _ = reply.send(select_last_output(inner, terminal));
+        RuntimeMessage::SelectLastCommand { part, reply } => {
+            let _ = reply.send(select_last_command(inner, terminal, part));
         }
-        RuntimeMessage::OutputAt { point, seen, reply } => {
+        RuntimeMessage::CommandAt {
+            point,
+            seen,
+            part,
+            reply,
+        } => {
             gate.catch_up(inner, terminal);
             let _ = reply.send(
-                output_seen_at(inner, terminal, point, &seen)
-                    .map(|output| output.map(|output| output.text)),
+                command_seen_at(inner, terminal, point, &seen, part)
+                    .map(|copied| copied.map(|copied| copied.text)),
             );
         }
-        RuntimeMessage::SelectOutputAt { point, seen, text } => {
+        RuntimeMessage::SelectCommandAt {
+            point,
+            seen,
+            part,
+            text,
+        } => {
             gate.catch_up(inner, terminal);
-            if let Err(error) = select_output_seen_at(inner, terminal, point, &seen, &text) {
+            if let Err(error) = select_command_seen_at(inner, terminal, point, &seen, part, &text) {
                 log::warn!(
                     target: "paneflow::terminal::ghostty",
-                    "the copied output could not be highlighted: {error}"
+                    "the copied command could not be highlighted: {error}"
                 );
             }
         }
@@ -558,7 +568,7 @@ fn abandon_gesture(
     Ok(())
 }
 
-fn select_command_output(
+fn select_copied_range(
     inner: &SessionInner,
     terminal: &mut ghostty::DisplayTerminal,
     range: ghostty::SelectionRange,
@@ -570,39 +580,42 @@ fn select_command_output(
     Ok(())
 }
 
-fn select_last_output(
+fn select_last_command(
     inner: &SessionInner,
     terminal: &mut ghostty::DisplayTerminal,
+    part: ghostty::CommandPart,
 ) -> OutputReply {
-    let Some(output) = terminal.last_output()? else {
+    let Some(copied) = terminal.last_command_part(part)? else {
         return Ok(None);
     };
-    select_command_output(inner, terminal, output.range)?;
-    Ok(Some(output.text))
+    select_copied_range(inner, terminal, copied.range)?;
+    Ok(Some(copied.text))
 }
 
-fn output_seen_at(
+fn command_seen_at(
     inner: &SessionInner,
     terminal: &ghostty::DisplayTerminal,
     point: Point,
     seen: &ghostty::SeenCell,
-) -> ghostty::Result<Option<ghostty::CommandOutput>> {
+    part: ghostty::CommandPart,
+) -> ghostty::Result<Option<ghostty::CommandText>> {
     let point = shown_now(inner, ghostty_point(point), Some(seen), ghostty::Aim::Line);
     match point {
-        Some(point) => terminal.output_at(point.line),
+        Some(point) => terminal.command_part_at(point.line, part),
         None => Ok(None),
     }
 }
 
-fn select_output_seen_at(
+fn select_command_seen_at(
     inner: &SessionInner,
     terminal: &mut ghostty::DisplayTerminal,
     point: Point,
     seen: &ghostty::SeenCell,
+    part: ghostty::CommandPart,
     text: &str,
 ) -> ghostty::Result<()> {
-    match output_seen_at(inner, terminal, point, seen)? {
-        Some(output) if output.text == text => select_command_output(inner, terminal, output.range),
+    match command_seen_at(inner, terminal, point, seen, part)? {
+        Some(copied) if copied.text == text => select_copied_range(inner, terminal, copied.range),
         _ => Ok(()),
     }
 }
@@ -804,7 +817,8 @@ mod tests {
         );
         feed(&mut terminal, b"\r\n\x1b]133;A\x07$ ");
         assert_eq!(
-            select_last_output(&session.inner, &mut terminal).expect("last output"),
+            select_last_command(&session.inner, &mut terminal, ghostty::CommandPart::Output)
+                .expect("last output"),
             Some("2a\n2b".to_owned()),
             "an empty prompt runs no command"
         );
@@ -815,7 +829,8 @@ mod tests {
 
         feed(&mut terminal, b"cd x\r\n\x1b]133;C\x07\x1b]133;A\x07$ ");
         assert_eq!(
-            select_last_output(&session.inner, &mut terminal).expect("last output"),
+            select_last_command(&session.inner, &mut terminal, ghostty::CommandPart::Output)
+                .expect("last output"),
             None
         );
     }

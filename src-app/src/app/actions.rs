@@ -46,6 +46,8 @@ actions!(
         TerminalPaste,
         TerminalSelectAll,
         TerminalCopyLastOutput,
+        TerminalCopyLastCommand,
+        TerminalCopyLastCommandAndOutput,
         ScrollPageUp,
         ScrollPageDown,
         ToggleZoom,

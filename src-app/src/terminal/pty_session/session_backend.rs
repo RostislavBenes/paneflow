@@ -214,16 +214,30 @@ impl TerminalSessionBackend {
         self.ghostty.select_all_text()
     }
 
-    pub(crate) fn select_last_output(&self) -> SelectionCopy {
-        self.ghostty.select_last_output()
+    pub(crate) fn select_last_command(
+        &self,
+        part: paneflow_terminal_ghostty::CommandPart,
+    ) -> SelectionCopy {
+        self.ghostty.select_last_command(part)
     }
 
-    pub(crate) fn output_at(&self, point: Point, seen: SeenCell) -> SelectionCopy {
-        self.ghostty.output_at(point, seen)
+    pub(crate) fn command_at(
+        &self,
+        point: Point,
+        seen: SeenCell,
+        part: paneflow_terminal_ghostty::CommandPart,
+    ) -> SelectionCopy {
+        self.ghostty.command_at(point, seen, part)
     }
 
-    pub(crate) fn select_output_at(&self, point: Point, seen: SeenCell, text: Arc<str>) {
-        self.ghostty.select_output_at(point, seen, text);
+    pub(crate) fn select_command_at(
+        &self,
+        point: Point,
+        seen: SeenCell,
+        part: paneflow_terminal_ghostty::CommandPart,
+        text: Arc<str>,
+    ) {
+        self.ghostty.select_command_at(point, seen, part, text);
     }
 
     pub(crate) fn selection_for_copy(&self) -> SelectionCopy {

@@ -916,19 +916,42 @@ impl GhosttySession {
             .flatten()
     }
 
-    pub(super) fn select_last_output(&self) -> SelectionCopy {
-        output_copy(self.request_within(WHOLE_BUFFER_TIMEOUT, RuntimeMessage::SelectLastOutput))
+    pub(super) fn select_last_command(&self, part: ghostty::CommandPart) -> SelectionCopy {
+        command_copy(self.request_within(WHOLE_BUFFER_TIMEOUT, |reply| {
+            RuntimeMessage::SelectLastCommand { part, reply }
+        }))
     }
 
-    pub(super) fn output_at(&self, point: Point, seen: ghostty::SeenCell) -> SelectionCopy {
-        output_copy(self.request(|reply| RuntimeMessage::OutputAt { point, seen, reply }))
+    pub(super) fn command_at(
+        &self,
+        point: Point,
+        seen: ghostty::SeenCell,
+        part: ghostty::CommandPart,
+    ) -> SelectionCopy {
+        command_copy(self.request(|reply| RuntimeMessage::CommandAt {
+            point,
+            seen,
+            part,
+            reply,
+        }))
     }
 
-    pub(super) fn select_output_at(&self, point: Point, seen: ghostty::SeenCell, text: Arc<str>) {
+    pub(super) fn select_command_at(
+        &self,
+        point: Point,
+        seen: ghostty::SeenCell,
+        part: ghostty::CommandPart,
+        text: Arc<str>,
+    ) {
         let _ = self
             .inner
             .mailbox
-            .try_send_control(RuntimeMessage::SelectOutputAt { point, seen, text });
+            .try_send_control(RuntimeMessage::SelectCommandAt {
+                point,
+                seen,
+                part,
+                text,
+            });
     }
 
     pub(super) fn bind_runtime(&self, runtime_id: Option<&'static str>) {
@@ -1335,7 +1358,7 @@ impl GhosttySession {
     }
 }
 
-fn output_copy(reply: Option<OutputReply>) -> SelectionCopy {
+fn command_copy(reply: Option<OutputReply>) -> SelectionCopy {
     match reply {
         Some(Ok(Some(text))) if !text.is_empty() => SelectionCopy::Text(text),
         Some(Err(ghostty::GhosttyError::LimitExceeded { limit, .. })) => {
@@ -1344,7 +1367,7 @@ fn output_copy(reply: Option<OutputReply>) -> SelectionCopy {
         Some(Err(error)) => {
             log::warn!(
                 target: "paneflow::terminal::ghostty",
-                "the command output could not be read: {error}"
+                "the command could not be read: {error}"
             );
             SelectionCopy::Empty
         }

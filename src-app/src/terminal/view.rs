@@ -2315,8 +2315,8 @@ impl Render for TerminalView {
                     cx.notify();
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_left_release))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_left_release))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up))
             .on_mouse_up_out(MouseButton::Right, cx.listener(Self::handle_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
@@ -2334,9 +2334,22 @@ impl Render for TerminalView {
             )
             .on_action(
                 cx.listener(|this, _: &crate::TerminalCopyLastOutput, _window, cx| {
-                    this.copy_last_output(cx);
+                    this.copy_last_command(paneflow_terminal_ghostty::CommandPart::Output, cx);
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &crate::TerminalCopyLastCommand, _window, cx| {
+                    this.copy_last_command(paneflow_terminal_ghostty::CommandPart::Command, cx);
+                }),
+            )
+            .on_action(cx.listener(
+                |this, _: &crate::TerminalCopyLastCommandAndOutput, _window, cx| {
+                    this.copy_last_command(
+                        paneflow_terminal_ghostty::CommandPart::CommandAndOutput,
+                        cx,
+                    );
+                },
+            ))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .on_action(cx.listener(|this, _: &crate::ScrollPageUp, window, cx| {
                 this.handle_scroll_page_up(window, cx);
@@ -6377,7 +6390,7 @@ mod tests {
 
     #[gpui::test]
     fn a_right_click_copies_the_output_it_landed_on_and_selects_it(cx: &mut gpui::TestAppContext) {
-        use crate::terminal::MenuOutput;
+        use crate::terminal::MenuCopy;
 
         let (terminal, _host, cx) = hosted_terminal(cx);
         focus_terminal(&terminal, cx);
@@ -6387,12 +6400,12 @@ mod tests {
 
         for row in [0, 3, 5, 9] {
             let request = menu_opened_on_row(&terminal, cx, &requests, row);
-            assert!(matches!(request.output, MenuOutput::None), "row {row}");
+            assert!(matches!(request.output, MenuCopy::None), "row {row}");
             assert!(!request.has_selection);
         }
 
         let request = menu_opened_on_row(&terminal, cx, &requests, 2);
-        terminal.update(cx, |view, cx| view.copy_clicked_output(request.output, cx));
+        terminal.update(cx, |view, cx| view.copy_clicked_command(request.output, cx));
         assert_eq!(clipboard_text(cx), Some("1a\n1b".to_owned()));
         eventually(cx, Some((1, 2)), |cx| {
             terminal.read_with(cx, |view, _| {
@@ -6420,7 +6433,7 @@ mod tests {
         );
         terminal.update(cx, |view, _| view.terminal.write_output(later.as_bytes()));
         wait_for_the_grid(&terminal, cx);
-        terminal.update(cx, |view, cx| view.copy_clicked_output(request.output, cx));
+        terminal.update(cx, |view, cx| view.copy_clicked_command(request.output, cx));
         assert_eq!(clipboard_text(cx), Some("1a\n1b".to_owned()));
     }
 
@@ -6486,6 +6499,102 @@ mod tests {
             |_| notices.lock().unwrap().clone(),
         );
         assert_eq!(clipboard_text(cx), Some("2a".to_owned()));
+    }
+
+    const TYPED_COMMANDS: &[u8] = b"\x1b]133;A\x07$ \x1b]133;B\x07echo 1a\r\n\x1b]133;C\x071a\r\n\x1b]133;A\x07$ \x1b]133;B\x07cd x\r\n\x1b]133;C\x07\x1b]133;A\x07$ \x1b]133;B\x07";
+
+    #[gpui::test]
+    fn a_right_click_copies_the_command_alone_or_with_its_output(cx: &mut gpui::TestAppContext) {
+        use crate::terminal::MenuCopy;
+
+        let (terminal, _host, cx) = hosted_terminal(cx);
+        focus_terminal(&terminal, cx);
+        let requests = menu_requests_of(&terminal, cx);
+        terminal.update(cx, |view, _| view.terminal.write_output(TYPED_COMMANDS));
+        wait_for_the_grid(&terminal, cx);
+
+        for row in [0, 1] {
+            let request = menu_opened_on_row(&terminal, cx, &requests, row);
+            terminal.update(cx, |view, cx| {
+                view.copy_clicked_command(request.command, cx);
+            });
+            assert_eq!(clipboard_text(cx), Some("echo 1a".to_owned()), "row {row}");
+            terminal.update(cx, |view, cx| {
+                view.copy_clicked_command(request.command_and_output, cx);
+            });
+            assert_eq!(clipboard_text(cx), Some("echo 1a\n1a".to_owned()));
+        }
+        eventually(cx, Some((0, 2, 1)), |cx| {
+            terminal.read_with(cx, |view, _| {
+                let range = view.terminal.session_backend().selection_range()?;
+                Some((range.start.line.0, range.start.column.0, range.end.line.0))
+            })
+        });
+
+        let silent = menu_opened_on_row(&terminal, cx, &requests, 2);
+        assert!(matches!(silent.output, MenuCopy::None));
+        terminal.update(cx, |view, cx| {
+            view.copy_clicked_command(silent.command_and_output, cx);
+        });
+        assert_eq!(clipboard_text(cx), Some("cd x".to_owned()));
+
+        let current = menu_opened_on_row(&terminal, cx, &requests, 3);
+        assert!(matches!(current.command, MenuCopy::None));
+        assert!(matches!(current.command_and_output, MenuCopy::None));
+    }
+
+    #[gpui::test]
+    fn choosing_a_copy_in_the_menu_keeps_the_clean_command_in_the_clipboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (terminal, _host, cx) = hosted_terminal(cx);
+        focus_terminal(&terminal, cx);
+        let requests = menu_requests_of(&terminal, cx);
+        terminal.update(cx, |view, _| {
+            view.terminal.write_output(
+                b"\x1b]133;A\x07$ \x1b]133;B\x07do\r\n\x1b]133;P;k=s\x07> \x1b]133;B\x07done\r\n\x1b]133;C\x071a\r\n\x1b]133;A\x07$ ",
+            );
+        });
+        wait_for_the_grid(&terminal, cx);
+        let request = menu_opened_on_row(&terminal, cx, &requests, 2);
+        terminal.update(cx, |view, cx| {
+            view.copy_clicked_command(request.command, cx);
+        });
+        eventually(cx, true, |cx| {
+            terminal.read_with(cx, |view, _| {
+                view.terminal.session_backend().selection_range().is_some()
+            })
+        });
+        for position in [
+            gpui::point(gpui::px(60.), gpui::px(60.)),
+            gpui::point(gpui::px(-5.), gpui::px(-5.)),
+        ] {
+            cx.simulate_mouse_up(position, MouseButton::Left, gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(clipboard_text(cx), Some("do\ndone".to_owned()));
+        }
+    }
+
+    #[gpui::test]
+    fn the_last_command_is_copied_or_its_absence_is_told(cx: &mut gpui::TestAppContext) {
+        let (terminal, _host, cx) = hosted_terminal(cx);
+        focus_terminal(&terminal, cx);
+        let notices = notices_of(&terminal, cx);
+        cx.dispatch_action(crate::TerminalCopyLastCommand);
+        eventually(
+            cx,
+            vec!["There is no last command to copy.".to_owned()],
+            |_| notices.lock().unwrap().clone(),
+        );
+        terminal.update(cx, |view, _| {
+            view.terminal.write_output(
+                b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07a\r\n\x1b]133;A\x07$ ",
+            );
+        });
+        cx.dispatch_action(crate::TerminalCopyLastCommand);
+        eventually(cx, Some("ls".to_owned()), clipboard_text);
+        cx.dispatch_action(crate::TerminalCopyLastCommandAndOutput);
+        eventually(cx, Some("ls\na".to_owned()), clipboard_text);
     }
 
     #[gpui::test]
