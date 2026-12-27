@@ -14,6 +14,9 @@ pub mod migrations;
 
 pub use error::UpdateError;
 
+pub(crate) const UPDATES_ENABLED: bool = false;
+pub(crate) const UPDATES_DISABLED_NOTICE: &str = "Updates are turned off in this build";
+
 pub(crate) const LONGEST_PLATFORM_INSTALL: std::time::Duration =
     std::time::Duration::from_secs(15 * 60);
 

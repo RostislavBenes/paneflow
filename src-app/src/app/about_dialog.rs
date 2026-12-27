@@ -204,10 +204,18 @@ impl PaneFlowApp {
         };
         let ui = crate::theme::active_palette();
         let built = build_date_label(BUILD_DATE);
-        let update_button = about_update_button(
-            self.update_pill().as_ref(),
-            self.self_update.update_status.as_ref(),
-        );
+        let update_button = if crate::update::UPDATES_ENABLED {
+            about_update_button(
+                self.update_pill().as_ref(),
+                self.self_update.update_status.as_ref(),
+            )
+        } else {
+            AboutUpdateButton {
+                label: crate::update::UPDATES_DISABLED_NOTICE.to_string(),
+                action: None,
+                emphasized: false,
+            }
+        };
         let update_action = update_button.action;
         let line = |text: String| {
             div()

@@ -18,6 +18,10 @@ impl Startup {
     fn runs_desktop_services(self) -> bool {
         matches!(self, Self::Desktop)
     }
+
+    fn checks_for_updates(self) -> bool {
+        update::UPDATES_ENABLED && self.runs_desktop_services()
+    }
 }
 
 impl PaneFlowApp {
@@ -155,17 +159,17 @@ impl PaneFlowApp {
                 telemetry::id::telemetry_id_with_first_run,
             );
         let telemetry = std::sync::Arc::new(telemetry_client);
-        let (pending_update, check_trigger) = if startup.runs_desktop_services() {
-            let checker =
-                update::checker::spawn_check(std::sync::Arc::clone(&telemetry), app_wake.clone());
+        let (pending_update, check_trigger) = if startup.checks_for_updates() {
+            update::checker::spawn_check(std::sync::Arc::clone(&telemetry), app_wake.clone())
+        } else {
+            update::checker::idle_check()
+        };
+        if startup.runs_desktop_services() {
             Self::spawn_telemetry_flusher(std::sync::Arc::clone(&telemetry), cx);
             #[cfg(target_os = "linux")]
             Self::schedule_coexistence_toast(&install_method, cx);
             Self::schedule_release_toast(cx);
-            checker
-        } else {
-            update::checker::idle_check()
-        };
+        }
         Self::follow_keyboard_layout(cx);
 
         cx.observe_self(|this, cx| this.sync_terminal_visibility(cx))
@@ -781,5 +785,16 @@ pub(crate) fn warn_if_legacy_run_install() {
              to the .tar.gz / .deb / .AppImage formats",
             legacy_bin.display()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Startup;
+
+    #[test]
+    fn a_desktop_start_never_checks_for_updates() {
+        assert!(Startup::Desktop.runs_desktop_services());
+        assert!(!Startup::Desktop.checks_for_updates());
     }
 }
