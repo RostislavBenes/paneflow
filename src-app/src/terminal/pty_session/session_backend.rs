@@ -230,6 +230,10 @@ impl TerminalSessionBackend {
         self.ghostty.command_at(point, seen, part)
     }
 
+    pub(crate) fn mark_output_at(&self, point: Point, seen: SeenCell) -> Option<u64> {
+        self.ghostty.mark_output_at(point, seen)
+    }
+
     pub(crate) fn select_command_at(
         &self,
         point: Point,
@@ -276,9 +280,10 @@ impl TerminalSessionBackend {
     pub(crate) fn set_native_search(
         &self,
         query: String,
+        output: Option<u64>,
         selection: paneflow_terminal_ghostty::InitialSelection,
     ) -> bool {
-        self.ghostty.set_native_search(query, selection)
+        self.ghostty.set_native_search(query, output, selection)
     }
 
     pub(crate) fn select_native_search(&self, previous: bool, generation: u64) -> bool {

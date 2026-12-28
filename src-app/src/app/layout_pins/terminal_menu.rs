@@ -16,9 +16,11 @@ fn menu_request(has_selection: bool, output: MenuCopy) -> TerminalEvent {
     TerminalEvent::OpenContextMenu(TerminalMenuRequest {
         position: point(px(300.), px(200.)),
         has_selection,
+        selected_line: None,
         command: MenuCopy::None,
         output: output.clone(),
         command_and_output: output,
+        output_mark: has_selection.then_some(1),
     })
 }
 
@@ -52,7 +54,8 @@ fn pin_the_terminal_menu_offers_only_what_can_be_copied(cx: &mut TestAppContext)
             row("Copy Command", false),
             row("Copy Output", false),
             row("Copy Command and Output", false),
-            row("Paste", true)
+            row("Paste", true),
+            row("Find\u{2026}", true)
         ]
     );
 
@@ -64,7 +67,8 @@ fn pin_the_terminal_menu_offers_only_what_can_be_copied(cx: &mut TestAppContext)
             row("Copy Command", false),
             row("Copy Output", true),
             row("Copy Command and Output", true),
-            row("Paste", true)
+            row("Paste", true),
+            row("Find in Output\u{2026}", true)
         ]
     );
 }
@@ -124,7 +128,8 @@ fn pin_a_dock_terminal_opens_the_menu_and_reports_a_copy(cx: &mut TestAppContext
             row("Copy Command", false),
             row("Copy Output", false),
             row("Copy Command and Output", false),
-            row("Paste", true)
+            row("Paste", true),
+            row("Find\u{2026}", true)
         ]
     );
     assert_eq!(rig.toasts(), ["Copied"]);

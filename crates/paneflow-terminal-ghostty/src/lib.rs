@@ -55,6 +55,7 @@ native_modules!(
     navigation,
     native_search,
     options,
+    output_search,
     paste,
     persistence,
     screen_format,

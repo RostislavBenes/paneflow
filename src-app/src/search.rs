@@ -11,6 +11,7 @@ pub struct SearchMatch {
 #[derive(Clone, Debug, Default)]
 pub struct NativeSearchState {
     pub query: String,
+    pub output: Option<u64>,
     pub total_matches: usize,
     pub viewport_matches: Vec<SearchMatch>,
     pub selected_match: Option<SearchMatch>,

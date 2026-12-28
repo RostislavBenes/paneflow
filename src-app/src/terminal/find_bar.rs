@@ -24,6 +24,8 @@ const GAP: Pixels = px(4.);
 const DIVIDER_HEIGHT: Pixels = px(18.);
 const BUTTON_SIZE: Pixels = px(24.);
 const FIELD_MIN_WIDTH: Pixels = px(48.);
+const TOGGLE_PADDING: Pixels = px(6.);
+const TOGGLE_RADIUS: Pixels = px(6.);
 const COUNT_TEXT_SIZE: Pixels = px(12.);
 const DISABLED_ALPHA: f32 = 0.45;
 const SHADOW_OFFSET: Pixels = px(4.);
@@ -32,6 +34,7 @@ const SHADOW_ALPHA: f32 = 0.5;
 
 pub(super) struct FindBarParts {
     pub(super) input: AnyElement,
+    pub(super) scope: Option<AnyElement>,
     pub(super) count: Option<AnyElement>,
     pub(super) buttons: [AnyElement; 3],
 }
@@ -91,6 +94,7 @@ pub(super) fn find_bar_shell(parts: FindBarParts, ui: ColorPalette) -> Stateful<
                 .flex_shrink_1()
                 .overflow_hidden()
                 .child(div().flex_none().w_0().h(BUTTON_SIZE))
+                .children(parts.scope)
                 .children(parts.count)
                 .child(
                     div()
@@ -161,6 +165,48 @@ impl TerminalView {
         })
     }
 
+    fn render_output_toggle(&self, ui: ColorPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.search_output?;
+        let on = self.search_in_output;
+        let hover = crate::app::constants::sidebar_tab_hover_background();
+        let toggle = div()
+            .id("find-in-output")
+            .role(gpui::Role::Button)
+            .aria_label("Find in Output")
+            .aria_toggled(if on {
+                gpui::accesskit::Toggled::True
+            } else {
+                gpui::accesskit::Toggled::False
+            })
+            .flex_none()
+            .h(BUTTON_SIZE)
+            .px(TOGGLE_PADDING)
+            .flex()
+            .items_center()
+            .rounded(TOGGLE_RADIUS)
+            .cursor(CursorStyle::Arrow)
+            .text_size(COUNT_TEXT_SIZE)
+            .text_color(if on {
+                ui.text_color
+            } else {
+                ui.text_muted_color
+            })
+            .when(on, |toggle| toggle.bg(hover))
+            .hover(|style| style.bg(hover))
+            .delayed_tooltip(text_tooltip(if on {
+                "Searching this output. Press to search the whole terminal"
+            } else {
+                "Searching the whole terminal. Press to search only the output"
+            }))
+            .on_pointer_press(cx.listener(|this, _, window, cx| {
+                this.focus_search_field(window, cx);
+                let in_output = !this.search_in_output;
+                this.search_in_output(in_output, cx);
+            }))
+            .child(if on { "Output" } else { "All" });
+        Some(toggle.into_any_element())
+    }
+
     pub(super) fn render_find_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let ui = crate::theme::active_palette();
         let found = self.search_match_count() > 0;
@@ -207,6 +253,7 @@ impl TerminalView {
         let bar = find_bar_shell(
             FindBarParts {
                 input: self.search_input.clone().into_any_element(),
+                scope: self.render_output_toggle(ui, cx),
                 count,
                 buttons: [
                     older.into_any_element(),

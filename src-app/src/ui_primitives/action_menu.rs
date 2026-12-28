@@ -214,6 +214,7 @@ pub(crate) enum MenuEntry<A> {
 
 pub(crate) struct ActionMenu<A> {
     entries: Vec<MenuEntry<A>>,
+    filterable: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -270,7 +271,13 @@ impl<A: Clone + 'static> ActionMenu<A> {
     pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
+            filterable: true,
         }
+    }
+
+    pub(crate) fn without_filter(mut self) -> Self {
+        self.filterable = false;
+        self
     }
 
     pub(crate) fn item(mut self, item: MenuItem<A>) -> Self {
@@ -323,7 +330,7 @@ impl<A: Clone + 'static> ActionMenu<A> {
     }
 
     pub(crate) fn shows_search(&self) -> bool {
-        self.items_iter().count() >= SEARCH_MIN_ITEMS
+        self.filterable && self.items_iter().count() >= SEARCH_MIN_ITEMS
     }
 
     pub(crate) fn visible(&self, query: &str) -> Vec<(usize, Vec<Range<usize>>)> {
@@ -1918,5 +1925,6 @@ mod tests {
             .item(MenuItem::new("B", "b"));
         assert!(!short.shows_search());
         assert!(six_items().shows_search());
+        assert!(!six_items().without_filter().shows_search());
     }
 }
