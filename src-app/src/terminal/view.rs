@@ -1698,6 +1698,9 @@ pub enum TerminalEvent {
         window: gpui::AnyWindowHandle,
     },
     FontZoomChanged,
+    RecentCommandsRequested {
+        window: gpui::AnyWindowHandle,
+    },
     FleetSearchRequested {
         query: String,
     },
@@ -2357,6 +2360,11 @@ impl Render for TerminalView {
                     );
                 },
             ))
+            .on_action(cx.listener(|_, _: &crate::ShowRecentCommands, window, cx| {
+                cx.emit(TerminalEvent::RecentCommandsRequested {
+                    window: window.window_handle(),
+                });
+            }))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .on_action(cx.listener(|this, _: &crate::ScrollPageUp, window, cx| {
                 this.handle_scroll_page_up(window, cx);

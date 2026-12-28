@@ -77,6 +77,12 @@ pub(super) enum RuntimeMessage {
         part: ghostty::CommandPart,
         text: Arc<str>,
     },
+    FindCommand {
+        prompts_below: usize,
+        text: Arc<str>,
+        select: bool,
+        reply: SyncSender<ghostty::Result<Option<CommandOnScreen>>>,
+    },
     TextEnds {
         output_at: Option<(Point, ghostty::SeenCell)>,
         reply: SyncSender<ghostty::Result<Option<ghostty::TextEnds>>>,

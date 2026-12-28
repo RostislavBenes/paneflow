@@ -589,6 +589,7 @@ impl Session {
             self.rest.try_again_in(self.rest.wait);
             return;
         }
+        self.recent_commands.keep_places(&terminal);
         self.rest.asleep = Some(Asleep {
             compression_supported: terminal
                 .memory_usage()
@@ -635,7 +636,10 @@ impl Session {
             Err(error) => Err((facts, error)),
         };
         match woken {
-            Ok(terminal) => self.terminal = Some(terminal),
+            Ok(mut terminal) => {
+                self.recent_commands.put_back(&mut terminal);
+                self.terminal = Some(terminal);
+            }
             Err((facts, error)) => {
                 log::error!(
                     "paneflow-host: the contents of the terminal of pid={} could not be brought back: {error}",

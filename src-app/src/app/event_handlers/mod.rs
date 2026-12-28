@@ -465,6 +465,9 @@ impl PaneFlowApp {
             terminal::TerminalEvent::FontZoomChanged => {
                 self.save_session(cx);
             }
+            terminal::TerminalEvent::RecentCommandsRequested { window } => {
+                self.request_recent_commands(&terminal, *window, cx);
+            }
             terminal::TerminalEvent::FleetSearchRequested { query } => {
                 self.start_fleet_search(query.clone(), cx);
             }

@@ -217,3 +217,95 @@ fn pin_the_terminal_menu_sends_to_the_agents_of_the_other_panes(cx: &mut TestApp
     open_menu(&mut rig, false, MenuCopy::None);
     assert_eq!(last(&mut rig, 1), [row("Send Output to Agent", false)]);
 }
+
+fn listed_command(
+    id: u64,
+    text: &str,
+    outcome: paneflow_api::methods::recent_commands::CommandOutcome,
+    shown: bool,
+) -> paneflow_api::methods::recent_commands::RecentCommand {
+    paneflow_api::methods::recent_commands::RecentCommand {
+        id,
+        command: text.to_owned(),
+        cut: false,
+        outcome,
+        exit_code: None,
+        started_at_ms: 1,
+        duration_ms: 1,
+        cwd: None,
+        shown,
+        prompts_below: None,
+    }
+}
+
+#[gpui::test]
+fn pin_the_recent_commands_filter_keep_their_selection_and_refuse_what_is_gone(
+    cx: &mut TestAppContext,
+) {
+    use paneflow_api::methods::recent_commands::{CommandOutcome, RecentCommandsResult};
+
+    if super::ran_in_its_own_home(
+        pin_the_recent_commands_filter_keep_their_selection_and_refuse_what_is_gone,
+    ) {
+        return;
+    }
+    let mut rig = Rig::mount(cx);
+    rig.workspace("alpha");
+    let name = rig.names()[0].1.clone();
+    let terminal = rig.terminal(&name);
+    let key = |key: &'static str| gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(key).expect("a key"),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    let mut commands = vec![
+        listed_command(2, "sleep 9", CommandOutcome::Running, true),
+        listed_command(1, "make", CommandOutcome::Failed, false),
+        listed_command(0, "ls", CommandOutcome::Succeeded, true),
+    ];
+    let list = |commands: &[_]| {
+        Some(RecentCommandsResult {
+            commands: commands.to_vec(),
+            cwd: None,
+        })
+    };
+    rig.act(|app, window, cx| {
+        app.open_recent_commands(&terminal, window, cx);
+        let generation = app.recent_commands_generation;
+        assert!(!app.recent_commands_read(generation - 1, list(&commands), cx));
+        assert!(app.recent_commands_read(generation, list(&commands), cx));
+        assert_eq!(app.recent_command_rows(), ["sleep 9", "make", "ls"]);
+
+        app.handle_recent_commands_key_down(&key("down"), window, cx);
+        commands.insert(0, listed_command(3, "pwd", CommandOutcome::Running, true));
+        app.recent_commands_read(generation, list(&commands), cx);
+        assert_eq!(app.selected_recent_command_text().as_deref(), Some("make"));
+        app.handle_recent_commands_key_down(&key("enter"), window, cx);
+        app.handle_recent_commands_key_down(
+            &key(if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            }),
+            window,
+            cx,
+        );
+        assert!(
+            app.recent_commands.is_some(),
+            "a refusal keeps the list open"
+        );
+
+        app.handle_recent_commands_key_down(&key("tab"), window, cx);
+        assert_eq!(app.recent_command_rows(), ["make"]);
+        app.handle_recent_commands_key_down(&key("escape"), window, cx);
+        assert!(app.recent_commands.is_none());
+        assert!(!app.recent_commands_read(generation, list(&commands), cx));
+    });
+    assert_eq!(
+        rig.toasts(),
+        [
+            "This command is no longer in the terminal.",
+            "A command is still running in this terminal."
+        ]
+    );
+}

@@ -27,7 +27,7 @@ use paneflow_host::{HostClient, HostClientError, InputOrigin};
 use super::clipboard_gate::ClipboardGate;
 use super::host_link::{CheckpointPayload, HostAttachment, HostLinkEnd, HostLinkState};
 use super::marks::{CommandMark, MarkKind, Osc133Scanner, RawMark, SharedMarkRing};
-use super::pty_session::SelectionCopy;
+use super::pty_session::{CommandOnScreen, FoundOutput, SelectionCopy};
 use super::scroll_motion::ScrollRefusal;
 use super::service_detector::ServiceOutputTail;
 use super::types::{
@@ -961,6 +961,22 @@ impl GhosttySession {
             part,
             reply,
         }))
+    }
+
+    pub(super) fn find_command(
+        &self,
+        prompts_below: usize,
+        text: Arc<str>,
+        select: bool,
+    ) -> Option<CommandOnScreen> {
+        self.request_within(WHOLE_BUFFER_TIMEOUT, |reply| RuntimeMessage::FindCommand {
+            prompts_below,
+            text,
+            select,
+            reply,
+        })
+        .and_then(Result::ok)
+        .flatten()
     }
 
     pub(super) fn text_ends(

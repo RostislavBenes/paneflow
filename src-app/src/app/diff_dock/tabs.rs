@@ -144,6 +144,7 @@ impl PaneFlowApp {
                 | TerminalEvent::Notice(_)
                 | TerminalEvent::OpenCodePath { .. }
                 | TerminalEvent::PickCodePath { .. }
+                | TerminalEvent::RecentCommandsRequested { .. }
                 | TerminalEvent::TreeFileDropped { .. } => {
                     this.handle_terminal_event(terminal, event, cx);
                 }

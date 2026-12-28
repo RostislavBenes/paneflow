@@ -31,9 +31,9 @@ const MAX_CELL_BYTES: usize = 4;
 const RIGHT_PROMPT_GAP: usize = 2;
 const RIGHT_PROMPT_MARGIN: usize = 2;
 
-struct PromptRows {
-    first: i32,
-    last: i32,
+pub(crate) struct PromptRows {
+    pub(crate) first: i32,
+    pub(crate) last: i32,
 }
 
 impl DisplayTerminal {
@@ -62,7 +62,7 @@ impl DisplayTerminal {
             .transpose()
     }
 
-    fn ends_of(&self, range: SelectionRange) -> Result<TextEnds> {
+    pub(crate) fn ends_of(&self, range: SelectionRange) -> Result<TextEnds> {
         let columns = self.grid_geometry()?.cols;
         let rows = i32::try_from(MAX_SELECTION_BYTES / (columns * MAX_CELL_BYTES))
             .unwrap_or(i32::MAX)
@@ -167,7 +167,7 @@ impl DisplayTerminal {
         Ok(self.typed_in(&rows)?.map(|command| (rows, command)))
     }
 
-    fn last_command(&self) -> Result<Option<(PromptRows, CommandText)>> {
+    pub(crate) fn last_command(&self) -> Result<Option<(PromptRows, CommandText)>> {
         let oldest = self.oldest_line()?;
         if let Some(started) = &self.last_output_start {
             let Some(start) = started.now()? else {
@@ -201,7 +201,7 @@ impl DisplayTerminal {
         Ok(None)
     }
 
-    fn prompt_rows_at_or_above(&self, line: i32) -> Result<Option<PromptRows>> {
+    pub(crate) fn prompt_rows_at_or_above(&self, line: i32) -> Result<Option<PromptRows>> {
         let oldest = self.oldest_line()?;
         let mut last = line;
         while self.prompt_row(last)? == PromptRow::None {
@@ -224,7 +224,7 @@ impl DisplayTerminal {
         Ok(Some(PromptRows { first, last }))
     }
 
-    fn typed_in(&self, rows: &PromptRows) -> Result<Option<CommandText>> {
+    pub(crate) fn typed_in(&self, rows: &PromptRows) -> Result<Option<CommandText>> {
         let mut text = String::new();
         let mut range: Option<SelectionRange> = None;
         let mut line = rows.first;
@@ -397,7 +397,7 @@ impl DisplayTerminal {
         terminal_get::<TerminalCursorY>(self.terminal.raw()).map(i32::from)
     }
 
-    fn screen_rows(&self) -> Result<i32> {
+    pub(crate) fn screen_rows(&self) -> Result<i32> {
         terminal_get::<TerminalRows>(self.terminal.raw()).map(i32::from)
     }
 
@@ -437,7 +437,7 @@ impl DisplayTerminal {
             .map_err(|_| GhosttyError::AbiMismatch("scrollback does not fit i32".into()))
     }
 
-    fn derive_output(&self, line: i32) -> Result<Option<sys::GhosttySelection>> {
+    pub(crate) fn derive_output(&self, line: i32) -> Result<Option<sys::GhosttySelection>> {
         let reference = self.grid_ref(Point::new(line, 0))?;
         let mut output = empty_selection();
         let result = unsafe {
@@ -450,7 +450,7 @@ impl DisplayTerminal {
         Ok(Some(output))
     }
 
-    fn read_output(&self, output: &sys::GhosttySelection) -> Result<CommandText> {
+    pub(crate) fn read_output(&self, output: &sys::GhosttySelection) -> Result<CommandText> {
         Ok(CommandText {
             range: self.selection_range_of(output)?,
             text: self.bounded_text_of(output)?,

@@ -52,6 +52,7 @@ actions!(
         TerminalCopyLastOutput,
         TerminalCopyLastCommand,
         TerminalCopyLastCommandAndOutput,
+        ShowRecentCommands,
         ScrollPageUp,
         ScrollPageDown,
         ToggleZoom,

@@ -1220,6 +1220,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         kind: Kind::Action("terminal_copy_last_command_and_output"),
     },
     Command {
+        label: "Recent commands",
+        icon: Some("icons/palette/command-line.svg"),
+        keywords: "history shell errors failed exit jump output",
+        needs: Needs::Terminal,
+        section: Section::Terminal,
+        kind: Kind::Action("show_recent_commands"),
+    },
+    Command {
         label: "Insert path",
         icon: Some("icons/palette/folder-search.svg"),
         keywords: "file folder directory browse fuzzy find cwd picker",

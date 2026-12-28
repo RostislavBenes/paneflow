@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::program_records::{ProgramRecordsParams, ProgramRecordsResult, ResumeRecordsResult};
+use super::recent_commands::{RecentCommandsParams, RecentCommandsResult};
 use super::{EnvMap, NO_FALLBACK, NoParams, WriteScope};
 use crate::descriptor::{Audience, Owner, Reply};
 
@@ -214,6 +215,20 @@ method! {
         params: ProgramRecordsParams,
         result: ProgramRecordsResult,
         examples: [({"session": "123e4567-e89b-42d3-a456-426614174000"} => {"records": [{"id": "build", "state": "working", "app": "cargo", "effective_app": "cargo", "updated_at_ms": 1, "generation": 1000, "owner": {"pid": 4242, "name": "cargo"}}]})],
+    }
+}
+
+method! {
+    SessionRecentCommands {
+        name: "session.recent_commands",
+        summary: "List the last 200 commands a shell with Paneflow's integration ran in a terminal, with how each one ended. The server keeps them in memory while the terminal runs.",
+        owner: HOST,
+        fallback: NO_FALLBACK,
+        audience: Audience::Anyone,
+        reply: Reply::Ready,
+        params: RecentCommandsParams,
+        result: RecentCommandsResult,
+        examples: [({"session": "123e4567-e89b-42d3-a456-426614174000"} => {"commands": [{"id": 4, "command": "cargo test", "outcome": "failed", "exit_code": 101, "started_at_ms": 1, "duration_ms": 1200, "cwd": "/home/u/app", "shown": true}], "cwd": "/home/u/app"})],
     }
 }
 

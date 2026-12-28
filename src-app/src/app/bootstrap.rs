@@ -315,6 +315,19 @@ impl PaneFlowApp {
             this.file_finder_query_changed(query, cx);
         })
         .detach();
+        let recent_commands_input = cx.new(|cx| {
+            crate::widgets::text_input::TextInput::new("", "Search commands…", cx)
+                .with_accessible_name("Search commands")
+                .with_caret_trail()
+        });
+        cx.observe(
+            &recent_commands_input,
+            |this: &mut PaneFlowApp, input, cx| {
+                let query = input.read(cx).value();
+                this.recent_commands_query_changed(query, cx);
+            },
+        )
+        .detach();
 
         crate::workspace::worktree::set_worktrees_root(cached_config.worktrees.dir_path());
         let theme_mode = crate::ThemeMode::from_config(
@@ -494,6 +507,9 @@ impl PaneFlowApp {
             files_tree_resize: None,
             files_tree_resize_focus: cx.focus_handle(),
             file_finder: None,
+            recent_commands: None,
+            recent_commands_input,
+            recent_commands_generation: 0,
             file_finder_input,
             dock_file_opens: Default::default(),
             files_sidebar_animation: None,

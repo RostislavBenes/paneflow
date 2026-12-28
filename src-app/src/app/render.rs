@@ -1356,6 +1356,9 @@ impl Render for PaneFlowApp {
         if self.file_finder.is_some() {
             app_content = app_content.child(self.render_file_finder(window, cx));
         }
+        if self.recent_commands.is_some() {
+            app_content = app_content.child(self.render_recent_commands(window, cx));
+        }
 
         let shell = crate::window_chrome::csd::client_side_window_shell(
             app_content,

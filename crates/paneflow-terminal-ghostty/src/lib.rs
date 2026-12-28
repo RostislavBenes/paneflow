@@ -17,6 +17,7 @@ mod model;
 pub mod osc7;
 mod program_facts;
 pub mod program_status;
+mod prompt_marks;
 mod recent_requests;
 mod search;
 mod viewport;
@@ -42,6 +43,7 @@ native_modules!(
     clipboard_watch,
     client_pointer,
     color,
+    command_marks,
     command_output,
     constructor,
     engine,
@@ -85,6 +87,8 @@ pub use client_pointer::{ClientPointer, PointerOutcome, SelectedText};
 #[cfg(ghostty_native)]
 pub use color::{PALETTE_LEN, PaletteMask, default_palette, generate_palette};
 #[cfg(ghostty_native)]
+pub use command_marks::FoundCommand;
+#[cfg(ghostty_native)]
 pub use command_output::{CommandPart, CommandText, TextEnds};
 #[cfg(ghostty_native)]
 pub use engine::{FeedStop, HistoryClear, Reached};
@@ -118,6 +122,7 @@ pub use paste::encode_paste;
 #[cfg(ghostty_native)]
 pub use png_image::{decode_png, install_png_decoder};
 pub use program_facts::{ProgramFacts, ProgramProgress, is_executable_path_title};
+pub use prompt_marks::{MarkKind, Osc133Scanner, RawMark};
 pub use recent_requests::{
     MAX_RECENT_NOTIFICATIONS, RecentCopy, RecentNotification, RecentRequests,
 };

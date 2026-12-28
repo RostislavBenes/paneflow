@@ -4627,6 +4627,14 @@ impl SessionHost {
         }
     }
 
+    pub fn recent_commands(
+        &self,
+        session: &SessionId,
+        only: Option<u64>,
+    ) -> Result<paneflow_api::methods::recent_commands::RecentCommandsResult, HostError> {
+        self.with_live_runtime(session, None, |runtime| runtime.recent_commands(only))
+    }
+
     pub fn clear_history(
         &self,
         session: &SessionId,

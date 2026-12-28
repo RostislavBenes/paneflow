@@ -330,6 +330,15 @@ pub(super) fn handle_terminal_command(
                     .map(|copied| copied.map(|copied| copied.text)),
             );
         }
+        RuntimeMessage::FindCommand {
+            prompts_below,
+            text,
+            select,
+            reply,
+        } => {
+            gate.catch_up(inner, terminal);
+            let _ = reply.send(find_command(inner, terminal, prompts_below, &text, select));
+        }
         RuntimeMessage::TextEnds { output_at, reply } => {
             gate.catch_up(inner, terminal);
             let _ = reply.send(match output_at {
@@ -614,6 +623,38 @@ fn select_last_command(
     };
     select_copied_range(inner, terminal, copied.range)?;
     Ok(Some(copied.text))
+}
+
+fn find_command(
+    inner: &SessionInner,
+    terminal: &mut ghostty::DisplayTerminal,
+    prompts_below: usize,
+    text: &str,
+    select: bool,
+) -> ghostty::Result<Option<CommandOnScreen>> {
+    let Some(command) = terminal.find_command(prompts_below, text)? else {
+        return Ok(None);
+    };
+    let line = command.range.start.line;
+    if select {
+        select_copied_range(inner, terminal, command.range)?;
+        return Ok(Some(CommandOnScreen {
+            line,
+            output: FoundOutput::None,
+        }));
+    }
+    let output = match terminal.output_of(&command) {
+        Ok(Some(output)) => FoundOutput::Text(output.text),
+        Ok(None) => FoundOutput::None,
+        Err(ghostty::GhosttyError::LimitExceeded { limit, .. }) => terminal
+            .output_ends_of(&command)?
+            .map_or(FoundOutput::None, |ends| FoundOutput::TooLarge {
+                limit,
+                ends,
+            }),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(CommandOnScreen { line, output }))
 }
 
 fn command_seen_at(

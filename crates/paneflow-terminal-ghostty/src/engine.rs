@@ -57,6 +57,7 @@ pub struct DisplayTerminal {
     pub(crate) gesture: Option<crate::selection_gesture::GestureHandle>,
     pub(crate) client_hands: crate::client_pointer::ClientHands,
     pub(crate) last_output_start: Option<crate::client_pointer::TrackedCell>,
+    pub(crate) command_marks: crate::command_marks::CommandMarks,
     pub(crate) marked_output: Option<crate::output_search::MarkedOutput>,
     pub(crate) output_marks: u64,
     pub(crate) output_search: Option<crate::output_search::OutputSearch>,

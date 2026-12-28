@@ -235,6 +235,11 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         context: Some("Terminal"),
     },
     DefaultBinding {
+        key: "secondary-shift-h",
+        action_name: "show_recent_commands",
+        context: Some("Terminal"),
+    },
+    DefaultBinding {
         key: "shift-pageup",
         action_name: "scroll_page_up",
         context: Some("Terminal"),
