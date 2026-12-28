@@ -370,6 +370,9 @@ impl PaneFlowApp {
                 ws.propagate_config(&self.cached_config, cx);
             }
         }
+        if !nested && key == "adaptive_color_palette" {
+            crate::theme::publish_theme_generation(cx);
+        }
         if !nested && key == "reduce_motion" {
             crate::ui_primitives::set_reduce_motion(self.cached_config.reduce_motion_enabled(), cx);
         }
@@ -542,8 +545,12 @@ impl PaneFlowApp {
         use crate::settings::tabs::terminal::{FontMatches, FontPick};
 
         let default_font = crate::terminal::element::resolve_font_family(None);
-        let value = match FontMatches::new(&self.mono_font_names, &default_font, &self.font_search)
-            .first()
+        let value = match FontMatches::new(
+            &self.terminal_font_names(),
+            &default_font,
+            &self.font_search,
+        )
+        .first()
         {
             Some(FontPick::Default) => serde_json::Value::Null,
             Some(FontPick::Named(name)) => serde_json::Value::String(name.to_string()),
@@ -818,6 +825,7 @@ fn terminal_key_repaints_open_terminals(key: &str) -> bool {
             | "cursor_color"
             | "minimum_contrast"
             | "smooth_cursor_movement"
+            | "cursor_rounded"
             | "cursor_shader"
     )
 }
@@ -1001,6 +1009,7 @@ mod tests {
             "cursor_color",
             "minimum_contrast",
             "smooth_cursor_movement",
+            "cursor_rounded",
             "cursor_shader",
         ] {
             assert!(terminal_key_repaints_open_terminals(key), "{key}");

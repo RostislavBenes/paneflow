@@ -2694,7 +2694,7 @@ paneflow.layout.adopt = function(params) end
 
 ---@class paneflow.layout.apply.params
 ---@field guards? table[] With ops, require surfaces the batch closes or renames to still be in their requested workspaces or tabs
----@field idempotency_key? string Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; a connection that speaks an API revision before this field is refused
+---@field idempotency_key? string Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; it holds for 10 minutes, for the client that sent it and until the server restarts, and each `paneflow api call` is a new client; a connection that speaks an API revision before this field is refused
 ---@field ids_from? integer The client's next id when it applied the op; ids the op allocates are taken from the client's leases from here
 ---@field op? table One op, applied with ids the client leased; exclusive with ops
 ---@field ops? table[] Ops applied in order, all or none. The server assigns every new id: name each element an op creates with its own placeholder id of 2^52 or more, which later ops of the request may name, and read the ids the server gave in the answer's ids
@@ -3275,6 +3275,7 @@ paneflow.surface.announcements = function(params) end
 ---@class paneflow.surface.call.params
 ---@field args? table Checked against the input_schema of the method
 ---@field method string Name of a method of the surface's type, such as send_text
+---@field run? string The run this call is meant for, as surface.describe gave it. When the surface runs a later program, the call is refused with reason program_replaced and nothing runs
 ---@field surface_id integer
 
 ---@class paneflow.surface.call.result
@@ -3309,7 +3310,7 @@ paneflow.surface.close = function(params) end
 ---@field detached? boolean Create it outside every tab: it runs and is listed, and surface.place shows it. Exclusive with direction
 ---@field direction? "horizontal"|"vertical" Split the pane this way: horizontal stacks the panes, vertical puts them side by side. Absent adds a pane to the group of the other surface
 ---@field host? string The host to run the surface on, as the ID of a record from hosts.list. The surface appears in this layout and the host's server runs it. Leave it out to run it on this server
----@field idempotency_key? string Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; a connection that speaks an API revision before this field is refused
+---@field idempotency_key? string Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; it holds for 10 minutes, for the client that sent it and until the server restarts, and each `paneflow api call` is a new client; a connection that speaks an API revision before this field is refused
 ---@field label? string Name of the surface, cut after 64 characters
 ---@field options? table Checked against the options_schema of the variant. For terminal.shell, command can be a line of shell input or a list of the program and its arguments. Choose shell none to run the list directly.
 ---@field surface_id? integer Create it beside this surface; the shown tab's first pane when absent
@@ -3339,6 +3340,7 @@ paneflow.surface.create = function(params) end
 
 ---@class paneflow.surface.describe.result
 ---@field api table
+---@field run? string
 ---@field surface table
 
 ---Describe one surface: where it is, its type, and the methods and events it has.
@@ -3385,6 +3387,7 @@ paneflow.surface.disown = function(params) end
 ---@class paneflow.surface.event.params
 ---@field attachment? table
 ---@field event table
+---@field run? string For a surface that is not a terminal: the run this event is meant for, as surface.describe gave it. A later program refuses it with reason program_replaced
 ---@field surface_id integer
 ---@field workspace_id integer
 
@@ -3435,7 +3438,7 @@ paneflow.surface.list = function(params) end
 
 ---@class paneflow.surface.open.params
 ---@field direction? "horizontal"|"vertical"
----@field idempotency_key? string Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; a connection that speaks an API revision before this field is refused
+---@field idempotency_key? string Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; it holds for 10 minutes, for the client that sent it and until the server restarts, and each `paneflow api call` is a new client; a connection that speaks an API revision before this field is refused
 ---@field index? integer
 ---@field items table[]
 ---@field surface_id? integer The visible surface to split. Uses the focused pane when absent.
@@ -3625,7 +3628,7 @@ paneflow.surface.send_text = function(params) end
 ---@field cwd? string
 ---@field direction "horizontal"|"vertical" horizontal stacks the panes, vertical puts them side by side
 ---@field env? table<string, string>
----@field idempotency_key? string Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; a connection that speaks an API revision before this field is refused
+---@field idempotency_key? string Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; it holds for 10 minutes, for the client that sent it and until the server restarts, and each `paneflow api call` is a new client; a connection that speaks an API revision before this field is refused
 ---@field label? string
 ---@field managed_worktree? table
 ---@field name? string Alias of label
@@ -4297,7 +4300,7 @@ paneflow.workspace.close = function(params) end
 
 ---@class paneflow.workspace.create.params
 ---@field cwd? string Directory of the first pane; it must exist
----@field idempotency_key? string Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; a connection that speaks an API revision before this field is refused
+---@field idempotency_key? string Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; it holds for 10 minutes, for the client that sent it and until the server restarts, and each `paneflow api call` is a new client; a connection that speaks an API revision before this field is refused
 ---@field layout? table
 ---@field name? string Workspace title
 ---@field space? string Space by name or id; the active space when absent
@@ -4488,7 +4491,7 @@ paneflow.workspace.list_clients = function(params) end
 paneflow.workspace.list_surfaces = function(params) end
 
 ---@class paneflow.workspace.restore_layout.params
----@field idempotency_key? string Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; a connection that speaks an API revision before this field is refused
+---@field idempotency_key? string Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; it holds for 10 minutes, for the client that sent it and until the server restarts, and each `paneflow api call` is a new client; a connection that speaks an API revision before this field is refused
 ---@field layout table Holds at least one pane, and no more than the panes_per_tab limit of server.status
 
 ---@class paneflow.workspace.restore_layout.result
@@ -4517,7 +4520,7 @@ paneflow.workspace.restore_layout = function(params) end
 paneflow.workspace.select = function(params) end
 
 ---@class paneflow.workspace.up.params
----@field idempotency_key? string Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; a connection that speaks an API revision before this field is refused
+---@field idempotency_key? string Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; it holds for 10 minutes, for the client that sent it and until the server restarts, and each `paneflow api call` is a new client; a connection that speaks an API revision before this field is refused
 ---@field layout? string Layout preset
 ---@field name? string Workspace title
 ---@field panes table[]

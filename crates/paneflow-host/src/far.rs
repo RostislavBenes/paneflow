@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -23,17 +23,23 @@ use serde_json::{Map, Value, json};
 use crate::agent::AgentEvent;
 use crate::data_stream::{StreamMessage, TERMINAL_SUBPROTOCOL, read_snapshot};
 use crate::host::{CellSize, CreatedSession, HostError, SessionAppearance, SessionHost};
-use crate::protocol::{ERR_CONFLICT, ERR_HOST_UNREACHABLE, ERR_INTERNAL, ERR_INVALID_PARAMS};
+use crate::protocol::{
+    ERR_BUSY, ERR_CONFLICT, ERR_HOST_UNREACHABLE, ERR_INTERNAL, ERR_INVALID_PARAMS,
+    ERR_LAUNCH_PENDING, ERR_SHUTTING_DOWN,
+};
 use crate::ssh::Questions;
 use crate::worker_lane::ERR_NOT_FOUND;
 
 mod blocks;
 mod heard;
+pub(crate) mod receipt;
 mod records;
 mod relay;
+mod runs;
 mod surface_data;
 mod terminal;
 
+use receipt::{LossGap, Report};
 pub(crate) use terminal::{FarChild, FarPty};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -55,6 +61,15 @@ pub(crate) fn told(reason: &str) -> String {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn may_answer_later(error: &LinkError) -> bool {
+    error.is_capacity_refusal()
+        || error.is_caller_undecided()
+        || matches!(
+            crate::client::legacy_code(error),
+            ERR_BUSY | ERR_LAUNCH_PENDING | ERR_SHUTTING_DOWN
+        )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +98,12 @@ impl FarError {
 
     fn unreachable(message: impl Into<String>) -> Self {
         Self::new(ERR_HOST_UNREACHABLE, message)
+    }
+
+    fn names_a_replaced_program(&self) -> bool {
+        self.data
+            .as_ref()
+            .is_some_and(|data| data["reason"] == paneflow_api::methods::terminal::PROGRAM_REPLACED)
     }
 
     fn answered(label: &str, error: LinkError) -> Self {
@@ -137,10 +158,14 @@ pub struct FarVariant {
 
 pub enum FarSurfaceRequest {
     Actions,
-    Event(paneflow_api::methods::surface::SurfaceEvent),
+    Event {
+        event: paneflow_api::methods::surface::SurfaceEvent,
+        run: Option<String>,
+    },
     Call {
         method: String,
         args: Option<Map<String, Value>>,
+        run: Option<String>,
     },
 }
 
@@ -175,6 +200,10 @@ impl FarBlock {
         )
     }
 
+    pub fn run(&self) -> Option<String> {
+        self.machine.runs.described(self.surface)
+    }
+
     pub fn stream(&self, stream: crate::worker_lane::SurfaceStream) {
         surface_data::relay(
             &self.machine,
@@ -188,6 +217,7 @@ impl FarBlock {
 
 impl Drop for FarBlock {
     fn drop(&mut self) {
+        self.machine.runs.forget(self.surface);
         if self.saved.get().is_some() {
             self.machine.live_blocks.fetch_sub(1, Ordering::AcqRel);
             return;
@@ -224,7 +254,12 @@ impl From<paneflow_wire::ApiError> for FarError {
 
 impl From<HostError> for FarError {
     fn from(error: HostError) -> Self {
-        Self::new(ERR_INTERNAL, error.to_string())
+        let code = match &error {
+            HostError::SessionNotLive(_) => crate::protocol::ERR_SESSION_NOT_LIVE,
+            HostError::LaunchPending(_) => crate::protocol::ERR_LAUNCH_PENDING,
+            _ => ERR_INTERNAL,
+        };
+        Self::new(code, error.to_string())
     }
 }
 
@@ -243,6 +278,7 @@ pub struct Machine {
     opening: AtomicUsize,
     live_blocks: AtomicUsize,
     surface_clients: surface_data::SurfaceClients,
+    runs: runs::Runs,
     relays: Arc<Relays>,
 }
 
@@ -481,6 +517,7 @@ impl Machine {
             opening: AtomicUsize::new(0),
             live_blocks: AtomicUsize::new(0),
             surface_clients: surface_data::SurfaceClients::default(),
+            runs: runs::Runs::default(),
             relays: Arc::clone(relays),
         })
     }
@@ -501,28 +538,65 @@ impl Machine {
         client: Option<(&str, u64, Option<&Weak<SessionHost>>)>,
         request: FarSurfaceRequest,
     ) -> Result<Value, FarError> {
-        let (method, params) = match request {
-            FarSurfaceRequest::Actions => ("surface.actions", json!({"surface_id": surface_id})),
-            FarSurfaceRequest::Event(event) => {
+        let (method, mut params, meant_for) = match request {
+            FarSurfaceRequest::Actions => {
+                ("surface.actions", json!({"surface_id": surface_id}), None)
+            }
+            FarSurfaceRequest::Event { event, run } => {
                 let (_, workspace, _) =
                     client.ok_or_else(|| FarError::invalid("a surface event needs a client"))?;
                 (
                     "surface.event",
                     json!({"surface_id": surface_id, "workspace_id": workspace, "event": event}),
+                    Some(run),
                 )
             }
-            FarSurfaceRequest::Call { method, args } => (
+            FarSurfaceRequest::Call { method, args, run } => (
                 "surface.call",
                 json!({"surface_id": surface_id, "method": method, "args": args}),
+                Some(run),
             ),
         };
-        if let Some((client, workspace, host)) = client {
+        if let Some(run) = meant_for.and_then(|run| {
+            run.or_else(|| {
+                self.runs
+                    .shown_to_the_sender(surface_id)
+                    .or_else(|| self.learn_run(surface_id))
+            })
+        }) {
+            params["run"] = json!(run);
+            if !self.link.supports(method, &params) {
+                params["run"].take();
+            }
+        }
+        let answer = if let Some((client, workspace, host)) = client {
             let link = self.surface_clients.link(self, client, workspace, host)?;
             link.call(method, params, CALL_TIMEOUT)
                 .map_err(|error| FarError::answered(&self.label, error))
         } else {
             self.call(method, params)
+        };
+        answer.inspect_err(|error| {
+            if error.names_a_replaced_program()
+                && let Some(run) = self.learn_run(surface_id)
+                && let Some(told) = receipt::Sender::current()
+            {
+                self.runs.shows(surface_id, &told.client, run);
+            }
+        })
+    }
+
+    fn learn_run(&self, surface_id: u64) -> Option<String> {
+        let named = json!({"surface_id": surface_id, "run": ""});
+        if !self.link.supports("surface.call", &named) {
+            return None;
         }
+        let described = self
+            .call("surface.describe", json!({"surface_id": surface_id}))
+            .ok()?;
+        let run = described["run"].as_str()?.to_owned();
+        self.runs.learned(surface_id, run.clone());
+        Some(run)
     }
 
     fn variant(&self, asked: &str) -> Result<Option<FarVariant>, FarError> {
@@ -701,11 +775,32 @@ impl Machine {
         }
     }
 
+    fn call_while_it_starts(&self, method: &str, payload: Value) -> Result<Value, FarError> {
+        self.link
+            .call(method, payload, CALL_TIMEOUT)
+            .map_err(|error| {
+                if may_answer_later(&error) {
+                    FarError::unreachable(format!("{}: {}", self.label, error.message))
+                } else {
+                    FarError::answered(&self.label, error)
+                }
+            })
+    }
+
+    fn running_program(&self, session: &str) -> Result<u64, FarError> {
+        const METHOD: &str = "session.inspect";
+        let known = self.call_while_it_starts(METHOD, json!({"session": session}))?;
+        known["generation"].as_u64().ok_or_else(|| {
+            FarError::unreachable(format!(
+                "{} did not say which program its terminal runs",
+                self.label
+            ))
+        })
+    }
+
     fn follow(&self, session: &str) -> Result<DataStream, FarError> {
-        let issued = self.call(
-            "data.connect",
-            json!({"session": session, "subprotocol": TERMINAL_SUBPROTOCOL}),
-        )?;
+        let asked = json!({"session": session, "subprotocol": TERMINAL_SUBPROTOCOL});
+        let issued = self.call_while_it_starts("data.connect", asked)?;
         let ticket = issued["ticket"]
             .as_str()
             .and_then(Ticket::decode)
@@ -724,12 +819,19 @@ impl Machine {
         })
     }
 
-    fn open_screen(&self, session: &str) -> Result<(Opened, Vec<u8>), FarError> {
+    fn open_screen(&self, session: &str) -> Result<(Opened, Screen), FarError> {
+        let program = self.running_program(session)?;
         let mut stream = self.follow(session)?;
         let (snapshot, pending) =
             read_snapshot(&mut stream, CALL_TIMEOUT, &|| !self.is_connected())
                 .map_err(|error| FarError::unreachable(format!("{}: {error}", self.label)))?;
-        Ok((Opened { stream, pending }, snapshot))
+        if self.running_program(session)? != program {
+            return Err(FarError::unreachable(format!(
+                "{} started another program while its screen was read",
+                self.label
+            )));
+        }
+        Ok((Opened { stream, pending }, Screen { program, snapshot }))
     }
 
     fn end(&self, remote: &Remote, retry: bool) -> bool {
@@ -862,9 +964,12 @@ fn hear(terminals: &Terminals, event: LinkEvent) {
                 terminal.hear_ports(payload["data"].take());
             }
         }
-        LinkEvent::Disconnected | LinkEvent::Connected { .. } => {
+        event @ (LinkEvent::Disconnected | LinkEvent::Connected { .. }) => {
             let held: Vec<_> = lock(terminals).values().filter_map(Weak::upgrade).collect();
             for terminal in held {
+                if matches!(event, LinkEvent::Connected { .. }) {
+                    lock(&terminal.outbox).gap.link_is_back(Instant::now());
+                }
                 terminal.wake();
             }
         }
@@ -872,21 +977,45 @@ fn hear(terminals: &Terminals, event: LinkEvent) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 enum Task {
-    Input(Vec<u8>),
+    Input(Typed),
     Size(u16, u16, CellSize),
     Owner(Option<String>),
     Appearance(SessionAppearance),
-    Clear,
-    Reset,
+    Clear { program: u64 },
+    Reset { program: u64 },
     End { close_remote: bool },
+}
+
+#[derive(Debug)]
+pub(crate) struct Typed {
+    pub(crate) program: u64,
+    pub(crate) at: Instant,
+    pub(crate) by_the_user: bool,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) reports: Vec<Report>,
+}
+
+pub(crate) struct Screen {
+    pub(crate) program: u64,
+    pub(crate) snapshot: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Loss {
+    program: u64,
+    found_at: Instant,
+    told: bool,
 }
 
 #[derive(Debug, Default)]
 struct Outbox {
     tasks: VecDeque<Task>,
     typed: usize,
+    sending: bool,
+    lost: Option<Loss>,
+    gap: LossGap,
     ending: bool,
     exit: Option<u32>,
 }
@@ -900,6 +1029,8 @@ pub struct Far {
     machine: Arc<Machine>,
     remote: Remote,
     snapshot: Vec<u8>,
+    program: AtomicU64,
+    lost_inputs: AtomicU64,
     opened: Mutex<Option<Opened>>,
     outbox: Mutex<Outbox>,
     changed: Condvar,
@@ -959,6 +1090,7 @@ impl Far {
                     return Err(machine.unexpected("surface.create"));
                 };
                 machine.live_blocks.fetch_add(1, Ordering::AcqRel);
+                machine.learn_run(surface);
                 Ok(FarOpening::Block(
                     FarBlock {
                         machine: Arc::clone(&machine),
@@ -980,7 +1112,7 @@ impl Far {
         remote: Remote,
         stop_if_unreadable: bool,
     ) -> Result<FarTerminal, FarError> {
-        let (opened, snapshot) = match machine.open_screen(&remote.session) {
+        let (opened, screen) = match machine.open_screen(&remote.session) {
             Ok(opened) => opened,
             Err(error) => {
                 if stop_if_unreadable {
@@ -992,7 +1124,9 @@ impl Far {
         let types_its_command = machine.revision >= DETACHED_SURFACES_REVISION;
         let terminal = Arc::new(Self {
             remote,
-            snapshot,
+            snapshot: screen.snapshot,
+            program: AtomicU64::new(screen.program),
+            lost_inputs: AtomicU64::new(0),
             opened: Mutex::new(Some(opened)),
             outbox: Mutex::default(),
             changed: Condvar::new(),
@@ -1057,6 +1191,7 @@ impl Far {
     ) -> Result<Value, FarError> {
         self.surface_with_files()?;
         params["session"] = json!(self.remote.session);
+        params["generation"] = json!(self.program());
         self.machine.call(method, params).map(heard::data)
     }
 
@@ -1153,6 +1288,49 @@ impl Far {
         &self.snapshot
     }
 
+    pub(crate) fn program(&self) -> u64 {
+        self.program.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn shows_program(&self, program: u64) {
+        self.program.store(program, Ordering::Release);
+        if let Some(surface) = self.remote.surface {
+            self.machine.runs.drawn_again(surface);
+        }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        self.machine
+            .label
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect()
+    }
+
+    pub(crate) fn refuses_the_rest_of_a_command(
+        &self,
+        input: &Report,
+        bytes: &[u8],
+    ) -> Option<receipt::LostBefore> {
+        let mut outbox = lock(&self.outbox);
+        let connected = self.machine.is_connected();
+        outbox.gap.refuses(input, bytes, Instant::now(), connected)
+    }
+
+    pub(crate) fn lost_inputs(&self) -> u64 {
+        self.lost_inputs.load(Ordering::Acquire)
+    }
+
+    fn tell_lost_input(&self) {
+        let number = self.lost_inputs.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some((host, session)) = self.shown_by.get()
+            && let Some(host) = host.upgrade()
+            && let Ok(Ok(stream)) = host.output_stream(session, None)
+        {
+            stream.append_inband(&crate::data_stream::input_lost_message(number));
+        }
+    }
+
     pub(crate) fn shown_by(&self, host: Weak<SessionHost>, session: SessionId) {
         let _ = self.shown_by.set((host, session));
     }
@@ -1242,11 +1420,15 @@ impl Far {
     }
 
     pub(crate) fn clear(&self) {
-        self.ask(Task::Clear);
+        self.ask(Task::Clear {
+            program: self.program(),
+        });
     }
 
     pub(crate) fn reset(&self) {
-        self.ask(Task::Reset);
+        self.ask(Task::Reset {
+            program: self.program(),
+        });
     }
 
     pub(crate) fn end(&self) {

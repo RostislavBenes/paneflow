@@ -1,4 +1,8 @@
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
 use super::{IMAGE_PAGE_PLACEMENTS, IMAGE_PIXELS, IMAGE_STORAGE, PAGE, SCREEN, TERMINAL};
+use crate::constructor::tests::{AllocationState, tracked_allocator};
 use crate::snapshot_codec::tests::{records, sealed};
 use crate::{
     DisplayTerminal, GhosttyError, ImageLimits, Result, SnapshotDecoder, SnapshotRestore,
@@ -7,12 +11,47 @@ use crate::{
 
 type Records = Vec<(u16, Vec<u8>)>;
 
+struct Counted;
+
+thread_local! {
+    static ASKED: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count(bytes: usize) {
+    let _ = ASKED.try_with(|asked| asked.set(asked.get().saturating_add(bytes)));
+}
+
+unsafe impl GlobalAlloc for Counted {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count(layout.size());
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        count(size);
+        unsafe { System.realloc(block, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(block, layout) }
+    }
+}
+
+#[global_allocator]
+static COUNTED: Counted = Counted;
+
 const HISTORY: u16 = 4;
 const TITLE: &str = "a title";
 const FOLDER: &str = "file:///C:/dev/here";
 const LINK: &str = "https://example.invalid/open";
 const LINK_NAME: &str = "a-name";
 const LINES: usize = 3_000;
+const A_REFUSAL: usize = 1024;
 
 #[cfg(windows)]
 fn peak_memory() -> usize {
@@ -42,9 +81,13 @@ fn peak_memory() -> usize {
 
 #[cfg(target_os = "macos")]
 fn peak_memory() -> usize {
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) }, 0);
-    usize::try_from(usage.ru_maxrss).expect("a peak")
+    let this_process = i32::try_from(std::process::id()).expect("a process id");
+    let mut usage: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let read = unsafe {
+        libc::proc_pid_rusage(this_process, libc::RUSAGE_INFO_V4, (&raw mut usage).cast())
+    };
+    assert_eq!(read, 0);
+    usize::try_from(usage.ri_lifetime_max_phys_footprint).expect("a peak")
 }
 
 fn image(keys: &str, pixels: usize) -> String {
@@ -85,7 +128,19 @@ fn copy_with_link(link: &str) -> Records {
 }
 
 fn open(snapshot: &[u8]) -> Result<DisplayTerminal> {
-    let mut decoder = SnapshotDecoder::from_bytes(snapshot)?;
+    open_with(SnapshotDecoder::from_bytes(snapshot)?)
+}
+
+fn asked_to_open(snapshot: &[u8]) -> usize {
+    let state = AllocationState::default();
+    let allocator = tracked_allocator(&state);
+    let before = ASKED.get();
+    let decoder = unsafe { SnapshotDecoder::from_bytes_with_allocator(snapshot, &allocator) };
+    drop(decoder.and_then(open_with));
+    ASKED.get() - before
+}
+
+fn open_with(mut decoder: SnapshotDecoder<'_>) -> Result<DisplayTerminal> {
     decoder.set_compress_history(true)?;
     decoder.set_image_limits(ImageLimits::SHARED)?;
     decoder.decode(SnapshotRestore {
@@ -118,9 +173,14 @@ fn assert_refused_within_its_size(name: &str, records: &Records) {
     let opened = open(&snapshot).map(drop);
     let reserved = peak_memory() - before;
     assert!(
-        reserved <= snapshot.len(),
+        cfg!(target_os = "macos") || reserved <= snapshot.len(),
         "{name}: {reserved} bytes reserved for a copy of {}, {opened:?}",
         snapshot.len()
+    );
+    let asked = asked_to_open(&snapshot) - asked_to_open(&[]);
+    assert!(
+        asked <= A_REFUSAL,
+        "{name}: {asked} bytes asked for a refused copy, {opened:?}"
     );
     assert!(
         matches!(opened, Err(GhosttyError::InvalidSnapshot(_))),

@@ -114,6 +114,11 @@ method! {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CreateParams {
+    #[schemars(description = crate::retry::KEY_DESCRIPTION)]
+    pub idempotency_key: Option<String>,
+    #[schemars(
+        description = "The id of the new session, a UUID of your choice; the call is refused when a session already has it"
+    )]
     pub session: Option<String>,
     pub workspace: Option<String>,
     pub cwd: Option<String>,
@@ -279,7 +284,7 @@ method! {
 method! {
     SessionCreate {
         name: "session.create",
-        summary: "Start a terminal session in the host.",
+        summary: "Start a terminal session in the host. The call answers within 10 seconds: a program that is still starting then is answered with `pending_launch` true, and the session goes on starting. A `durability_error` beside it means that the program starts once a slow disk has taken the record of the session. Follow it with session.inspect until `pending_launch` is gone: `live` is then true, or `lifecycle` says why the program did not start. A program that fails to start before the answer is an error with data `{reason: launch_failed, session}`: the session stays listed, and a repeat with the same `idempotency_key` gives the same error.",
         owner: HOST,
         fallback: NO_FALLBACK,
         audience: Audience::Anyone,
@@ -341,7 +346,7 @@ session_method!(
 session_method!(
     SessionRestart,
     "session.restart",
-    "Start an ended session again as its next generation.",
+    "Start an ended session again as its next generation. The call answers within 10 seconds: a program that is still starting then is answered with `pending_launch` true, and the session goes on starting. A `durability_error` beside it means that the program starts once a slow disk has taken the record of the session. Follow it with session.inspect until `pending_launch` is gone: `live` is then true, or `lifecycle` says why the program did not start. A program that fails to start before the answer is an error with data `{reason: launch_failed, session}`.",
     RestartParams,
     Audience::Anyone,
     {"manifest": {"session": "123e4567-e89b-42d3-a456-426614174000"}}
@@ -381,6 +386,11 @@ pub struct InputParams {
     pub origin: Option<String>,
     pub scope: Option<WriteScope>,
     pub scope_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "For a terminal of another host: the program shown when the bytes were typed, as the facts of its data stream give it. When another program has replaced it, the bytes are refused with reason program_replaced"
+    )]
+    pub remote_generation: Option<u64>,
 }
 
 method! {
@@ -392,6 +402,9 @@ method! {
         audience: Audience::Anyone,
         reply: Reply::Ready,
         ordered: true,
+        notes: &[
+            "For a terminal of another host, the answer comes once the bytes are queued. When they are lost on their way, the next call of the same caller, unless it is a window, is refused with code conflict and reason input_after_a_loss. So are the pieces that follow it, up to one that ends with Enter and for 5 seconds at most once the connection is back. A caller that connected after the loss may be the same program, so it is refused within the same limit, unless it is known to run in another pane or on another device. For it, trying again is safe.",
+        ],
         params: InputParams,
         result: Fields,
         examples: [({"session": "123e4567-e89b-42d3-a456-426614174000", "data": "bHMK"} => {"accepted_bytes": 3})],
@@ -677,6 +690,8 @@ pub struct TrustFolderParams {
     pub folder: String,
 }
 
+pub const SESSION_CREATE: &str = "session.create";
+pub const SESSION_RESTART: &str = "session.restart";
 pub const SESSION_RECONNECT: &str = "session.reconnect";
 
 method! {

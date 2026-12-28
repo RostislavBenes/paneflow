@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use paneflow_api::authorize::REASON_DEVICE_NOT_PAIRED;
-use paneflow_api::history::{History, REMOTE_SURFACES_REVISION, RETRY_KEYS_REVISION};
+use paneflow_api::history::{History, REMOTE_SURFACES_REVISION};
 use paneflow_api::retry;
 use serde_json::{Value, json};
 
@@ -360,6 +360,7 @@ struct State {
     follows: Vec<(String, Value)>,
     closed: bool,
     generation: u64,
+    paused_at: Option<Instant>,
     retry_at: Option<Instant>,
     retry_now: bool,
 }
@@ -712,6 +713,15 @@ impl Link {
         }
     }
 
+    pub fn retry_within(&self, pause: Duration) {
+        let mut state = lock(&self.inner.state);
+        let sooner = state.paused_at.map(|paused| paused + pause);
+        if state.connection.is_none() && sooner < state.retry_at {
+            state.retry_at = sooner;
+            self.inner.changed.notify_all();
+        }
+    }
+
     pub fn connections(&self) -> u64 {
         lock(&self.inner.state).generation
     }
@@ -941,12 +951,24 @@ impl Link {
             if state.closed {
                 return;
             }
-            state.retry_at = Some(Instant::now() + delay);
-            let (mut state, _) = self
-                .inner
-                .changed
-                .wait_timeout_while(state, delay, |state| !state.closed && !state.retry_now)
-                .unwrap_or_else(PoisonError::into_inner);
+            let paused = Instant::now();
+            state.paused_at = Some(paused);
+            state.retry_at = Some(paused + delay);
+            while !state.closed
+                && !state.retry_now
+                && let Some(left) = state
+                    .retry_at
+                    .and_then(|at| at.checked_duration_since(Instant::now()))
+                    .filter(|left| !left.is_zero())
+            {
+                state = self
+                    .inner
+                    .changed
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            state.paused_at = None;
             if state.closed {
                 return;
             }
@@ -1209,7 +1231,7 @@ impl Link {
             && cut.is_disconnection()
             && let Some(lost) = sent.filter(|sent| {
                 request.key.is_some()
-                    && sent.revision >= RETRY_KEYS_REVISION
+                    && sent.revision >= retry::keys_since(request.method)
                     && self.inner.reconnect.is_some()
             })
             && self.reconnected_with_the_same_keys(lost, resend_by)

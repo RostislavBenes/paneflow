@@ -83,9 +83,9 @@ impl ThemeMode {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum TerminalDropdown {
     CursorShape,
-    CursorColor,
     CursorShader,
-    FontWeight,
+    FontStyle,
+    RenderStyles,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -297,7 +297,23 @@ pub(crate) fn mount_paneflow_app(window: &mut Window, cx: &mut App) -> Entity<Pa
             let Some(app) = weak.upgrade() else {
                 return;
             };
-            if app.read(cx).settings_section != Some(SettingsSection::Shortcuts) {
+            let state = app.read(cx);
+            if state.command_palette_open {
+                if state.recording_shortcut.is_some()
+                    && state
+                        .command_palette_input
+                        .read(cx)
+                        .focus_handle
+                        .is_focused(window)
+                {
+                    app.update(cx, |this, cx| {
+                        this.handle_shortcut_recording(&event.keystroke, window, cx)
+                    });
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            if state.settings_section != Some(SettingsSection::Shortcuts) {
                 return;
             }
             let consumed = app.update(cx, |this, cx| {

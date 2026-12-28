@@ -15356,7 +15356,7 @@
             ]
           },
           "idempotency_key": {
-            "description": "Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; a connection that speaks an API revision before this field is refused",
+            "description": "Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; it holds for 10 minutes, for the client that sent it and until the server restarts, and each `paneflow api call` is a new client; a connection that speaks an API revision before this field is refused",
             "type": [
               "string",
               "null"
@@ -16176,7 +16176,7 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
           "idempotency_key": {
-            "description": "Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; a connection that speaks an API revision before this field is refused",
+            "description": "Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; it holds for 10 minutes, for the client that sent it and until the server restarts, and each `paneflow api call` is a new client; a connection that speaks an API revision before this field is refused",
             "type": [
               "string",
               "null"
@@ -16432,7 +16432,7 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
           "idempotency_key": {
-            "description": "Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; a connection that speaks an API revision before this field is refused",
+            "description": "Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; it holds for 10 minutes, for the client that sent it and until the server restarts, and each `paneflow api call` is a new client; a connection that speaks an API revision before this field is refused",
             "type": [
               "string",
               "null"
@@ -19795,7 +19795,7 @@
             ]
           },
           "idempotency_key": {
-            "description": "Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; a connection that speaks an API revision before this field is refused",
+            "description": "Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; it holds for 10 minutes, for the client that sent it and until the server restarts, and each `paneflow api call` is a new client; a connection that speaks an API revision before this field is refused",
             "type": [
               "string",
               "null"
@@ -23525,6 +23525,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "remote_generation": {
+                "description": "For a terminal of another host: the program shown when the input was typed, as the facts of its data stream give it. When another program has replaced it, the input is refused with reason program_replaced",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "session": {
                 "type": "string"
               }
@@ -23784,6 +23793,15 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "remote_generation": {
+                "description": "For a terminal of another host: the program shown when the input was typed, as the facts of its data stream give it. When another program has replaced it, the input is refused with reason program_replaced",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "session": {
                 "type": "string"
@@ -25125,6 +25143,15 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "remote_generation": {
+                "description": "For a terminal of another host: the program shown when the input was typed, as the facts of its data stream give it. When another program has replaced it, the input is refused with reason program_replaced",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "session": {
                 "type": "string"
               }
@@ -25335,6 +25362,13 @@
           },
           "event": {
             "$ref": "#/$defs/SurfaceEvent"
+          },
+          "run": {
+            "description": "For a surface that is not a terminal: the run this event is meant for, as surface.describe gave it. A later program refuses it with reason program_replaced",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "surface_id": {
             "format": "uint64",
@@ -35603,7 +35637,7 @@
             ]
           },
           "idempotency_key": {
-            "description": "Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; a connection that speaks an API revision before this field is refused",
+            "description": "Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; it holds for 10 minutes, for the client that sent it and until the server restarts, and each `paneflow api call` is a new client; a connection that speaks an API revision before this field is refused",
             "type": [
               "string",
               "null"
@@ -35756,7 +35790,7 @@
             ]
           },
           "idempotency_key": {
-            "description": "Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; a connection that speaks an API revision before this field is refused",
+            "description": "Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; it holds for 10 minutes, for the client that sent it and until the server restarts, and each `paneflow api call` is a new client; a connection that speaks an API revision before this field is refused",
             "type": [
               "string",
               "null"
@@ -35921,6 +35955,13 @@
           "method": {
             "description": "Name of a method of the surface's type, such as send_text",
             "type": "string"
+          },
+          "run": {
+            "description": "The run this call is meant for, as surface.describe gave it. When the surface runs a later program, the call is refused with reason program_replaced and nothing runs",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "surface_id": {
             "format": "uint64",
@@ -36307,6 +36348,13 @@
         "properties": {
           "api": {
             "$ref": "#/$defs/SurfaceApi"
+          },
+          "run": {
+            "description": "Names the program that runs the surface now and changes each time it starts again. Left out for a terminal and while nothing runs",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "surface": {
             "$ref": "#/$defs/SurfaceDetails"
@@ -38141,7 +38189,7 @@
             "type": "array"
           },
           "idempotency_key": {
-            "description": "Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; a connection that speaks an API revision before this field is refused",
+            "description": "Makes the call safe to send again: a repeat with the same key creates nothing and returns the first answer. A random string of at most 128 bytes, the same for every repeat of one request; it holds for 10 minutes, for the client that sent it and until the server restarts, and each `paneflow api call` is a new client; a connection that speaks an API revision before this field is refused",
             "type": [
               "string",
               "null"

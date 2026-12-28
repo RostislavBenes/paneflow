@@ -31,6 +31,9 @@ pub enum StreamMessage {
     },
     Missed(MissedRequests),
     Facts(CurrentFacts),
+    InputLost {
+        number: u64,
+    },
     Unknown,
 }
 
@@ -85,6 +88,10 @@ pub struct CurrentFacts {
     pub title: Option<String>,
     pub cwd: Option<String>,
     pub progress: Option<CurrentProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_inputs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_generation: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -137,6 +144,8 @@ impl From<&ghostty::ProgramFacts> for CurrentFacts {
             title: facts.title.clone(),
             cwd: facts.working_directory.clone(),
             progress: facts.progress.as_ref().and_then(CurrentProgress::of),
+            lost_inputs: None,
+            remote_generation: None,
         }
     }
 }
@@ -148,12 +157,23 @@ fn age_ms(since: std::time::Instant) -> u64 {
 }
 
 pub fn facts_message(facts: &CurrentFacts) -> Value {
-    json!({
+    let mut message = json!({
         "type": "facts",
         "title": facts.title,
         "cwd": facts.cwd,
         "progress": facts.progress,
-    })
+    });
+    if let Some(lost) = facts.lost_inputs {
+        message["lost_inputs"] = json!(lost);
+    }
+    if let Some(generation) = facts.remote_generation {
+        message["remote_generation"] = json!(generation);
+    }
+    message
+}
+
+pub fn input_lost_message(number: u64) -> Value {
+    json!({"type": "input_lost", "number": number})
 }
 
 pub fn missed_message(missed: &MissedRequests) -> Value {
@@ -289,6 +309,11 @@ pub fn parse_message(message: &Value) -> StreamMessage {
             .map_or(StreamMessage::Unknown, StreamMessage::Missed),
         Some("facts") => serde_json::from_value(message.clone())
             .map_or(StreamMessage::Unknown, StreamMessage::Facts),
+        Some("input_lost") => message["number"]
+            .as_u64()
+            .map_or(StreamMessage::Unknown, |number| StreamMessage::InputLost {
+                number,
+            }),
         _ => StreamMessage::Unknown,
     }
 }
@@ -344,6 +369,7 @@ pub fn apply_message(
         StreamMessage::ChildExited { .. }
         | StreamMessage::Missed(_)
         | StreamMessage::Facts(_)
+        | StreamMessage::InputLost { .. }
         | StreamMessage::Unknown => Ok(()),
     }
 }
@@ -416,12 +442,15 @@ impl Replica {
         cell: CellSize,
         max_scrollback: usize,
     ) -> Result<Self, String> {
-        let terminal = restore_snapshot(
+        let mut terminal = restore_snapshot(
             snapshot,
             cell,
             max_scrollback,
             ghostty::TerminalAppearance::default(),
         )?;
+        terminal
+            .set_resize_pull_scrollback(crate::pty::RESIZE_PULLS_SCROLLBACK)
+            .map_err(|error| error.to_string())?;
         Ok(Self {
             terminal,
             scanner: InbandScanner::new(nonce),
@@ -801,6 +830,8 @@ mod tests {
                 percent: Some(100),
                 age_ms: u64::MAX,
             }),
+            lost_inputs: Some(u64::MAX),
+            remote_generation: Some(u64::MAX),
         };
         let nonce = paneflow_wire::data::random_nonce();
         let received = InbandScanner::new(nonce).feed(&encode(nonce, &facts_message(&facts)));

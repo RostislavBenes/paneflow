@@ -289,6 +289,16 @@ impl<'a> Bench<'a> {
             json!({"session": session}),
             PATIENCE,
         );
+        let deadline = Instant::now() + PATIENCE;
+        while self
+            .server()
+            .host()
+            .inspect(session)
+            .is_ok_and(|known| known.pending_launch)
+        {
+            assert!(Instant::now() < deadline, "the program never started");
+            std::thread::sleep(PAUSE);
+        }
     }
 
     fn generation(&self, session: &SessionId) -> u64 {
@@ -1159,6 +1169,82 @@ fn keys_typed_as_a_detached_terminal_joins_a_tab_all_reach_the_program(cx: &mut 
         return;
     }
     a_detached_terminal_keeps_what_is_typed(cx, true);
+}
+
+#[gpui::test]
+fn a_burst_typed_while_the_program_is_slow_to_read_survives_a_join(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(a_burst_typed_while_the_program_is_slow_to_read_survives_a_join) {
+        return;
+    }
+    let mut bench = Bench::open(cx);
+    let endpoint = bench.server().endpoint.clone();
+    let window = bench.first_window();
+    let windows = vec![window.clone()];
+    let session = bench.attached(&windows);
+    let tab = json!({"variant": "terminal.shell"});
+    call(&endpoint, "surface.create", tab, PATIENCE);
+    let named = json!({"name": "beta"});
+    call(&endpoint, "workspace.create", named, PATIENCE);
+    bench.until(&windows, "both workspaces are shown", |bench| {
+        let shown = bench.rig.cx.read(|cx| window.read(cx).workspaces.len());
+        shown == 2
+    });
+    let surface = bench.surface;
+    let beta = bench.layout_of_the_server().state.workspaces[1].id;
+    let line: String = ('a'..='z').cycle().take(300).collect();
+    let queued = |bench: &Bench<'_>| {
+        let report = bench.server().host().resource_report();
+        let known = report
+            .sessions
+            .into_iter()
+            .find(|known| known.session == session);
+        known
+            .and_then(|known| known.runtime)
+            .map_or(0, |runtime| runtime.input_queued_bytes)
+    };
+    let type_part = |bench: &mut Bench<'_>, part: std::ops::Range<usize>| {
+        let view = bench.view_in(&window).expect("the terminal");
+        bench.rig.cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                for key in line[part.clone()].chars() {
+                    view.commit_text(&key.to_string());
+                }
+            });
+        });
+        let deadline = Instant::now() + PATIENCE;
+        while queued(bench) < part.end && Instant::now() < deadline {
+            std::thread::sleep(PAUSE);
+        }
+        assert_eq!(queued(bench), part.end, "the server takes every key");
+    };
+
+    let slow = bench
+        .server()
+        .host()
+        .hold_input_for_test(&session)
+        .expect("a running program");
+    let at = json!({"surface_id": surface.0});
+    call(&endpoint, "surface.detach", at, PATIENCE);
+    type_part(&mut bench, 0..100);
+    let at = json!({"surface_id": surface.0, "workspace_id": beta.0});
+    call(&endpoint, "surface.place", at, PATIENCE);
+    type_part(&mut bench, 100..200);
+    bench.until(&windows, "the window shows the terminal in beta", |bench| {
+        bench.view_in(&window).is_some()
+            && bench.shown_in(&window).1 == HostLinkState::Attached
+            && bench.rig.cx.read(|cx| {
+                let state = window.read(cx).layout.model().state();
+                let place = state.find_surface(surface);
+                place.is_some_and(|place| state.workspaces[place.workspace_index].id == beta)
+            })
+    });
+    type_part(&mut bench, 200..300);
+    drop(slow);
+    bench.until(&windows, "the program reads the line in order", |bench| {
+        let shown = bench.server().host().text(&session);
+        shown.is_ok_and(|shown| shown.text.contains(&line))
+    });
+    bench.close(windows);
 }
 
 #[gpui::test]

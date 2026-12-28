@@ -31,6 +31,10 @@ pub(crate) const FLOATING_TASKBAR_CORNER: SettingCopy = SettingCopy {
     title: "Floating taskbar corner",
     description: "The corner minimized floating windows line up in. Drag one to move them to another corner.",
 };
+pub(crate) const ADAPTIVE_COLOR_PALETTE: SettingCopy = SettingCopy {
+    title: "Adaptive color palette",
+    description: "Adjust terminal palette colors for readability against the theme background.",
+};
 pub(crate) const THEME_APPEARANCE: SettingCopy = SettingCopy {
     title: "Appearance",
     description: "Follow the system light or dark mode, or force one.",
@@ -46,8 +50,7 @@ pub(crate) const GLASS_PANES: SettingCopy = SettingCopy {
 pub(crate) const APP_ICON: SettingCopy = SettingCopy {
     title: "App icon",
     description: if cfg!(target_os = "windows") {
-        "Icon of the app in Alt+Tab, in the Start menu and on its shortcuts. A pinned \
-         taskbar button changes at the next sign-in."
+        "Icon shown in the title bar, taskbar, Alt+Tab, Start menu, and desktop shortcuts."
     } else if cfg!(target_os = "macos") {
         "Icon of the running app in the Dock. The Dock shows the installed icon again once \
          Paneflow quits."
@@ -74,33 +77,44 @@ pub(crate) const COMFORTABLE_DENSITY: SettingCopy = SettingCopy {
                   Classic is always edge to edge.",
 };
 pub(crate) const CURSOR_SHAPE: SettingCopy = SettingCopy {
-    title: "Cursor shape",
-    description: "Default shape before an application overrides it. Takes effect on the next new \
-                  terminal.",
+    title: "Cursor style",
+    description: "Default cursor shape before an application overrides it. Choose Block, Caret, or Underline.",
 };
 pub(crate) const CURSOR_SHADER: SettingCopy = SettingCopy {
     title: "Cursor shader",
     description: "Play a short effect when the terminal cursor jumps.",
 };
-pub(crate) const CURSOR_COLOR: SettingCopy = SettingCopy {
-    title: "Cursor color",
-    description: "Overrides the cursor color from the active color scheme.",
+pub(crate) const CURSOR_ROUNDED: SettingCopy = SettingCopy {
+    title: "Rounded cursor",
+    description: "Round the corners of the terminal cursor.",
 };
 pub(crate) const FONT_FAMILY: SettingCopy = SettingCopy {
-    title: "Font family",
-    description: "Choose the monospace font used by every terminal. Hot-reloads.",
+    title: "Terminal font family",
+    description: "Choose the font used by every terminal. Hot-reloads.",
 };
 pub(crate) const FONT_SIZE: SettingCopy = SettingCopy {
     title: "Font size",
-    description: "Terminal font size in points (8-32). Hot-reloads.",
+    description: "Terminal font size in points (1-255). Hot-reloads.",
 };
 pub(crate) const LINE_HEIGHT: SettingCopy = SettingCopy {
     title: "Line height",
-    description: "Terminal line-height multiplier (1.0-2.5). Hot-reloads.",
+    description: "Terminal line-height multiplier (0.75-2.00). Hot-reloads.",
 };
-pub(crate) const CELL_WIDTH: SettingCopy = SettingCopy {
-    title: "Cell width",
-    description: "Terminal cell-width multiplier (0.3-2.0). Hot-reloads.",
+pub(crate) const SHOW_ALL: SettingCopy = SettingCopy {
+    title: "Show all fonts",
+    description: "Include proportional fonts in the terminal font list.",
+};
+pub(crate) const FONT_STYLE: SettingCopy = SettingCopy {
+    title: "Font style",
+    description: "Choose an installed face of the terminal font.",
+};
+pub(crate) const RENDER_STYLES: SettingCopy = SettingCopy {
+    title: "Render bold and italic",
+    description: "Draw bold and italic text, only one of them, or neither.",
+};
+pub(crate) const FORCE_STYLES: SettingCopy = SettingCopy {
+    title: "Force bold and italic styles",
+    description: "Use synthetic styles when native bold or italic faces are missing.",
 };
 pub(crate) const FONT_WEIGHT: SettingCopy = SettingCopy {
     title: "Font weight",
@@ -282,6 +296,7 @@ const GENERAL_COPIES: &[&SettingCopy] = &[
 ];
 const APPEARANCE_COPIES: &[&SettingCopy] = &[
     &THEME_APPEARANCE,
+    &ADAPTIVE_COLOR_PALETTE,
     &INTERFACE_STYLE,
     &GLASS_PANES,
     &BACKGROUND_STYLE,
@@ -291,11 +306,14 @@ const APPEARANCE_COPIES: &[&SettingCopy] = &[
 const TERMINAL_COPIES: &[&SettingCopy] = &[
     &CURSOR_SHAPE,
     &CURSOR_SHADER,
-    &CURSOR_COLOR,
+    &CURSOR_ROUNDED,
     &FONT_FAMILY,
     &FONT_SIZE,
     &LINE_HEIGHT,
-    &CELL_WIDTH,
+    &SHOW_ALL,
+    &FONT_STYLE,
+    &RENDER_STYLES,
+    &FORCE_STYLES,
     &FONT_WEIGHT,
     &INTEGRATED_GLYPHS,
     &COLOR_EMOJI,
@@ -335,7 +353,7 @@ const APPEARANCE_HEADERS: &[&str] = &[
     "Light",
     "Dark",
 ];
-const TERMINAL_HEADERS: &[&str] = &["Font", "Cursor", "Rendering"];
+const TERMINAL_HEADERS: &[&str] = &["Typography", "Cursor", "Rendering"];
 const AGENTS_HEADERS: &[&str] = &[
     "Agents",
     "Launch presets",

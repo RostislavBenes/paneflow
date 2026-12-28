@@ -1,18 +1,23 @@
 use std::io::{self, Read, Write};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use portable_pty::{Child, ChildKiller, ExitStatus, MasterPty, PtySize};
 
-use super::{Far, InbandScanner, Opened, Piece, READ_SLICE, StreamMessage, StreamRead, Task, lock};
+use super::{
+    Far, InbandScanner, Opened, Piece, READ_SLICE, Screen, StreamMessage, StreamRead, Task, Typed,
+    lock,
+};
 use crate::data_stream::parse_message;
 use crate::host::CellSize;
 
 const MAX_TYPED_WAITING: usize = 1024 * 1024;
+const TYPED_AT_ONCE: usize = 32 * 1024;
 const LOST_CONNECTION_EXIT: u32 = 1;
 
 pub(crate) struct FarPty(pub(crate) Arc<Far>);
 
-type RestoreScreen = Box<dyn Fn(Vec<u8>) -> bool + Send>;
+type RestoreScreen = Box<dyn Fn(Screen) -> bool + Send>;
 
 impl FarPty {
     pub(crate) fn reader(
@@ -29,6 +34,8 @@ impl FarPty {
             ended: false,
             far: Arc::clone(&self.0),
             restore_screen,
+            resumed_at: None,
+            resume_pause: RESUME_AGAIN_FIRST,
         }))
     }
 }
@@ -56,7 +63,7 @@ impl MasterPty for FarPty {
     }
 
     fn take_writer(&self) -> anyhow::Result<Box<dyn Write + Send>> {
-        Ok(Box::new(FarWriter(Arc::clone(&self.0))))
+        Err(io::Error::from(io::ErrorKind::Unsupported).into())
     }
 
     #[cfg(unix)]
@@ -75,11 +82,9 @@ impl MasterPty for FarPty {
     }
 }
 
-struct FarWriter(Arc<Far>);
-
-impl Write for FarWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let far = &self.0;
+impl Far {
+    pub(crate) fn type_in(&self, typed: Typed) -> io::Result<()> {
+        let far = self;
         let mut outbox = lock(&far.outbox);
         while outbox.typed > MAX_TYPED_WAITING && outbox.exit.is_none() && !outbox.ending {
             outbox = far
@@ -91,19 +96,41 @@ impl Write for FarWriter {
         if outbox.exit.is_some() || outbox.ending {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        outbox.typed += bytes.len();
+        if let Some(loss) = outbox
+            .lost
+            .as_mut()
+            .filter(|loss| loss.program == typed.program && typed.at <= loss.found_at)
+        {
+            let tell = typed.by_the_user && !std::mem::replace(&mut loss.told, true);
+            let connected = far.machine.is_connected();
+            for report in &typed.reports {
+                outbox.gap.opens_for(report, Instant::now(), connected);
+            }
+            drop(outbox);
+            if tell {
+                far.tell_lost_input();
+            }
+            return Ok(());
+        }
+        outbox.typed += typed.bytes.len();
         match outbox.tasks.back_mut() {
-            Some(Task::Input(waiting)) => waiting.extend_from_slice(bytes),
-            _ => outbox.tasks.push_back(Task::Input(bytes.to_vec())),
+            Some(Task::Input(waiting))
+                if waiting.program == typed.program
+                    && waiting.bytes.len() + typed.bytes.len() <= TYPED_AT_ONCE =>
+            {
+                waiting.bytes.extend_from_slice(&typed.bytes);
+                waiting.by_the_user |= typed.by_the_user;
+                waiting.reports.extend(typed.reports);
+            }
+            _ => outbox.tasks.push_back(Task::Input(typed)),
         }
         far.changed.notify_all();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
+
+const RESUME_AGAIN_FIRST: Duration = Duration::from_millis(250);
+const RESUME_AGAIN_CEILING: Duration = Duration::from_secs(4);
 
 struct FarReader {
     opened: Opened,
@@ -112,6 +139,8 @@ struct FarReader {
     ended: bool,
     far: Arc<Far>,
     restore_screen: Option<RestoreScreen>,
+    resumed_at: Option<Instant>,
+    resume_pause: Duration,
 }
 
 impl FarReader {
@@ -130,6 +159,7 @@ impl FarReader {
                             self.ready.extend(format!("\x1b]2;{title}\x1b\\").bytes());
                         }
                     }
+                    StreamMessage::InputLost { .. } => self.far.tell_lost_input(),
                     _ => {}
                 },
             }
@@ -143,13 +173,7 @@ impl FarReader {
 
     fn lose(&mut self) {
         if !lock(&self.far.outbox).ending {
-            let label: String = self
-                .far
-                .machine
-                .label
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect();
+            let label = self.far.label();
             self.ready.extend(
                 format!("\r\n\x1b[0mThe remote terminal on {label} could not be recovered.\r\n")
                     .bytes(),
@@ -162,8 +186,8 @@ impl FarReader {
         let Some(restore) = &self.restore_screen else {
             return Ok(false);
         };
-        let (opened, snapshot) = self.far.machine.open_screen(&self.far.remote.session)?;
-        if !restore(snapshot) {
+        let (opened, screen) = self.far.machine.open_screen(&self.far.remote.session)?;
+        if !restore(screen) {
             return Ok(false);
         }
         self.scanner = InbandScanner::new(opened.stream.nonce());
@@ -173,22 +197,44 @@ impl FarReader {
         Ok(true)
     }
 
+    fn when_to_resume(&mut self) -> Instant {
+        if let Some(at) = self
+            .resumed_at
+            .filter(|at| at.elapsed() < RESUME_AGAIN_CEILING)
+        {
+            let next = at + self.resume_pause;
+            self.resume_pause = self
+                .resume_pause
+                .saturating_mul(2)
+                .min(RESUME_AGAIN_CEILING);
+            return next;
+        }
+        self.resume_pause = RESUME_AGAIN_FIRST;
+        Instant::now()
+    }
+
     fn resume(&mut self, fresh_screen: bool) -> bool {
         use paneflow_wire::data::{DataStream, OpenError, RESUME_WINDOW, Reject};
-        use std::time::Instant;
 
         let far = Arc::clone(&self.far);
         let link = &far.machine.link;
         let until = Instant::now() + RESUME_WINDOW;
-        let mut next = Instant::now();
+        let mut next = self.when_to_resume();
         let mut delay = super::RECONNECT_FIRST;
         let mut last_reported = None;
         let mut reopen = fresh_screen;
         loop {
             let now = Instant::now();
-            if link.is_closed() || lock(&far.outbox).ending {
+            let (ending, input_waits) = {
+                let outbox = lock(&far.outbox);
+                (outbox.ending, outbox.sending || outbox.typed > 0)
+            };
+            if link.is_closed() || ending {
                 far.report_outage(None, false);
                 return false;
+            }
+            if input_waits && !far.machine.questions.went_unanswered() {
+                link.retry_within(super::RECONNECT_FIRST);
             }
             reopen |= now >= until;
             if link.is_connected() && now >= next {
@@ -206,16 +252,20 @@ impl FarReader {
                             far.report_outage(None, false);
                             return true;
                         }
-                        Err(
-                            OpenError::Io(_)
-                            | OpenError::Closed(None)
-                            | OpenError::Rejected(Reject::AlreadyConnected | Reject::Limit, _),
-                        ) => {}
-                        Err(
-                            OpenError::Rejected(Reject::Unknown | Reject::Unavailable, _)
-                            | OpenError::Closed(Some((paneflow_wire::data::CLOSE_RECONNECT, _))),
-                        ) => {
-                            reopen = true;
+                        Err(error) if !error.refuses_an_unpaired_device() => {
+                            reopen = !matches!(
+                                error,
+                                OpenError::Io(_)
+                                    | OpenError::Closed(None)
+                                    | OpenError::Refused(_)
+                                    | OpenError::Malformed(_)
+                                    | OpenError::Rejected(
+                                        Reject::AlreadyConnected
+                                            | Reject::Limit
+                                            | Reject::Undecided,
+                                        _
+                                    )
+                            );
                         }
                         Err(error) => {
                             log::warn!(
@@ -281,7 +331,9 @@ impl Read for FarReader {
                         event,
                         StreamRead::Closed(Some((paneflow_wire::data::CLOSE_RECONNECT, _)))
                     );
-                    if !self.resume(needs_snapshot) {
+                    if self.resume(needs_snapshot) {
+                        self.resumed_at = Some(Instant::now());
+                    } else {
                         self.lose();
                     }
                 }

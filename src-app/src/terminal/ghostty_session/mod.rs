@@ -248,6 +248,7 @@ pub(super) struct TypedKey {
     pub(super) goes_to_the_program_if_refused: bool,
     selection_generation: u64,
     typed_at: Instant,
+    typed_for: Option<u64>,
 }
 
 #[derive(Default)]
@@ -307,6 +308,8 @@ struct SessionInner {
     promoted: AtomicBool,
     input_losses_shown: Mutex<Vec<(&'static str, Instant)>>,
     typing_gap: Mutex<TypingGap>,
+    host_losses_known: AtomicU64,
+    remote_generation_shown: Mutex<Option<u64>>,
     server_workspace: Mutex<Option<WorkspaceId>>,
     shutdown_sent: AtomicBool,
     exit_published: AtomicBool,
@@ -339,6 +342,22 @@ impl GhosttyInputSendResult {
     #[cfg(test)]
     pub(super) fn is_sent(self) -> bool {
         self == Self::Sent
+    }
+}
+
+impl SessionInner {
+    fn lock_remote_generation(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
+        self.remote_generation_shown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn remote_generation_shown(&self) -> Option<u64> {
+        *self.lock_remote_generation()
+    }
+
+    fn shows_the_remote_generation(&self, generation: Option<u64>) {
+        *self.lock_remote_generation() = generation;
     }
 }
 
@@ -385,6 +404,8 @@ impl GhosttySession {
                 promoted: AtomicBool::new(false),
                 input_losses_shown: Mutex::default(),
                 typing_gap: Mutex::default(),
+                host_losses_known: AtomicU64::new(NO_LOSS_COUNT_YET),
+                remote_generation_shown: Mutex::default(),
                 server_workspace: Mutex::default(),
                 shutdown_sent: AtomicBool::new(false),
                 exit_published: AtomicBool::new(false),
@@ -523,9 +544,10 @@ impl GhosttySession {
         if bytes.is_empty() {
             return GhosttyInputSendResult::Sent;
         }
-        self.enqueue_input(match origin {
-            InputOrigin::Typed => RuntimeMessage::Input(bytes),
-            InputOrigin::Program => RuntimeMessage::ProgramInput(bytes),
+        self.enqueue_input(match (origin, self.inner.remote_generation_shown()) {
+            (InputOrigin::Typed, None) => RuntimeMessage::Input(bytes),
+            (InputOrigin::Typed, Some(shown)) => RuntimeMessage::InputFor(shown, bytes),
+            (InputOrigin::Program, _) => RuntimeMessage::ProgramInput(bytes),
         })
     }
 
@@ -544,6 +566,7 @@ impl GhosttySession {
             goes_to_the_program_if_refused: false,
             selection_generation: self.lock_gesture().generation,
             typed_at: Instant::now(),
+            typed_for: self.inner.remote_generation_shown(),
         }
     }
 
@@ -556,7 +579,11 @@ impl GhosttySession {
         params: EventParams,
         bottom_return: BottomReturn,
     ) -> GhosttyInputSendResult {
-        self.enqueue_input(RuntimeMessage::Surface(Box::new(params), bottom_return))
+        self.enqueue_input(RuntimeMessage::Surface(
+            Box::new(params),
+            bottom_return,
+            self.inner.remote_generation_shown(),
+        ))
     }
 
     fn enqueue_input(&self, message: RuntimeMessage) -> GhosttyInputSendResult {
@@ -1479,7 +1506,7 @@ fn follow_pty_scrollback_policy(terminal: &mut ghostty::DisplayTerminal) {
 }
 
 fn current_ghostty_palette() -> [ghostty::Rgb; ghostty::PALETTE_LEN] {
-    crate::terminal::palette::engine_palette(&crate::theme::active_palette())
+    crate::theme::active_ansi_table().terminal.entries
 }
 
 pub(in crate::terminal) fn current_host_appearance() -> paneflow_host::SessionAppearance {
@@ -1501,9 +1528,10 @@ fn host_appearance(
 }
 
 fn current_ghostty_appearance() -> ghostty::TerminalAppearance {
-    let theme = crate::theme::active_palette();
+    let palette = crate::theme::active_ansi_table();
+    let theme = palette.terminal.theme;
     ghostty::TerminalAppearance::new(
-        ghostty_rgb(theme.foreground),
+        palette.terminal.foreground,
         ghostty_rgb(theme.background),
         ghostty_rgb(theme.cursor),
         if theme.background.l > 0.5 {

@@ -72,9 +72,7 @@ pub(super) fn home_named(state_dir: Option<PathBuf>) -> Result<PathBuf, CliError
     match state_dir {
         Some(folder) => std::path::absolute(&folder)
             .map_err(|error| CliError::runtime(format!("{}: {error}", folder.display()))),
-        None => paneflow_home::paneflow_home().ok_or_else(|| {
-            CliError::runtime("cannot resolve the Paneflow state home; set PANEFLOW_HOME")
-        }),
+        None => paneflow_home::state_home().map_err(CliError::runtime),
     }
 }
 
@@ -508,9 +506,7 @@ fn start_local(endpoint: &Path) -> Result<Server, CliError> {
             "this pane's own endpoint did not answer".to_string(),
         ));
     }
-    let home = paneflow_home::paneflow_home().ok_or_else(|| {
-        CliError::runtime("cannot resolve the Paneflow state home; set PANEFLOW_HOME")
-    })?;
+    let home = paneflow_home::state_home().map_err(CliError::runtime)?;
     let controller = std::env::current_exe()
         .map_err(|error| unreachable(format!("cannot locate the paneflow executable: {error}")))?;
     if !autostarts() {
@@ -532,8 +528,7 @@ fn start_local(endpoint: &Path) -> Result<Server, CliError> {
 }
 
 pub(super) fn dial_stdio() -> io::Result<()> {
-    let home = paneflow_home::paneflow_home()
-        .ok_or_else(|| io::Error::other("cannot resolve the Paneflow state home"))?;
+    let home = paneflow_home::state_home().map_err(io::Error::other)?;
     let endpoint = paneflow_home::host_endpoint_path(&home);
     let connect = move || paneflow_wire::Duplex::connect(&endpoint, CALL_DEADLINE);
     let reach = move || {
@@ -555,9 +550,12 @@ pub(super) fn dial_stdio() -> io::Result<()> {
 }
 
 fn local_endpoint() -> Result<PathBuf, CliError> {
-    paneflow_home::host_endpoint_path_for_current_home().ok_or_else(|| {
-        CliError::runtime("cannot resolve the Paneflow state home; set PANEFLOW_HOME")
-    })
+    match paneflow_home::pane_endpoint_for_current_home() {
+        Some(own) => Ok(own),
+        None => paneflow_home::state_home()
+            .map(|home| paneflow_home::host_endpoint_path(&home))
+            .map_err(CliError::runtime),
+    }
 }
 
 fn local(start: bool) -> Result<Server, CliError> {
@@ -617,8 +615,7 @@ fn saved_observing(
     questions: &Questions,
     observe: impl FnMut(&str, Option<&str>),
 ) -> Result<(Server, String, Vec<String>), CliError> {
-    let home = paneflow_home::paneflow_home()
-        .ok_or_else(|| CliError::runtime("cannot resolve the Paneflow state home"))?;
+    let home = paneflow_home::state_home().map_err(CliError::runtime)?;
     paneflow_host::remote::connect_observing(
         host,
         &home,
@@ -845,6 +842,15 @@ pub(super) fn cli_error(error: &LinkError) -> CliError {
     }
 }
 
+fn not_yet_confirmed(method: &str, mut error: LinkError) -> LinkError {
+    if error.code == TIMED_OUT && paneflow_api::methods::config::INPUT_METHODS.contains(&method) {
+        error.message.push_str(
+            ". What you sent may have arrived or may still arrive: check the terminal before you send it again",
+        );
+    }
+    error
+}
+
 fn deadline_of(method: &str, params: &Value) -> Duration {
     if let Some(timeout) = CONTROL_TIMEOUT.get() {
         return *timeout;
@@ -874,7 +880,9 @@ impl Server {
             );
         }
         let deadline = deadline_of(method, &params);
-        self.link.call(method, params, deadline)
+        self.link
+            .call(method, params, deadline)
+            .map_err(|error| not_yet_confirmed(method, error))
     }
 
     pub(super) fn call(&self, method: &str, params: Value) -> Result<Value, CliError> {
@@ -1063,6 +1071,27 @@ mod tests {
             assert!(prompt.contains("ends everything"));
             assert!(prompt.contains("Only programs that report Program Resume"));
         }
+    }
+
+    #[test]
+    fn input_without_an_answer_in_time_is_never_said_lost() {
+        let late = |method| {
+            not_yet_confirmed(
+                method,
+                LinkError::of_response(&json!({"code": TIMED_OUT, "message": "no answer"})),
+            )
+        };
+        let error = cli_error(&late("terminal.input"));
+        assert_eq!(error.code, EXIT_TIMEOUT);
+        assert!(
+            error.message.contains("may still arrive"),
+            "{}",
+            error.message
+        );
+        assert!(!late("surface.status").message.contains("may still arrive"));
+        let long = json!({"text": "x".repeat(1 << 20)});
+        let bound_of_the_server = Duration::from_secs(20 + 20 + 32);
+        assert!(deadline_of("surface.send_text", &long) > bound_of_the_server);
     }
 
     #[test]

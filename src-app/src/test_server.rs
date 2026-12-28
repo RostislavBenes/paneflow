@@ -186,8 +186,11 @@ impl TestServer {
                 }
             }
         };
-        let worker = paneflow_serve::open_with(&host, paneflow_serve::Launching::default())
-            .expect("the worker part opens");
+        let launching = paneflow_serve::Launching {
+            first_load_wait: OPEN_PATIENCE,
+            ..paneflow_serve::Launching::default()
+        };
+        let worker = paneflow_serve::open_with(&host, launching).expect("the worker part opens");
         host.serve_worker_lane(worker.control_lane());
         before_it_answers(&host);
         let serving = serve(&host, &endpoint);
@@ -231,13 +234,14 @@ impl TestServer {
         self.host.retire();
         self.host.wake_followers();
         let deadline = Instant::now() + OPEN_PATIENCE;
-        while Arc::strong_count(&self.host) > 1 && Instant::now() < deadline {
+        let mut owners = Arc::strong_count(&self.host);
+        while owners > 1 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
+            owners = Arc::strong_count(&self.host);
         }
         if !std::thread::panicking() {
             assert_eq!(
-                Arc::strong_count(&self.host),
-                1,
+                owners, 1,
                 "a test server still shares its host after it stopped"
             );
         }

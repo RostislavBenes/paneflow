@@ -17,6 +17,7 @@ use crate::terminal::types::{
     terminal_metric_to_u16,
 };
 
+mod adaptive;
 pub(super) mod color;
 mod cursor_effect;
 mod face_tables;
@@ -25,9 +26,10 @@ mod geometry;
 mod hyperlink;
 mod motion;
 mod oklab;
+pub(crate) use adaptive::adapt_colors;
 mod paint;
 #[cfg(test)]
-pub(crate) use paint::cursor::take_painted_cursor;
+pub(crate) use paint::cursor::{take_painted_cursor, take_painted_cursor_body};
 #[cfg(debug_assertions)]
 pub(super) mod pixel_probe;
 mod sprites;
@@ -40,7 +42,7 @@ pub use font::{
 };
 pub(crate) use font::{
     DEFAULT_CELL_WIDTH, DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, apply_font_config,
-    normalize_font_weight_key,
+    configured_weight, normalize_font_weight_key,
 };
 use geometry::CellGeometry;
 pub use hyperlink::{
@@ -665,6 +667,7 @@ pub struct TerminalElement {
     copy_flash: Option<f32>,
     searching: bool,
     smooth_cursor_movement: bool,
+    cursor_rounded: bool,
     cursor_shader: CursorShader,
     pointer_hitbox: PointerHitbox,
     painted_rows: Arc<Mutex<ViewportRows>>,
@@ -729,6 +732,7 @@ impl TerminalElement {
             copy_flash: None,
             searching: false,
             smooth_cursor_movement: false,
+            cursor_rounded: false,
             cursor_shader: CursorShader::Off,
             pointer_hitbox: PointerHitbox::default(),
             painted_rows: Arc::default(),
@@ -744,6 +748,11 @@ impl TerminalElement {
 
     pub fn with_cursor_shader(mut self, shader: CursorShader) -> Self {
         self.cursor_shader = shader;
+        self
+    }
+
+    pub fn with_cursor_rounded(mut self, rounded: bool) -> Self {
+        self.cursor_rounded = rounded;
         self
     }
 
@@ -775,7 +784,8 @@ impl TerminalElement {
     ) -> Arc<LayoutState> {
         let dims = self.frame_metrics.dimensions;
         let theme_generation = crate::theme::theme_generation();
-        let theme = crate::theme::active_palette();
+        let palette = crate::theme::active_ansi_table();
+        let theme = palette.terminal.theme;
 
         let inset_x = px(crate::app::constants::PANE_CONTENT_INSET_X);
         let inset_y = px(crate::app::constants::PANE_CONTENT_INSET_Y);
@@ -844,7 +854,6 @@ impl TerminalElement {
         let history_size = content.history_size;
         let selection_range = content.selection;
 
-        let palette = crate::theme::active_ansi_table();
         let cursor_snapshot = cursor_from_content(
             content.cursor,
             self.focused,
@@ -2027,9 +2036,9 @@ impl Element for TerminalElement {
                 paint::cursor::paint_cursor(
                     &layout,
                     &geom,
-                    base_font,
-                    font_size,
+                    &self.frame_metrics,
                     cursor_shift,
+                    self.cursor_rounded,
                     window,
                     cx,
                 );

@@ -8,9 +8,9 @@ const WITNESS: &[u8] = b"WITNESS";
 pub(super) struct Sleeper {
     session: Session,
     _messages: Receiver<Message>,
-    pub(super) replies: Receiver<Vec<u8>>,
+    pub(super) replies: SentInput,
     unread: Arc<Shared>,
-    _program_input: Option<SyncSender<Vec<u8>>>,
+    _program_input: Option<Sender<PtyInput>>,
 }
 
 impl std::ops::Deref for Sleeper {
@@ -62,12 +62,12 @@ fn sleeper_as(room: &Arc<SleepRoom>, change: impl FnOnce(&mut SpawnSpec)) -> Sle
     .expect("session starts");
     session.shared = Shared::new(MAX_OUTPUT_TAIL_BYTES);
     session.rest.use_room(Arc::clone(room), PATIENCE);
-    let (writer, replies) = sync_channel(64);
+    let (writer, replies) = channel();
     let program_input = session.writer.replace(writer);
     Sleeper {
         session,
         _messages: messages,
-        replies,
+        replies: SentInput(replies),
         unread,
         _program_input: program_input,
     }
@@ -155,13 +155,9 @@ fn assert_same(slept: &mut Session, awake: &mut Session, what: &str) {
 }
 
 fn history() -> Vec<u8> {
-    history_with_a_link_every(10)
-}
-
-fn history_with_a_link_every(lines: usize) -> Vec<u8> {
     let mut bytes = Vec::new();
     for line in 0..10_020 {
-        let text = if line % lines == 0 {
+        let text = if line % 10 == 0 {
             format!(
                 "line {line:05} \x1b]8;;https://example.invalid/{}\x07WITNESS\x1b]8;;\x07\r\n",
                 line % 900
@@ -209,7 +205,7 @@ const CHANGES: [Change; 10] = [
     }),
     ("typed text", |session| {
         let typed = answer(session, |reply| {
-            Command::Input(b"ls".to_vec(), InputOrigin::Typed, reply)
+            Command::Input(b"ls".to_vec(), InputOrigin::Typed, Aim::default(), reply)
         });
         assert_eq!(typed, 2);
     }),
@@ -219,7 +215,9 @@ const CHANGES: [Change; 10] = [
     }),
     ("text in parts", |session| {
         let parts = vec![crate::input_parts::Part::Text("ls".into())];
-        let sent = answer(session, |reply| Command::InputParts(parts, reply));
+        let sent = answer(session, |reply| {
+            Command::InputParts(parts, Aim::default(), reply)
+        });
         assert_eq!(sent, 2);
     }),
     ("a size", |session| {
@@ -674,10 +672,41 @@ fn what_cannot_come_back_exactly_never_sleeps() {
 }
 
 #[test]
+fn a_wide_terminal_with_a_full_history_sleeps_and_wakes_whole() {
+    let (_home, room) = room();
+    let full_with_pages_of_4_kib = 9_700;
+    let full_with_pages_of_16_kib = 10_000;
+    let limits = [full_with_pages_of_4_kib, full_with_pages_of_16_kib];
+    for (cols, lines) in [120, 160, 200, 240]
+        .into_iter()
+        .flat_map(|cols| limits.map(|lines| (cols, lines)))
+    {
+        let wide = |spec: &mut SpawnSpec| {
+            spec.cols = cols;
+            spec.scrollback_lines = lines;
+        };
+        let (mut slept, mut awake) = (sleeper_as(&room, wide), sleeper_as(&room, wide));
+        for session in [&mut slept, &mut awake] {
+            session.feed(&history());
+        }
+        assert!(try_to_sleep(&mut slept), "{cols} columns, {lines} lines");
+        for session in [&mut slept, &mut awake] {
+            session.feed(b"0;30mCOLORED\x1b[0m\x1b[?2026l\x1b[?1049lback");
+        }
+        assert_same(&mut slept, &mut awake, &format!("{cols} columns"));
+    }
+}
+
+#[test]
 fn a_history_that_would_come_back_shorter_never_sleeps() {
     let (_home, room) = room();
     let mut session = sleeper(&room);
-    session.feed(&history_with_a_link_every(1));
+    for line in 0..10_020 {
+        let links: String = (0..25)
+            .map(|link| format!("\x1b]8;;http://a/{line}/{link}\x07ab\x1b]8;;\x07 "))
+            .collect();
+        session.feed(format!("{links}\r\n").as_bytes());
+    }
     let text = full_text(&mut session);
     assert!(!try_to_sleep(&mut session));
     assert!(session.terminal.is_some());
@@ -870,16 +899,18 @@ fn a_program_that_ends_during_the_sleep_leaves_its_last_text() {
 
 #[test]
 fn a_quiet_history_is_compressed() {
-    let (_home, _room, runtime) = live(|spec| {
+    let (home, _room, runtime) = live(|spec| {
         spec.timings.sleep_after = Duration::ZERO;
         spec.scrollback_lines = 10_000;
     });
-    #[cfg(windows)]
-    let command: &[u8] = b"for /L %i in (1,1,3000) do @echo a line of history %i\r";
-    #[cfg(unix)]
-    let command: &[u8] =
-        b"i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo a line of history $i; done\r";
-    runtime.input(command.to_vec()).expect("input");
+    let written_at_once = home.path().join("history.txt");
+    let history: String = (1..=3000)
+        .map(|line| format!("a line of history {line}\r\n"))
+        .collect();
+    std::fs::write(&written_at_once, history).unwrap();
+    let print = if cfg!(windows) { "type" } else { "cat" };
+    let command = format!("{print} \"{}\"\r", written_at_once.display());
+    runtime.input(command.into_bytes()).expect("input");
     let compressed = || {
         runtime
             .request_memory_usage(Instant::now() + PATIENCE)

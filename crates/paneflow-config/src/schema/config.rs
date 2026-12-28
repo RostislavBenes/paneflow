@@ -52,6 +52,8 @@ pub struct PaneFlowConfig {
     #[serde(default, deserialize_with = "lenient_value_or_default")]
     pub reduce_motion: Option<bool>,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub adaptive_color_palette: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
     pub comfortable_density: Option<bool>,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
     pub interface_style: Option<InterfaceStyle>,
@@ -83,6 +85,14 @@ pub struct PaneFlowConfig {
     pub font_size: Option<f32>,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
     pub font_weight: Option<String>,
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub font_style: Option<String>,
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub font_show_all: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub render_bold_and_italic: Option<String>,
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub force_bold_and_italic_styles: Option<bool>,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
     pub option_as_meta: Option<bool>,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
@@ -506,6 +516,10 @@ impl PaneFlowConfig {
         } else {
             BackgroundStyle::Themed
         }
+    }
+
+    pub fn adaptive_color_palette_enabled(&self) -> bool {
+        self.adaptive_color_palette.unwrap_or(true)
     }
 
     pub fn reduce_motion_enabled(&self) -> bool {

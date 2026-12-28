@@ -463,6 +463,30 @@ fn pin_server_shortcuts_refresh_the_palette_and_a_failed_read_leaves_keys_to_the
             .any(|node| node.label() == Some("New tab")
                 && node.keyboard_shortcut() == Some(expected.as_str()))
     );
+    for stroke in ["ctrl-enter", "shift-enter"] {
+        cx.simulate_keystrokes(stroke);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = app.read(cx);
+            assert_eq!(app.recording_shortcut, Some("new_tab"));
+            let options = app.command_palette_exposed_options(cx);
+            assert_eq!(
+                options[0].keyboard_shortcut(),
+                Some(crate::settings::tabs::shortcuts::LISTENING_FACE)
+            );
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = app.read(cx);
+            assert!(app.recording_shortcut.is_none());
+            assert!(app.command_palette_is_open());
+            assert_eq!(
+                app.command_palette_exposed_options(cx)[0].keyboard_shortcut(),
+                Some(expected.as_str())
+            );
+        });
+    }
     let failed = crate::app::lua_config::fetch_keymap(|method| {
         assert_eq!(method, "client.keymap");
         Err("unavailable".into())
@@ -1355,9 +1379,23 @@ fn pin_remote_shortcuts_follow_the_active_server_across_switch_reload_and_reconn
         }
     };
     let settle = |cx: &mut VisualTestContext, expected: [usize; 2]| {
-        pump(cx, "the pane counts", &|_, _| {
-            [panes(0), panes(1)] == expected
-        });
+        let deadline = Instant::now() + PATIENCE;
+        while [panes(0), panes(1)] != expected {
+            pump(cx, "a moment", &|_, _| true);
+            let held = cx.update(|_, cx| {
+                let app = app.read(cx);
+                format!(
+                    "target {}, toasts {:?}",
+                    app.remote_hosts.shortcut_target(cx).is_some(),
+                    app.toast_messages()
+                )
+            });
+            assert!(
+                Instant::now() < deadline,
+                "the servers keep {:?} panes, not {expected:?}: {held}",
+                [panes(0), panes(1)]
+            );
+        }
         let until = Instant::now() + Duration::from_millis(500);
         while Instant::now() < until {
             pump(cx, "a quiet moment", &|_, _| true);

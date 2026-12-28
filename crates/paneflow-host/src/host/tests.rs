@@ -1328,7 +1328,7 @@ fn a_new_host_instance_marks_inherited_running_records_lost_and_never_signals_th
     let before = read_manifest(&manifest_path).unwrap();
     assert_eq!(before.lifecycle, SessionLifecycle::Running);
 
-    let host = SessionHost::open(home.path(), Path::new("second"), HostTimings::default()).unwrap();
+    let host = SessionHost::open(home.path(), Path::new("second"), after_a_stop()).unwrap();
     let adopted = host.inspect(&session).unwrap();
     assert!(!adopted.live);
     assert!(!adopted.owned);
@@ -1374,7 +1374,7 @@ fn a_session_that_waits_for_its_restoration_answers_that_it_is_starting() {
             SessionHost::open(home.path(), Path::new("first"), HostTimings::default()).unwrap();
         host.create(shell_request(80, 24)).unwrap().manifest.session
     };
-    let host = SessionHost::open(home.path(), Path::new("second"), HostTimings::default()).unwrap();
+    let host = SessionHost::open(home.path(), Path::new("second"), after_a_stop()).unwrap();
     let refusals = || {
         [
             host.text(&session).err(),
@@ -1480,7 +1480,7 @@ fn a_record_owned_by_a_previous_host_reconnects_as_host_replaced() {
             SessionHost::open(home.path(), Path::new("first"), HostTimings::default()).unwrap();
         host.create(shell_request(80, 24)).unwrap().manifest.session
     };
-    let host = SessionHost::open(home.path(), Path::new("second"), HostTimings::default()).unwrap();
+    let host = SessionHost::open(home.path(), Path::new("second"), after_a_stop()).unwrap();
     let adopted = host.inspect(&session).unwrap();
     assert!(matches!(
         adopted.reconnection(host.instance()),
@@ -1499,6 +1499,13 @@ fn a_record_owned_by_a_previous_host_reconnects_as_host_replaced() {
     assert!(!paneflow_home::host_instance_record_path_in(home.path()).exists());
 }
 
+fn after_a_stop() -> HostTimings {
+    HostTimings {
+        owner_lock_wait: Duration::from_secs(30),
+        ..HostTimings::DEFAULT
+    }
+}
+
 #[test]
 fn two_hosts_cannot_own_one_home_at_the_same_time() {
     let home = tempfile::tempdir().unwrap();
@@ -1512,7 +1519,7 @@ fn two_hosts_cannot_own_one_home_at_the_same_time() {
         Err(HostError::OwnerBusy(_))
     ));
     drop(first);
-    SessionHost::open(home.path(), Path::new("third"), HostTimings::default()).unwrap();
+    SessionHost::open(home.path(), Path::new("third"), after_a_stop()).unwrap();
 }
 
 #[test]
@@ -1952,74 +1959,388 @@ fn a_restart_whose_persist_fails_restores_the_prior_record_without_a_stranded_st
     host.stop(&session, None).unwrap();
 }
 
-#[test]
-fn a_create_whose_persist_times_out_leaves_no_manifest_behind() {
-    let home = tempfile::tempdir().unwrap();
-    let host = SessionHost::open(
-        home.path(),
-        Path::new("persist-timeout"),
-        HostTimings {
-            critical_write_deadline: Duration::from_millis(500),
-            ..HostTimings::DEFAULT
-        },
-    )
-    .unwrap();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+const PATIENCE: Duration = Duration::from_secs(60);
+
+pub(super) const IMPATIENT_WITH_THE_DISK: HostTimings = HostTimings {
+    critical_write_deadline: Duration::from_millis(500),
+    launch_response_budget: Duration::from_secs(1),
+    ..HostTimings::DEFAULT
+};
+
+pub(super) fn slow_disk(
+    host: &SessionHost,
+    then: impl FnOnce() + Send + 'static,
+) -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel::<()>();
     host.persistence.spawn_exclusive(move || {
-        let _ = release_rx.recv_timeout(Duration::from_secs(30));
+        let _ = held.recv_timeout(PATIENCE * 2);
+        then();
         Ok(())
     });
-    let mut request = shell_request(80, 24);
-    let session = SessionId::new();
-    request.session = Some(session.clone());
-    let failed = host.create(request);
+    release
+}
+
+fn waits_for_the_disk(started: &SessionSummary) {
+    assert!(started.pending_launch && !started.live, "{started:?}");
+    assert_eq!(started.manifest.process, None);
     assert!(
-        matches!(failed, Err(HostError::Storage(_))),
-        "a stalled writer is a typed storage error: {failed:?}"
+        started
+            .durability_error
+            .as_deref()
+            .is_some_and(|reason| reason.contains("once the disk has taken it")),
+        "{started:?}"
     );
-    assert!(matches!(
-        host.inspect(&session),
-        Err(HostError::SessionNotFound(_))
-    ));
-    release_tx.send(()).unwrap();
-    host.persistence.drain(Duration::from_secs(5)).unwrap();
-    assert!(
-        !crate::manifest::manifest_path(home.path(), &session).exists(),
-        "the revision queued before the failure is discarded, not written later"
-    );
-    assert!(!host.session_data_dir(&session).exists());
+}
+
+fn stands_in_for_the_sessions(home: &Path) {
+    let sessions = paneflow_home::host_sessions_dir_in(home);
+    let replaced = wait_until(PATIENCE, || {
+        std::fs::remove_dir_all(&sessions)
+            .and_then(|()| std::fs::write(&sessions, b"not a directory"))
+            .is_ok()
+    });
+    assert!(replaced);
 }
 
 #[test]
-fn a_restart_whose_persist_times_out_keeps_the_prior_record_on_disk() {
+fn sessions_are_taken_back_without_waiting_for_the_disk_one_after_the_other() {
+    let home = tempfile::tempdir().unwrap();
+    let timings = HostTimings {
+        critical_write_deadline: PATIENCE * 4,
+        ..HostTimings::DEFAULT
+    };
+    let host = SessionHost::open(home.path(), Path::new("take-back"), timings).unwrap();
+    let saved: Vec<_> = (0..3)
+        .map(|_| {
+            let session = host.create(shell_request(80, 24)).unwrap().manifest.session;
+            host.stop(&session, None).unwrap();
+            host.record_to_save(&session).unwrap().0
+        })
+        .collect();
+    host.persistence.drain(PATIENCE).unwrap();
+    let release = slow_disk(&host, || {});
+    host.trim_terminated_records_at(u64::MAX);
+    let (done, all_back) = std::sync::mpsc::channel();
+    let taking = {
+        let (host, saved) = (Arc::clone(&host), saved.clone());
+        std::thread::spawn(move || {
+            for record in saved {
+                host.take_back(record).unwrap();
+            }
+            let _ = done.send(());
+        })
+    };
+    let came_back = all_back.recv_timeout(PATIENCE);
+    release.send(()).unwrap();
+    taking.join().unwrap();
+    assert!(came_back.is_ok(), "a session waited for the disk");
+    host.persistence.drain(PATIENCE).unwrap();
+    for record in &saved {
+        assert!(crate::manifest::manifest_path(home.path(), &record.session).exists());
+    }
+}
+
+#[test]
+fn a_session_taken_back_twice_at_once_keeps_one_record_that_is_written_and_deleted() {
+    let home = tempfile::tempdir().unwrap();
+    let host = SessionHost::open(home.path(), Path::new("twice"), HostTimings::DEFAULT).unwrap();
+    let session = host.create(shell_request(80, 24)).unwrap().manifest.session;
+    host.stop(&session, None).unwrap();
+    let saved = host.record_to_save(&session).unwrap().0;
+    host.trim_terminated_records_at(u64::MAX);
+    host.persistence.drain(PATIENCE).unwrap();
+    let (arrived, arrivals) = std::sync::mpsc::channel();
+    host.set_barrier(Arc::new(move |point| {
+        if point == Barrier::TakenBackRead {
+            let (go_on, held) = std::sync::mpsc::channel::<()>();
+            arrived.send(go_on).unwrap();
+            let _ = held.recv_timeout(PATIENCE);
+        }
+    }));
+    let taken_back_until_its_insertion = || {
+        let (host, saved) = (Arc::clone(&host), saved.clone());
+        let taking = std::thread::spawn(move || host.take_back(saved));
+        (taking, arrivals.recv_timeout(PATIENCE).unwrap())
+    };
+    let first = taken_back_until_its_insertion();
+    let second = taken_back_until_its_insertion();
+    for (taking, go_on) in [first, second] {
+        go_on.send(()).unwrap();
+        taking.join().unwrap().unwrap();
+    }
+    host.set_barrier(Arc::new(|_| {}));
+    let path = crate::manifest::manifest_path(home.path(), &session);
+    host.persist_record(&session, WriteClass::Critical).unwrap();
+    assert!(path.exists(), "a write answered as done was ignored");
+    host.remove(&session).unwrap();
+    assert!(!path.exists(), "a deletion answered as done was ignored");
+}
+
+#[test]
+fn a_session_taken_back_while_its_files_are_deleted_comes_back_from_its_copy() {
+    let home = tempfile::tempdir().unwrap();
+    let host = SessionHost::open(home.path(), Path::new("deleting"), HostTimings::DEFAULT).unwrap();
+    let session = host.create(shell_request(80, 24)).unwrap().manifest.session;
+    host.stop(&session, None).unwrap();
+    let copy = SessionManifest {
+        title: Some("the copy".into()),
+        ..host.record_to_save(&session).unwrap().0
+    };
+    host.persistence.drain(PATIENCE).unwrap();
+    let release = slow_disk(&host, || {});
+    host.trim_terminated_records_at(u64::MAX);
+    let deleting = {
+        let (host, release) = (Arc::downgrade(&host), Mutex::new(Some(release)));
+        Arc::new(move |point| {
+            if point == Barrier::TakenBackRead
+                && let Some(release) = release.lock().unwrap().take()
+            {
+                release.send(()).unwrap();
+                host.upgrade().unwrap().persistence.drain(PATIENCE).unwrap();
+            }
+        })
+    };
+    host.set_barrier(deleting);
+    host.take_back(copy).unwrap();
+    host.set_barrier(Arc::new(|_| {}));
+    host.persistence.drain(PATIENCE).unwrap();
+    assert_eq!(
+        host.inspect(&session).unwrap().manifest.title.as_deref(),
+        Some("the copy")
+    );
+    assert!(crate::manifest::manifest_path(home.path(), &session).exists());
+}
+
+#[test]
+fn input_for_a_terminal_that_waits_for_the_disk_is_refused_at_once_and_never_typed_later() {
+    let home = tempfile::tempdir().unwrap();
+    let host =
+        SessionHost::open(home.path(), Path::new("not-yet"), IMPATIENT_WITH_THE_DISK).unwrap();
+    let release = slow_disk(&host, || {});
+    let started = host.create(shell_request(80, 24)).unwrap();
+    waits_for_the_disk(&started);
+    let session = started.manifest.session;
+    let target = || WriteTarget {
+        session: &session,
+        generation: None,
+        remote_generation: None,
+    };
+    let command = || b"echo too-early\r".to_vec();
+    let refused = [
+        host.input_from(target(), command(), InputOrigin::Typed)
+            .err(),
+        host.input_answered(
+            target(),
+            command(),
+            InputOrigin::Typed,
+            InputAnswer::WhenArrived,
+        )
+        .err(),
+        host.paste_from(target(), command(), true).err(),
+    ];
+    for refusal in refused {
+        assert!(
+            matches!(refusal, Some(HostError::LaunchPending(_))),
+            "{refusal:?}"
+        );
+    }
+    release.send(()).unwrap();
+    assert!(wait_until(PATIENCE, || host
+        .inspect(&session)
+        .unwrap()
+        .live));
+    let written = host.input_answered(
+        target(),
+        b"echo in-time\r".to_vec(),
+        InputOrigin::Typed,
+        InputAnswer::WhenArrived,
+    );
+    written.unwrap();
+    let screen = || host.text(&session).unwrap().text;
+    assert!(wait_until(PATIENCE, || screen().contains("in-time")));
+    assert!(!screen().contains("too-early"));
+    host.stop(&session, None).unwrap();
+}
+
+#[test]
+fn a_session_made_again_under_an_old_name_inherits_nothing_and_loses_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let host =
+        SessionHost::open(home.path(), Path::new("same-name"), IMPATIENT_WITH_THE_DISK).unwrap();
+    let session = host.create(shell_request(80, 24)).unwrap().manifest.session;
+    host.stop(&session, None).unwrap();
+    host.persistence.drain(PATIENCE).unwrap();
+    let folder = host.session_data_dir(&session);
+    std::fs::write(folder.join("old"), "").unwrap();
+    let release = slow_disk(&host, || {});
+    host.remove(&session).unwrap();
+    let again = CreateSession {
+        session: Some(session.clone()),
+        ..shell_request(80, 24)
+    };
+    waits_for_the_disk(&host.create(again).unwrap());
+    assert!(!folder.join("old").exists());
+    std::fs::write(folder.join("new"), "").unwrap();
+    release.send(()).unwrap();
+    assert!(wait_until(PATIENCE, || host
+        .inspect(&session)
+        .unwrap()
+        .live));
+    host.persistence.drain(PATIENCE).unwrap();
+    assert!(folder.join("new").exists());
+    assert!(crate::manifest::manifest_path(home.path(), &session).exists());
+    host.stop(&session, None).unwrap();
+}
+
+#[test]
+fn a_create_on_a_slow_disk_starts_once_its_record_is_written() {
     let home = tempfile::tempdir().unwrap();
     let host = SessionHost::open(
         home.path(),
-        Path::new("restart-timeout"),
-        HostTimings {
-            critical_write_deadline: Duration::from_millis(500),
-            ..HostTimings::DEFAULT
-        },
+        Path::new("slow-create"),
+        IMPATIENT_WITH_THE_DISK,
+    )
+    .unwrap();
+    let release = slow_disk(&host, || {});
+    let started = host.create(shell_request(80, 24)).unwrap();
+    waits_for_the_disk(&started);
+    let session = started.manifest.session;
+    let record = crate::manifest::manifest_path(home.path(), &session);
+    assert!(!record.exists());
+    release.send(()).unwrap();
+    assert!(wait_until(PATIENCE, || {
+        let running = host.inspect(&session).unwrap();
+        running.live && running.durability_error.is_none()
+    }));
+    assert!(record.exists());
+    host.stop(&session, None).unwrap();
+}
+
+#[test]
+fn a_restart_on_a_slow_disk_keeps_the_prior_record_until_the_new_one_is_written() {
+    let home = tempfile::tempdir().unwrap();
+    let host = SessionHost::open(
+        home.path(),
+        Path::new("slow-restart"),
+        IMPATIENT_WITH_THE_DISK,
     )
     .unwrap();
     let session = host.create(shell_request(80, 24)).unwrap().manifest.session;
+    assert!(wait_until(PATIENCE, || host
+        .inspect(&session)
+        .unwrap()
+        .live));
     let prior = host.stop(&session, None).unwrap();
-    host.persistence.drain(Duration::from_secs(5)).unwrap();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    host.persistence.spawn_exclusive(move || {
-        let _ = release_rx.recv_timeout(Duration::from_secs(30));
-        Ok(())
-    });
-    let failed = host.restart(&session, Some(SessionGeneration::FIRST));
-    assert!(matches!(failed, Err(HostError::Storage(_))), "{failed:?}");
-    release_tx.send(()).unwrap();
-    host.persistence.drain(Duration::from_secs(5)).unwrap();
-    let on_disk = read_manifest(&crate::manifest::manifest_path(home.path(), &session)).unwrap();
-    assert_eq!(on_disk.generation, SessionGeneration::FIRST);
-    assert_eq!(on_disk.lifecycle, prior.manifest.lifecycle);
-    let restored = host.inspect(&session).unwrap();
-    assert_eq!(restored.manifest.generation, SessionGeneration::FIRST);
-    assert!(!restored.pending_launch);
+    host.persistence.drain(PATIENCE).unwrap();
+    let on_disk = || read_manifest(&crate::manifest::manifest_path(home.path(), &session)).unwrap();
+    let release = slow_disk(&host, || {});
+    let restarted = host
+        .restart(&session, Some(SessionGeneration::FIRST))
+        .unwrap();
+    waits_for_the_disk(&restarted);
+    assert_eq!(on_disk().generation, SessionGeneration::FIRST);
+    assert_eq!(on_disk().lifecycle, prior.manifest.lifecycle);
+    release.send(()).unwrap();
+    assert!(wait_until(PATIENCE, || host
+        .inspect(&session)
+        .unwrap()
+        .live));
+    assert_eq!(on_disk().generation, SessionGeneration::FIRST.next());
+    host.stop(&session, None).unwrap();
+}
+
+#[test]
+fn a_disk_that_breaks_while_a_terminal_waits_for_it_ends_the_launch_with_the_reason() {
+    let home = tempfile::tempdir().unwrap();
+    let host = SessionHost::open(
+        home.path(),
+        Path::new("breaking-disk"),
+        IMPATIENT_WITH_THE_DISK,
+    )
+    .unwrap();
+    let broken = home.path().to_path_buf();
+    let release = slow_disk(&host, move || stands_in_for_the_sessions(&broken));
+    let started = host.create(shell_request(80, 24)).unwrap();
+    waits_for_the_disk(&started);
+    let session = started.manifest.session;
+    release.send(()).unwrap();
+    assert!(wait_until(PATIENCE, || {
+        !host.inspect(&session).unwrap().pending_launch
+    }));
+    let failed = host.inspect(&session).unwrap();
+    assert!(
+        matches!(&failed.manifest.lifecycle, SessionLifecycle::Failed { reason }
+            if reason.contains("cannot write the session manifest")),
+        "{failed:?}"
+    );
+    assert_eq!(failed.manifest.process, None);
+}
+
+#[test]
+fn a_create_on_a_broken_disk_is_refused_with_the_reason_and_leaves_no_session() {
+    let home = tempfile::tempdir().unwrap();
+    let host = SessionHost::open(
+        home.path(),
+        Path::new("broken-disk"),
+        HostTimings::default(),
+    )
+    .unwrap();
+    stands_in_for_the_sessions(home.path());
+    let refused = host.create(shell_request(80, 24));
+    assert!(
+        matches!(&refused, Err(HostError::Storage(reason))
+            if reason.contains("cannot write the session manifest")
+                && !reason.contains("did not complete")),
+        "{refused:?}"
+    );
+    assert!(host.list(None).is_empty());
+}
+
+#[test]
+fn a_home_that_cannot_be_written_is_refused_with_the_reason() {
+    let home = tempfile::tempdir().unwrap();
+    let record = paneflow_home::host_instance_record_path_in(home.path());
+    std::fs::create_dir_all(record.join("in the way")).unwrap();
+    let refused = SessionHost::open(
+        home.path(),
+        Path::new("unwritable-home"),
+        HostTimings::default(),
+    )
+    .map(|_| ());
+    assert!(
+        matches!(&refused, Err(HostError::Storage(reason))
+            if reason.contains(&record.display().to_string())),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_terminal_closed_while_it_waits_for_the_disk_never_starts() {
+    let home = tempfile::tempdir().unwrap();
+    let host = SessionHost::open(
+        home.path(),
+        Path::new("closed-early"),
+        IMPATIENT_WITH_THE_DISK,
+    )
+    .unwrap();
+    let release = slow_disk(&host, || {});
+    let started = host.create(shell_request(80, 24)).unwrap();
+    waits_for_the_disk(&started);
+    let session = started.manifest.session;
+    assert!(matches!(
+        host.stop(&session, None),
+        Err(HostError::LaunchPending(_))
+    ));
+    assert!(wait_until(PATIENCE, || {
+        !host.inspect(&session).unwrap().pending_launch
+    }));
+    assert_eq!(host.inspect(&session).unwrap().manifest.process, None);
+    host.remove(&session).unwrap();
+    assert!(host.list(None).is_empty());
+    release.send(()).unwrap();
+    host.persistence.drain(PATIENCE).unwrap();
+    assert!(!crate::manifest::manifest_path(home.path(), &session).exists());
+    assert!(!host.session_data_dir(&session).exists());
 }
 
 #[test]
@@ -2542,9 +2863,10 @@ fn a_create_admitted_after_waiting_still_answers_within_the_response_budget() {
     answer_given.send(()).unwrap();
     release.join().unwrap();
     assert!(
-        matches!(&answered, Err(HostError::LaunchPending(session)) if *session == id),
-        "{:?}",
-        answered.as_ref().err()
+        answered
+            .as_ref()
+            .is_ok_and(|started| started.pending_launch && started.manifest.session == id),
+        "{answered:?}"
     );
     assert!(wait_until(TEST_DEADLINE, || {
         host.inspect(&id)
@@ -4007,7 +4329,7 @@ fn a_program_exit_retires_its_declared_blocker_everywhere_it_is_published() {
     }));
 
     drop(host);
-    let reopened = SessionHost::open(home.path(), endpoint, HostTimings::default()).unwrap();
+    let reopened = SessionHost::open(home.path(), endpoint, after_a_stop()).unwrap();
     assert_eq!(
         reopened.inspect(&session).unwrap().manifest.declared_status,
         None,
@@ -4305,9 +4627,10 @@ fn a_zero_response_budget_answers_a_slow_create_as_pending_and_the_launch_still_
         .insert("PANEFLOW_TEST_SPAWN_DELAY_MS".into(), "500".into());
     let answered = host.create(request);
     assert!(
-        matches!(&answered, Err(HostError::LaunchPending(session)) if *session == id),
-        "{:?}",
-        answered.as_ref().err()
+        answered
+            .as_ref()
+            .is_ok_and(|started| started.pending_launch && started.manifest.session == id),
+        "{answered:?}"
     );
     assert!(wait_until(Duration::from_secs(10), || {
         host.inspect(&id)
@@ -4469,7 +4792,7 @@ fn a_server_lists_again_the_folders_of_its_sandboxed_panes_but_none_it_would_ref
     host.trust_folder(&folder).unwrap();
     let _ = host.request_shutdown(true);
     drop(host);
-    let host = SessionHost::open(home.path(), &endpoint, HostTimings::default()).unwrap();
+    let host = SessionHost::open(home.path(), &endpoint, after_a_stop()).unwrap();
     assert_eq!(
         paneflow_home::sandboxed_folders_in(home.path()).unwrap(),
         Vec::<PathBuf>::new(),
