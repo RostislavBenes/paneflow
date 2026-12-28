@@ -1,6 +1,7 @@
 mod focus;
 mod git_watch;
 mod layout;
+mod pane_tab;
 pub(crate) mod tab;
 mod template_launch;
 pub(crate) mod templates;
@@ -8,7 +9,7 @@ pub(crate) mod templates;
 #[cfg(test)]
 pub(crate) use tab::sync_terminal_visibility;
 
-use gpui::{AppContext, ClipboardItem, Context, Entity, Focusable, PathPromptOptions, Window};
+use gpui::{App, AppContext, ClipboardItem, Context, Entity, Focusable, PathPromptOptions, Window};
 use paneflow_config::schema::TerminalSurfaceProfile;
 
 use crate::app::close_policy::CloseTarget;
@@ -464,23 +465,24 @@ impl PaneFlowApp {
         self.split(SplitDirection::Vertical, w, cx);
     }
 
+    pub(super) fn pane_in_use(&self, window: &Window, cx: &App) -> Option<Entity<PaneGroup>> {
+        let tab = self.active_workspace()?.active_tab();
+        tab.focused_pane(window, cx)
+            .or_else(|| tab.floating_zoomed.clone())
+            .or_else(|| {
+                tab.is_zoomed()
+                    .then(|| tab.root.as_ref()?.first_leaf())
+                    .flatten()
+            })
+    }
+
     pub(crate) fn handle_close_pane(
         &mut self,
         _: &ClosePane,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let closing_pane = self.active_workspace().and_then(|ws| {
-            let tab = ws.active_tab();
-            tab.focused_pane(window, cx)
-                .or_else(|| tab.floating_zoomed.clone())
-                .or_else(|| {
-                    tab.is_zoomed()
-                        .then(|| tab.root.as_ref()?.first_leaf())
-                        .flatten()
-                })
-        });
-        let Some(pane) = closing_pane else {
+        let Some(pane) = self.pane_in_use(window, cx) else {
             return;
         };
         self.request_close(CloseTarget::FocusedPane(pane), Some(window), cx);

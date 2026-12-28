@@ -47,7 +47,10 @@ impl PaneFlowApp {
             None => match self.focused_layout_pane().filter(|pane| {
                 self.pane_grid_mounted() && self.shown_tab().is_some_and(|tab| tab.shows_pane(pane))
             }) {
-                Some(pane) => pane.read(cx).focus_handle(cx).focus(window, cx),
+                Some(pane) => {
+                    pane.read(cx).focus_handle(cx).focus(window, cx);
+                    window.defer(cx, |window, _| window.refresh());
+                }
                 None => self.focus_active_pane(window, cx),
             },
         }

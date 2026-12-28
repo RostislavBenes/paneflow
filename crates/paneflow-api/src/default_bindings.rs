@@ -195,6 +195,26 @@ pub const DEFAULTS: &[DefaultBinding] = &[
         context: None,
     },
     DefaultBinding {
+        key: "alt-shift-t",
+        action_name: "new_pane_tab",
+        context: None,
+    },
+    DefaultBinding {
+        key: "alt-shift-w",
+        action_name: "close_pane_tab",
+        context: None,
+    },
+    DefaultBinding {
+        key: "alt-shift-right",
+        action_name: "next_pane_tab",
+        context: None,
+    },
+    DefaultBinding {
+        key: "alt-shift-left",
+        action_name: "previous_pane_tab",
+        context: None,
+    },
+    DefaultBinding {
         key: "ctrl-shift-c",
         action_name: "terminal_copy",
         context: Some("Terminal"),
@@ -567,6 +587,8 @@ pub fn repeats_while_held(action: &str) -> bool {
             | "markdown_find_next"
             | "previous_tab"
             | "next_tab"
+            | "previous_pane_tab"
+            | "next_pane_tab"
             | "next_workspace"
             | "previous_space"
             | "next_space"

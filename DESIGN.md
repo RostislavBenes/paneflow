@@ -2274,6 +2274,7 @@ every modal answers Enter and Escape.
 | Split horizontal, vertical | `secondary-shift-d`, `secondary-shift-e` |
 | Focus across the grid | `alt-arrow` |
 | New tab, next, previous | `secondary-shift-t`, `secondary-]`, `secondary-[` |
+| Pane tab: new, close, next, previous | `alt-shift-t`, `alt-shift-w`, `alt-shift-right`, `alt-shift-left`; closing the only tab closes the pane |
 | Workspaces 1 to 9 | `secondary-1` to `secondary-9` |
 | Focus the Workspaces sidebar | `secondary-alt-s`; then up, down, home, end move, on into the Agents section rows; enter opens, or focuses an agent's pane; space, left, right fold; F2 renames a tab; shift-f10, or the menu key where the keyboard has one, opens the context menu of the row under the cursor, anchored below that row; delete closes it; alt-up and alt-down reorder; tab focuses the Agents resize handle; escape returns to the pane. While the activity view is open, its rows are not on the cursor: the command palette's `View activity` page is the keyboard route |
 | File tree in the dock | `secondary-alt-f` |

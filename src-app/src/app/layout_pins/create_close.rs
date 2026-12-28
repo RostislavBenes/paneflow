@@ -6,8 +6,9 @@ use super::Rig;
 use crate::app::workspace_ops::SurfaceLaunch;
 use crate::pane_group::PaneEvent;
 use crate::{
-    ClosePane, FocusLeft, FocusRight, JumpNextWaiting, NewTab, NextTab, PreviousTab,
-    SplitHorizontally, SplitVertically, ToggleZoom, UndoClosePane,
+    ClosePane, ClosePaneTab, FocusLeft, FocusRight, JumpNextWaiting, NewPaneTab, NewTab,
+    NextPaneTab, NextTab, PreviousPaneTab, PreviousTab, SplitHorizontally, SplitVertically,
+    ToggleZoom, UndoClosePane,
 };
 use paneflow_layout::MAX_PANES;
 
@@ -1176,4 +1177,42 @@ fn pin_a_custom_button_opens_an_unnamed_tab(cx: &mut TestAppContext) {
         ["", ""],
         "the button's label names no tab"
     );
+}
+
+#[gpui::test]
+fn pane_tab_shortcuts_act_on_the_pane_in_use_and_keep_the_keyboard_there(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(
+        pane_tab_shortcuts_act_on_the_pane_in_use_and_keep_the_keyboard_there,
+    ) {
+        return;
+    }
+    let mut rig = Rig::mount(cx);
+    rig.workspace("alpha");
+    rig.focus("a");
+    split_v(&mut rig);
+    rig.act(|app, window, cx| app.handle_next_pane_tab(&NextPaneTab, window, cx));
+    assert_eq!(rig.focused().as_deref(), Some("b"), "one tab stays put");
+
+    rig.act(|app, window, cx| app.handle_new_pane_tab(&NewPaneTab, window, cx));
+    rig.act(|app, window, cx| app.handle_new_pane_tab(&NewPaneTab, window, cx));
+    assert_eq!(rig.shape(0, 0), "V(0.500 a, 0.500 b+c+d*)");
+    assert_eq!(rig.focused().as_deref(), Some("d"));
+
+    rig.act(|app, window, cx| app.handle_next_pane_tab(&NextPaneTab, window, cx));
+    assert_eq!(rig.shape(0, 0), "V(0.500 a, 0.500 b*+c+d)");
+    assert_eq!(rig.focused().as_deref(), Some("b"));
+    rig.act(|app, window, cx| app.handle_previous_pane_tab(&PreviousPaneTab, window, cx));
+    assert_eq!(rig.focused().as_deref(), Some("d"));
+
+    rig.requests();
+    rig.act(|app, window, cx| app.handle_close_pane_tab(&ClosePaneTab, window, cx));
+    assert_eq!(rig.shape(0, 0), "V(0.500 a, 0.500 b+c*)");
+    rig.focus("c");
+    rig.act(|app, window, cx| app.handle_close_pane_tab(&ClosePaneTab, window, cx));
+    assert_eq!(rig.shape(0, 0), "V(0.500 a, 0.500 b)");
+    rig.focus("b");
+    rig.act(|app, window, cx| app.handle_close_pane_tab(&ClosePaneTab, window, cx));
+    assert_eq!(rig.shape(0, 0), "a", "the only tab takes its pane with it");
+    assert_eq!(rig.focused().as_deref(), Some("a"));
+    assert_eq!(rig.requests(), ["stop d", "stop c", "stop b"]);
 }

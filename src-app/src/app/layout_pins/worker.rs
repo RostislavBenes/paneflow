@@ -12,7 +12,10 @@ use serde_json::{Value, json};
 use super::Rig;
 use crate::PaneFlowApp;
 use crate::app::layout_bridge::sync::PLACEHOLDER_FLOOR;
-use crate::{ClosePane, CloseTab, NewTab, NextTab, SplitVertically, ToggleZoom, UndoClosePane};
+use crate::{
+    ClosePane, ClosePaneTab, CloseTab, NewPaneTab, NewTab, NextPaneTab, NextTab, PreviousPaneTab,
+    SplitVertically, ToggleZoom, UndoClosePane,
+};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 const NO_CHANGE: [&str; 0] = [];
@@ -3435,6 +3438,61 @@ fn a_tab_dropped_in_another_workspace_is_shown_there_with_the_keyboard(cx: &mut 
     assert_eq!(rig.workspaces(), ["alpha", "*beta"]);
     assert_eq!(model_active_tab_of(&mut rig), Some(1));
     await_the_keyboard(&mut rig, "a");
+    finish(&mut rig, server);
+}
+
+#[gpui::test]
+fn pane_tab_shortcuts_follow_the_server_in_a_floating_pane(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(pane_tab_shortcuts_follow_the_server_in_a_floating_pane) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    let home = paneflow_home::paneflow_home().expect("the isolated home");
+    let server = open_alpha(&home);
+    attach_with_the_keyboard(&mut rig, "a");
+    split(&mut rig);
+    assert_converged(&mut rig, &home);
+    await_the_keyboard(&mut rig, "b");
+    let floated = rig.pane("b");
+    rig.act(|app, _, cx| app.toggle_floating_pane(&floated, cx));
+    assert_converged(&mut rig, &home);
+    await_the_keyboard(&mut rig, "b");
+
+    rig.act(|app, window, cx| app.handle_new_pane_tab(&NewPaneTab, window, cx));
+    let held = |rig: &mut Rig<'_>| rig.act(|_, _, cx| floated.read(cx).surfaces().count());
+    let deadline = Instant::now() + PATIENCE;
+    while held(&mut rig) < 2 {
+        assert!(Instant::now() < deadline, "the tab never opened");
+        rig.act(|app, _, cx| app.process_layout_client(cx));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_converged(&mut rig, &home);
+    await_the_keyboard(&mut rig, "c");
+
+    rig.act(|app, window, cx| app.handle_next_pane_tab(&NextPaneTab, window, cx));
+    assert_converged(&mut rig, &home);
+    await_the_keyboard(&mut rig, "b");
+    rig.act(|app, window, cx| app.handle_previous_pane_tab(&PreviousPaneTab, window, cx));
+    assert_converged(&mut rig, &home);
+    await_the_keyboard(&mut rig, "c");
+
+    let left = rig.terminal("b");
+    let typed =
+        |rig: &mut Rig<'_>| rig.act(|_, _, cx| left.read(cx).terminal.queued_keys_for_test().len());
+    let before = typed(&mut rig);
+    rig.act(|app, window, cx| app.handle_close_pane_tab(&ClosePaneTab, window, cx));
+    let deadline = Instant::now() + PATIENCE;
+    while held(&mut rig) > 1 {
+        assert!(Instant::now() < deadline, "the tab never closed");
+        rig.act(|app, _, cx| app.process_layout_client(cx));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rig.cx.simulate_keystrokes("left");
+    assert_eq!(
+        typed(&mut rig),
+        before + 1,
+        "the first key after a close reaches the tab left in the pane"
+    );
     finish(&mut rig, server);
 }
 
