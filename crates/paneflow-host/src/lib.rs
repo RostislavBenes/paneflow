@@ -36,6 +36,7 @@ pub mod input_mode;
 mod input_parts;
 mod kept_output;
 pub mod keystroke;
+mod long_command;
 pub mod machine;
 pub mod maintenance;
 #[cfg(windows)]

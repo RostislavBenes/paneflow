@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use super::config::lenient_value_or_default;
@@ -92,7 +94,14 @@ pub struct NotificationsConfig {
     pub taskbar_badge: Option<bool>,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
     pub terminal_notifications: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub long_commands: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub long_command_seconds: Option<u32>,
 }
+
+pub const SHORTEST_LONG_COMMAND: Duration = Duration::from_secs(1);
+const DEFAULT_LONG_COMMAND_SECONDS: u32 = 30;
 
 impl NotificationsConfig {
     pub fn volume(&self) -> f32 {
@@ -159,6 +168,22 @@ impl NotificationsConfig {
 
     pub fn taskbar_badge_enabled(&self) -> bool {
         self.taskbar_badge.unwrap_or(true)
+    }
+
+    pub fn long_commands_enabled(&self) -> bool {
+        self.long_commands.unwrap_or(true)
+    }
+
+    pub fn long_command_length(&self) -> Duration {
+        let seconds = self
+            .long_command_seconds
+            .unwrap_or(DEFAULT_LONG_COMMAND_SECONDS);
+        Duration::from_secs(seconds.into()).max(SHORTEST_LONG_COMMAND)
+    }
+
+    pub fn long_command_after(&self) -> Option<Duration> {
+        self.long_commands_enabled()
+            .then(|| self.long_command_length())
     }
 
     pub fn terminal_notifications_enabled(&self) -> bool {

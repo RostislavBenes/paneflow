@@ -210,6 +210,15 @@ pub(crate) const STATUS_DONE: SettingCopy = SettingCopy {
     description: "Shown when a program finishes a task. Turning this off hides it in tabs and \
                   Activity, and stops its sound and notifications.",
 };
+pub(crate) const LONG_COMMANDS: SettingCopy = SettingCopy {
+    title: "Long commands",
+    description: "Report Done or Error when a long shell command ends. Commands you \
+                  interrupt and programs that report their own status are left out.",
+};
+pub(crate) const LONG_COMMAND_LENGTH: SettingCopy = SettingCopy {
+    title: "Long command length",
+    description: "How long a command must run for its end to be reported.",
+};
 pub(crate) const SOUND_WORKING: SettingCopy = SettingCopy {
     title: "Working sound",
     description: "Sound played when a program in a background tab starts working.",
@@ -276,6 +285,8 @@ const NOTIFICATIONS_COPIES: &[&SettingCopy] = &[
     &STATUS_BLOCKED,
     &STATUS_ERROR,
     &STATUS_DONE,
+    &LONG_COMMANDS,
+    &LONG_COMMAND_LENGTH,
     &SOUND_WORKING,
     &SOUND_BLOCKED,
     &SOUND_ERROR,

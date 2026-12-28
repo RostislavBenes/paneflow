@@ -1216,3 +1216,24 @@ fn pane_tab_shortcuts_act_on_the_pane_in_use_and_keep_the_keyboard_there(cx: &mu
     assert_eq!(rig.focused().as_deref(), Some("a"));
     assert_eq!(rig.requests(), ["stop d", "stop c", "stop b"]);
 }
+
+#[gpui::test]
+fn the_jump_also_reaches_a_finished_command_in_a_pane_without_an_agent(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(
+        the_jump_also_reaches_a_finished_command_in_a_pane_without_an_agent,
+    ) {
+        return;
+    }
+    let mut rig = Rig::mount(cx);
+    rig.workspace("alpha");
+    let failed = rig.surface_id("a");
+    rig.workspace("beta");
+    rig.act(|app, window, cx| app.handle_jump_next_waiting(&JumpNextWaiting, window, cx));
+    assert_eq!(rig.workspaces(), ["alpha", "*beta"], "nothing waits yet");
+
+    rig.act(|app, window, cx| {
+        crate::pane_state::declare_for_test(&app.workspaces[0], failed, "error", 1, cx);
+        app.handle_jump_next_waiting(&JumpNextWaiting, window, cx);
+    });
+    assert_eq!(rig.workspaces(), ["*alpha", "beta"]);
+}

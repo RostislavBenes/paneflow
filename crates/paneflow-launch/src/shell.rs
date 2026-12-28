@@ -50,10 +50,11 @@ if [[ -o interactive ]]; then
     }
     add-zsh-hook precmd __paneflow_resume
     __paneflow_osc133_precmd() {
+        local code=$?
         if [[ ${precmd_functions[-1]} != __paneflow_osc133_precmd ]]; then
             precmd_functions=(${precmd_functions:#__paneflow_osc133_precmd} __paneflow_osc133_precmd)
         fi
-        printf '\e]133;A;redraw=1\a'
+        printf '\e]133;D;%s\a\e]133;A;redraw=1\a' "$code"
         local prompt_start=$'%{\e]133;P;k=i\a%}' next_start=$'%{\e]133;P;k=s\a%}'
         local input_start=$'%{\e]133;B\a%}'
         PROMPT="${prompt_start}${${PROMPT//"$prompt_start"/}//"$input_start"/}${input_start}"
@@ -98,8 +99,14 @@ __paneflow_path_prepend() {
     PATH="${PANEFLOW_BIN_DIR}:${p}"
     export PATH
 }
+__paneflow_keep_status() {
+    __paneflow_status=$?
+}
+__paneflow_give_status() {
+    return "${__paneflow_status:-0}"
+}
 __paneflow_osc133_precmd() {
-    printf '\e]133;A;redraw=last\a'
+    printf '\e]133;D;%s\a\e]133;A;redraw=last\a' "${__paneflow_status:-0}"
 }
 __paneflow_osc133_input() {
     local first='\[\e]133;P;k=i\a\]' next='\[\e]133;P;k=s\a\]' input='\[\e]133;B\a\]'
@@ -126,7 +133,7 @@ __paneflow_resume() {
     "$__paneflow_resume_launcher" "$handoff"
 }
 PS0=$'\e]133;C\a'"${PS0-}"
-PROMPT_COMMAND="__paneflow_resume;__paneflow_osc133_precmd;__paneflow_osc7;__paneflow_path_prepend${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+PROMPT_COMMAND="__paneflow_keep_status;__paneflow_resume;__paneflow_osc133_precmd;__paneflow_osc7;__paneflow_path_prepend${PROMPT_COMMAND:+;__paneflow_give_status;$PROMPT_COMMAND}"
 if [[ "$(declare -p PROMPT_COMMAND)" == "declare -a"* ]]; then
     PROMPT_COMMAND+=(__paneflow_osc133_input)
 else
@@ -166,6 +173,9 @@ if status is-interactive
     end
     function __paneflow_osc133_preexec --on-event fish_preexec
         printf '\e]133;C\a'
+    end
+    function __paneflow_osc133_postexec --on-event fish_postexec
+        printf '\e]133;D;%s\a' $status
     end
 end
 "#;
@@ -256,12 +266,15 @@ if (-not $global:__paneflow_readline_wrapped -and (Test-Path function:PSConsoleH
 if (-not $global:__paneflow_prompt_wrapped) {
     $global:__paneflow_prev_prompt = $function:prompt
     function global:prompt {
+        $__paneflow_ok = $?
         $__paneflow_last_exit = $global:LASTEXITCODE
         # Call the wrapped prompt FIRST, while $?/$LASTEXITCODE still reflect
         # the user's last command -- Starship / oh-my-posh read them to render
         # the exit-status segment. Our OSC 7 + PATH bookkeeping runs after.
         $global:LASTEXITCODE = $__paneflow_last_exit
         $__paneflow_out = if ($global:__paneflow_prev_prompt) { & $global:__paneflow_prev_prompt } else { "PS $($executionContext.SessionState.Path.CurrentLocation)> " }
+        $__paneflow_code = if ($__paneflow_ok) { 0 } elseif ($__paneflow_last_exit) { $__paneflow_last_exit } else { 1 }
+        [Console]::Write("$([char]27)]133;D;$__paneflow_code$([char]7)")
         [Console]::Write("$([char]27)]133;A$([char]7)")
         # OSC 7 with BEL terminator (matches zsh/bash/fish emitters). Use
         # [char]27 instead of `e: Windows PowerShell 5.1 treats `e as a
@@ -1196,8 +1209,7 @@ mod tests {
         assert!(super::ZSH_OSC7.contains("add-zsh-hook precmd __paneflow_osc133_precmd"));
         assert!(super::ZSH_OSC7.contains("add-zsh-hook preexec __paneflow_osc133_preexec"));
         assert!(
-            super::BASH_OSC7
-                .contains("PROMPT_COMMAND=\"__paneflow_resume;__paneflow_osc133_precmd;")
+            super::BASH_OSC7.contains("PROMPT_COMMAND=\"__paneflow_keep_status;__paneflow_resume;")
         );
         assert!(super::BASH_OSC7.contains("PS0=$'\\e]133;C\\a'"));
         assert!(super::FISH_OSC7.contains("--on-event fish_prompt"));
@@ -1211,7 +1223,10 @@ mod tests {
             super::FISH_OSC7,
             super::PWSH_OSC7,
         ] {
-            assert!(!script.contains("133;D"), "no snippet emits OSC 133 D");
+            assert!(
+                script.contains("133;D;"),
+                "every snippet reports the exit code"
+            );
         }
     }
 

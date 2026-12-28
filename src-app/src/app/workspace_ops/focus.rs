@@ -181,20 +181,40 @@ impl PaneFlowApp {
         self.run_server_action("focus_forward", window, cx);
     }
 
+    fn surfaces_with_unseen_status(&self, cx: &gpui::App) -> Vec<u64> {
+        let space = self.active_space.as_ref();
+        let (here, elsewhere): (Vec<_>, Vec<_>) = self
+            .workspaces
+            .iter()
+            .partition(|workspace| crate::app::spaces::in_space(workspace, space));
+        here.into_iter()
+            .chain(elsewhere)
+            .flat_map(|workspace| crate::pane_state::surface_states(workspace, cx))
+            .filter(|(_, state)| state.can_be_marked_unread())
+            .map(|(surface_id, _)| surface_id)
+            .collect()
+    }
+
     pub(crate) fn handle_jump_next_waiting(
         &mut self,
         _: &JumpNextWaiting,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ids: Vec<u64> = crate::app::sidebar::agents::awaiting_agent_surfaces(
+        let mut awaiting = crate::app::sidebar::agents::awaiting_agent_surfaces(
             &self.workspaces,
             self.active_space.as_ref(),
             cx,
-        )
-        .into_iter()
-        .filter(|&surface_id| self.locate_surface(surface_id).is_some())
-        .collect();
+        );
+        for surface_id in self.surfaces_with_unseen_status(cx) {
+            if !awaiting.contains(&surface_id) {
+                awaiting.push(surface_id);
+            }
+        }
+        let ids: Vec<u64> = awaiting
+            .into_iter()
+            .filter(|&surface_id| self.locate_surface(surface_id).is_some())
+            .collect();
         let Some(next) = next_in_cycle(&ids, self.jump_cursor) else {
             return;
         };
