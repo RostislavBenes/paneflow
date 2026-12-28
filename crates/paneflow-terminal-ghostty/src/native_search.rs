@@ -303,7 +303,7 @@ fn top_down_direction(previous: bool) -> SearchDirection {
     }
 }
 
-fn validate_query(query: &str) -> Result<()> {
+pub(crate) fn validate_query(query: &str) -> Result<()> {
     if query.len() > MAX_QUERY_LEN {
         return Err(GhosttyError::LimitExceeded {
             resource: "search query",
@@ -319,6 +319,9 @@ impl DisplayTerminal {
             search.rail_dirty = true;
             search.feed_dirty = true;
         }
+        if let Some(search) = &mut self.output_search {
+            search.invalidate();
+        }
     }
 
     pub fn set_search_query(&mut self, query: &str) -> Result<()> {
@@ -326,6 +329,7 @@ impl DisplayTerminal {
     }
 
     pub fn start_search(&mut self, query: &str, selection: InitialSelection) -> Result<()> {
+        self.stop_output_search();
         if query.is_empty() {
             self.clear_search();
             return Ok(());
@@ -339,10 +343,14 @@ impl DisplayTerminal {
     }
 
     pub fn clear_search(&mut self) {
+        self.stop_output_search();
         self.search = None;
     }
 
     pub fn search_step_with_rail_refresh(&mut self, refresh_rail: bool) -> Result<Option<NativeSearchSnapshot>> {
+        if let Some(snapshot) = self.output_search_step(refresh_rail)? {
+            return Ok(Some(snapshot));
+        }
         let viewport = self.scrollbar_position()?;
         let Some(mut search) = self.search.take() else {
             return Ok(None);
@@ -359,6 +367,9 @@ impl DisplayTerminal {
     }
 
     pub fn search_select(&mut self, previous: bool) -> Result<()> {
+        if self.output_search_select(previous)? {
+            return Ok(());
+        }
         let Some(mut search) = self.search.take() else {
             return Ok(());
         };
@@ -378,6 +389,10 @@ impl DisplayTerminal {
         let Some(found) = search.selected_match(self)? else {
             return Ok(());
         };
+        self.reveal_found(&found)
+    }
+
+    pub(crate) fn reveal_found(&mut self, found: &SearchMatch) -> Result<()> {
         let (history, display_offset) = self.scrollbar_position()?;
         let screen_row = |line: i32| {
             usize::try_from(i64::try_from(history).unwrap_or(i64::MAX) + i64::from(line))

@@ -104,6 +104,7 @@ pub(super) struct PublishGate {
     mirror: CellMirror,
     hidden: bool,
     pub(super) search_query: String,
+    pub(super) search_output: Option<u64>,
     pub(super) search_error: Option<String>,
     pub(super) navigation_generation: u64,
     pub(super) last_search_rail_refresh: Option<Instant>,
@@ -130,6 +131,7 @@ impl PublishGate {
             mirror: CellMirror::default(),
             hidden: false,
             search_query: String::new(),
+            search_output: None,
             search_error: None,
             navigation_generation: 0,
             last_search_rail_refresh: None,
@@ -308,6 +310,7 @@ impl PublishGate {
     ) -> crate::search::NativeSearchState {
         let mut state = crate::search::NativeSearchState {
             query: self.search_query.clone(),
+            output: self.search_output,
             navigation_generation: self.navigation_generation,
             complete: true,
             error: self.search_error.clone(),

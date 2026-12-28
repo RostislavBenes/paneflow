@@ -268,13 +268,19 @@ pub(super) fn handle_terminal_command(
                     .map_err(|error| error.to_string()),
             );
         }
-        RuntimeMessage::SetNativeSearch { query, selection } => {
+        RuntimeMessage::SetNativeSearch {
+            query,
+            output,
+            selection,
+        } => {
             gate.search_query = query;
+            gate.search_output = output;
             gate.last_search_rail_refresh = None;
-            gate.search_error = terminal
-                .start_search(&gate.search_query, selection)
-                .err()
-                .map(|error| error.to_string());
+            let started = match output {
+                Some(output) => terminal.start_output_search(output, &gate.search_query, selection),
+                None => terminal.start_search(&gate.search_query, selection),
+            };
+            gate.search_error = started.err().map(|error| error.to_string());
             if let Err(error) = gate.publish_now(inner, terminal) {
                 log::warn!(target: "paneflow::terminal::ghostty", "Ghostty search publication failed: {error}");
             }
@@ -323,6 +329,14 @@ pub(super) fn handle_terminal_command(
                 command_seen_at(inner, terminal, point, &seen, part)
                     .map(|copied| copied.map(|copied| copied.text)),
             );
+        }
+        RuntimeMessage::MarkOutputAt { point, seen, reply } => {
+            gate.catch_up(inner, terminal);
+            let point = shown_now(inner, ghostty_point(point), Some(&seen), ghostty::Aim::Line);
+            let _ = reply.send(match point {
+                Some(point) => terminal.mark_output_at(point.line),
+                None => Ok(None),
+            });
         }
         RuntimeMessage::SelectCommandAt {
             point,
@@ -678,7 +692,11 @@ mod tests {
             .start_display(pending, 20_000)
             .expect("display runtime");
         session.write_output(format!("old-marker\r\n{}", "filler\r\n".repeat(12_000)).as_bytes());
-        assert!(session.set_native_search("old-marker".into(), ghostty::InitialSelection::Newest));
+        assert!(session.set_native_search(
+            "old-marker".into(),
+            None,
+            ghostty::InitialSelection::Newest
+        ));
         let before = wait_for_native_search(&session, "old-marker", 1);
         assert!(
             before
@@ -726,7 +744,7 @@ mod tests {
                 - 1
         );
         assert_eq!(after.rail_offsets.len(), 2);
-        assert!(session.set_native_search(String::new(), ghostty::InitialSelection::Newest));
+        assert!(session.set_native_search(String::new(), None, ghostty::InitialSelection::Newest));
         wait_for_native_search(&session, "", 0);
         session.shutdown();
     }
@@ -739,7 +757,11 @@ mod tests {
             .start_display(pending, 1_000)
             .expect("display runtime");
         session.write_output("marker\r\n".repeat(100).as_bytes());
-        assert!(session.set_native_search("marker".into(), ghostty::InitialSelection::Newest));
+        assert!(session.set_native_search(
+            "marker".into(),
+            None,
+            ghostty::InitialSelection::Newest
+        ));
         let initial = wait_for_native_search(&session, "marker", 100);
         let mut expected = 99;
         for (index, previous) in [true, true, false, true, false, false]
@@ -855,13 +877,13 @@ mod tests {
             .start_display(pending, 100)
             .expect("display runtime");
         let query = "x".repeat(ghostty::MAX_QUERY_LEN + 1);
-        assert!(session.set_native_search(query.clone(), ghostty::InitialSelection::Newest));
+        assert!(session.set_native_search(query.clone(), None, ghostty::InitialSelection::Newest));
         session.write_output(b"still alive");
         let state = session.native_search_state();
         assert_eq!(state.query, query);
         assert!(state.complete);
         assert!(state.error.is_some());
-        assert!(session.set_native_search("alive".into(), ghostty::InitialSelection::Newest));
+        assert!(session.set_native_search("alive".into(), None, ghostty::InitialSelection::Newest));
         wait_for_native_search(&session, "alive", 1);
         session.shutdown();
     }

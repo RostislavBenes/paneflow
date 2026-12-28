@@ -204,7 +204,10 @@ impl DisplayTerminal {
         if self.callbacks.render_hold().is_some() {
             return Some(SleepRefusal::RenderHold);
         }
-        if self.gesture.is_some() || self.search.is_some() {
+        if self.gesture.is_some()
+            || self.search.is_some()
+            || self.output_search.as_ref().is_some_and(|search| search.is_active())
+        {
             return Some(SleepRefusal::Selection);
         }
         None

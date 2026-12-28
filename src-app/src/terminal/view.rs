@@ -213,6 +213,8 @@ pub struct TerminalView {
     #[cfg(debug_assertions)]
     pub(crate) scroll_probe: std::rc::Rc<std::cell::Cell<crate::scroll_probe::TerminalTrack>>,
     pub(super) search_active: bool,
+    pub(super) search_output: Option<u64>,
+    pub(super) search_in_output: bool,
     pub(super) search_input: gpui::Entity<crate::widgets::text_input::TextInput>,
     pub(super) search_query: String,
     pub(super) search_error: Option<String>,
@@ -981,6 +983,8 @@ impl TerminalView {
             #[cfg(debug_assertions)]
             scroll_probe: std::rc::Rc::default(),
             search_active: false,
+            search_output: None,
+            search_in_output: false,
             search_input,
             search_query: String::new(),
             search_error: None,
@@ -6430,6 +6434,95 @@ mod tests {
     }
 
     #[gpui::test]
+    fn find_from_the_menu_looks_for_the_selected_line_and_stays_in_place(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (terminal, _host, cx) = hosted_terminal(cx);
+        focus_terminal(&terminal, cx);
+        let requests = menu_requests_of(&terminal, cx);
+        terminal.update(cx, |view, _| {
+            view.terminal
+                .write_output(b"needle one\r\nneedle two\r\nlast\r\n");
+        });
+        wait_for_the_grid(&terminal, cx);
+        let request = menu_opened_on_row(&terminal, cx, &requests, 0);
+        assert_eq!(request.selected_line, None);
+
+        select_word(&terminal, cx, "needle");
+        let request = menu_opened_on_row(&terminal, cx, &requests, 0);
+        assert_eq!(request.selected_line, Some("needle".to_owned()));
+        cx.update(|window, cx| {
+            terminal.update(cx, |view, cx| {
+                view.find_from_menu(None, request.selected_line, window, cx);
+            });
+        });
+        eventually(cx, Some("1/2".to_owned()), |cx| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            terminal.read_with(cx, |view, _| view.search_count_text())
+        });
+        assert!(cx.update(|window, cx| {
+            let input = terminal.read(cx).search_input.read(cx);
+            input.value() == "needle" && input.focus_handle.is_focused(window)
+        }));
+
+        cx.dispatch_action(crate::DismissSearch);
+        terminal.update(cx, |view, _| {
+            view.terminal.session_backend().select_all_text();
+        });
+        let request = menu_opened_on_row(&terminal, cx, &requests, 0);
+        assert_eq!(
+            request.selected_line, None,
+            "several lines are not looked for"
+        );
+    }
+
+    #[gpui::test]
+    fn find_in_output_counts_only_the_clicked_output_until_it_is_widened(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (terminal, _host, cx) = hosted_terminal(cx);
+        focus_terminal(&terminal, cx);
+        let requests = menu_requests_of(&terminal, cx);
+        terminal.update(cx, |view, _| {
+            view.terminal.write_output(
+                b"\x1b]133;A\x07$ hit\r\n\x1b]133;C\x07hit\r\nhit\r\n\x1b]133;A\x07$ hit\r\n\x1b]133;C\x07hit\r\n\x1b]133;A\x07$ ",
+            );
+        });
+        wait_for_the_grid(&terminal, cx);
+        let count = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            terminal.read_with(cx, |view, _| view.search_count_text())
+        };
+        assert_eq!(
+            menu_opened_on_row(&terminal, cx, &requests, 0).output_mark,
+            None
+        );
+
+        let request = menu_opened_on_row(&terminal, cx, &requests, 2);
+        assert!(request.output_mark.is_some());
+        cx.update(|window, cx| {
+            terminal.update(cx, |view, cx| {
+                view.find_from_menu(request.output_mark, None, window, cx);
+            });
+        });
+        cx.simulate_input("hit");
+        eventually(cx, Some("1/2".to_owned()), count);
+        cx.dispatch_action(crate::SearchPrev);
+        eventually(cx, Some("2/2".to_owned()), count);
+
+        terminal.update(cx, |view, cx| view.search_in_output(false, cx));
+        eventually(cx, Some("1/5".to_owned()), count);
+        terminal.update(cx, |view, cx| view.search_in_output(true, cx));
+        eventually(cx, Some("1/2".to_owned()), count);
+
+        cx.dispatch_action(crate::ToggleSearch);
+        eventually(cx, Some("1/5".to_owned()), count);
+        cx.dispatch_action(crate::DismissSearch);
+        cx.dispatch_action(crate::ToggleSearch);
+        assert_eq!(terminal.read_with(cx, |view, _| view.search_output), None);
+    }
+
+    #[gpui::test]
     fn a_right_click_copies_the_output_it_landed_on_and_selects_it(cx: &mut gpui::TestAppContext) {
         use crate::terminal::MenuCopy;
 
@@ -8355,6 +8448,7 @@ mod tests {
             view.search_query = "marker".into();
             assert!(view.terminal.session_backend().set_native_search(
                 "marker".into(),
+                None,
                 paneflow_terminal_ghostty::InitialSelection::Newest
             ));
             cx.notify();
@@ -8680,6 +8774,7 @@ mod tests {
                                 .h(px(20.))
                                 .debug_selector(|| "input".into())
                                 .into_any_element(),
+                            scope: None,
                             count: Some(
                                 div()
                                     .flex_none()

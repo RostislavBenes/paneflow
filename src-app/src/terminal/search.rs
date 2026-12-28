@@ -71,9 +71,42 @@ impl TerminalView {
 
     pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_search(cx);
+        self.search_in_output(false, cx);
+        self.select_search_text(window, cx);
+    }
+
+    fn select_search_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_input
             .update(cx, |input, cx| input.select_all_text(cx));
         self.focus_search_field(window, cx);
+    }
+
+    pub(crate) fn find_from_menu(
+        &mut self,
+        output: Option<u64>,
+        selected_line: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_search(cx);
+        self.search_output = output;
+        self.search_in_output = output.is_some();
+        let text = selected_line.unwrap_or_else(|| self.search_query.clone());
+        self.set_search_text(text.clone(), InitialSelection::Unselected, cx);
+        self.search_input
+            .update(cx, |input, cx| input.set_value(text, cx));
+        self.select_search_text(window, cx);
+    }
+
+    pub(super) fn search_in_output(&mut self, in_output: bool, cx: &mut Context<Self>) {
+        if self.search_in_output != in_output {
+            self.search_in_output = in_output;
+            self.start_search(InitialSelection::Unselected, cx);
+        }
+    }
+
+    fn searched_output(&self) -> Option<u64> {
+        self.search_output.filter(|_| self.search_in_output)
     }
 
     pub(super) fn focus_search_field(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -124,6 +157,8 @@ impl TerminalView {
 
     fn hide_search(&mut self, cx: &mut Context<Self>) {
         self.search_active = false;
+        self.search_output = None;
+        self.search_in_output = false;
         self.search_query.clear();
         self.start_search(InitialSelection::Unselected, cx);
     }
@@ -144,9 +179,18 @@ impl TerminalView {
     }
 
     fn take_search_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.set_search_text(text, InitialSelection::Newest, cx);
+    }
+
+    fn set_search_text(
+        &mut self,
+        text: String,
+        selection: InitialSelection,
+        cx: &mut Context<Self>,
+    ) {
         cx.default_global::<FindSession>().text.clone_from(&text);
         self.search_query = text;
-        self.start_search(InitialSelection::Newest, cx);
+        self.start_search(selection, cx);
     }
 
     fn start_search(&mut self, selection: InitialSelection, cx: &mut Context<Self>) {
@@ -174,7 +218,10 @@ impl TerminalView {
             return;
         }
         let state = self.terminal.session_backend().native_search_state();
-        if state.query != self.search_query || self.search_native_pending.is_some() {
+        if state.query != self.search_query
+            || state.output != self.searched_output()
+            || self.search_native_pending.is_some()
+        {
             return;
         }
         if self
@@ -208,11 +255,11 @@ impl TerminalView {
         selection: InitialSelection,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .terminal
-            .session_backend()
-            .set_native_search(query.clone(), selection)
-        {
+        if self.terminal.session_backend().set_native_search(
+            query.clone(),
+            self.searched_output(),
+            selection,
+        ) {
             self.search_native_pending = None;
             return;
         }

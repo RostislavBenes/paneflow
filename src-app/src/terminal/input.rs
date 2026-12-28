@@ -107,9 +107,21 @@ pub(crate) enum MenuCopy {
 pub(crate) struct TerminalMenuRequest {
     pub(crate) position: gpui::Point<gpui::Pixels>,
     pub(crate) has_selection: bool,
+    pub(crate) selected_line: Option<String>,
     pub(crate) command: MenuCopy,
     pub(crate) output: MenuCopy,
     pub(crate) command_and_output: MenuCopy,
+    pub(crate) output_mark: Option<u64>,
+}
+
+fn findable_line(selection: SelectionCopy) -> Option<String> {
+    let SelectionCopy::Text(text) = selection else {
+        return None;
+    };
+    let line = text.trim();
+    let findable =
+        !line.is_empty() && !line.contains('\n') && line.len() <= crate::search::MAX_QUERY_LEN;
+    findable.then(|| line.to_owned())
 }
 
 fn menu_copy(
@@ -1467,17 +1479,24 @@ impl TerminalView {
         let backend = self.terminal.session_backend();
         cx.spawn(
             async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                let (command, output, command_and_output) = cx
+                let (command, output, command_and_output, output_mark, selected_line) = cx
                     .background_executor()
                     .spawn(async move {
                         let copy = |part| match &seen {
                             Some(seen) => menu_copy(&backend, point, seen, part),
                             None => MenuCopy::None,
                         };
+                        let output = copy(CommandPart::Output);
+                        let output_mark = match (&output, &seen) {
+                            (MenuCopy::None, _) | (_, None) => None,
+                            (_, Some(seen)) => backend.mark_output_at(point, seen.clone()),
+                        };
                         (
                             copy(CommandPart::Command),
-                            copy(CommandPart::Output),
+                            output,
                             copy(CommandPart::CommandAndOutput),
+                            output_mark,
+                            findable_line(backend.selection_for_copy()),
                         )
                     })
                     .await;
@@ -1485,9 +1504,11 @@ impl TerminalView {
                     cx.emit(TerminalEvent::OpenContextMenu(TerminalMenuRequest {
                         position,
                         has_selection: view.terminal.session_backend().has_selection(),
+                        selected_line,
                         command,
                         output,
                         command_and_output,
+                        output_mark,
                     }));
                 });
             },

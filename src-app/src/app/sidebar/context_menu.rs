@@ -120,6 +120,10 @@ pub(crate) enum TerminalMenuAction {
     Copy,
     CopyCommand(MenuCopy),
     Paste,
+    Find {
+        output: Option<u64>,
+        line: Option<String>,
+    },
 }
 
 pub(crate) fn clamped_context_menu_position(
@@ -841,6 +845,28 @@ impl PaneFlowApp {
                     .shortcut(shortcut("terminal_paste"))
                     .mnemonic('p'),
             )
+            .item(
+                MenuItem::new(
+                    if request.output_mark.is_some() {
+                        "Find in Output\u{2026}"
+                    } else {
+                        "Find\u{2026}"
+                    },
+                    TerminalMenuAction::Find {
+                        output: request.output_mark,
+                        line: request.selected_line.clone(),
+                    },
+                )
+                .shortcut(
+                    request
+                        .output_mark
+                        .is_none()
+                        .then(|| shortcut("toggle_search"))
+                        .flatten(),
+                )
+                .mnemonic('f'),
+            )
+            .without_filter()
     }
 
     pub(crate) fn run_terminal_menu_action(
@@ -859,6 +885,9 @@ impl PaneFlowApp {
                     view.copy_clicked_command(copy.clone(), cx);
                 }
                 TerminalMenuAction::Paste => view.handle_paste(window, cx),
+                TerminalMenuAction::Find { output, line } => {
+                    view.find_from_menu(*output, line.clone(), window, cx);
+                }
             }
         });
     }

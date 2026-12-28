@@ -47,6 +47,7 @@ pub(super) enum RuntimeMessage {
     },
     SetNativeSearch {
         query: String,
+        output: Option<u64>,
         selection: ghostty::InitialSelection,
     },
     SelectNativeSearch {
@@ -75,6 +76,11 @@ pub(super) enum RuntimeMessage {
         seen: ghostty::SeenCell,
         part: ghostty::CommandPart,
         text: Arc<str>,
+    },
+    MarkOutputAt {
+        point: Point,
+        seen: ghostty::SeenCell,
+        reply: SyncSender<ghostty::Result<Option<u64>>>,
     },
     HyperlinkHover {
         point: Point,

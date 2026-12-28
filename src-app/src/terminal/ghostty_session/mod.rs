@@ -963,6 +963,12 @@ impl GhosttySession {
         }))
     }
 
+    pub(super) fn mark_output_at(&self, point: Point, seen: ghostty::SeenCell) -> Option<u64> {
+        self.request(|reply| RuntimeMessage::MarkOutputAt { point, seen, reply })
+            .and_then(Result::ok)
+            .flatten()
+    }
+
     pub(super) fn select_command_at(
         &self,
         point: Point,
@@ -1158,11 +1164,16 @@ impl GhosttySession {
     pub(super) fn set_native_search(
         &self,
         query: String,
+        output: Option<u64>,
         selection: ghostty::InitialSelection,
     ) -> bool {
         self.inner
             .mailbox
-            .try_send_control(RuntimeMessage::SetNativeSearch { query, selection })
+            .try_send_control(RuntimeMessage::SetNativeSearch {
+                query,
+                output,
+                selection,
+            })
             .is_ok()
     }
 

@@ -259,14 +259,25 @@ impl DisplayTerminal {
     }
 
     fn output_at(&self, line: i32) -> Result<Option<CommandText>> {
+        self.output_around(line)?
+            .map(|(output, _)| self.read_output(&output))
+            .transpose()
+    }
+
+    pub(crate) fn output_range_at(&self, line: i32) -> Result<Option<SelectionRange>> {
+        Ok(self.output_around(line)?.map(|(_, range)| range))
+    }
+
+    fn output_around(
+        &self,
+        line: i32,
+    ) -> Result<Option<(sys::GhosttySelection, SelectionRange)>> {
         let Some(output) = self.derive_output(line)? else {
             return Ok(None);
         };
         let range = self.selection_range_of(&output)?;
-        if line < range.start.line || line > range.end.line {
-            return Ok(None);
-        }
-        self.read_output(&output).map(Some)
+        let around = line >= range.start.line && line <= range.end.line;
+        Ok(around.then_some((output, range)))
     }
 
     fn last_output(&self) -> Result<Option<CommandText>> {
@@ -336,7 +347,7 @@ impl DisplayTerminal {
         terminal_get::<TerminalRows>(self.terminal.raw()).map(i32::from)
     }
 
-    fn prompt_row(&self, line: i32) -> Result<PromptRow> {
+    pub(crate) fn prompt_row(&self, line: i32) -> Result<PromptRow> {
         let start = self.grid_ref(Point::new(line, 0))?;
         Ok(match prompt_row(&start)? {
             PromptRow::None if cell_content(&start)? == CellContent::Typed => {
@@ -350,7 +361,7 @@ impl DisplayTerminal {
         prompt_row(&self.grid_ref(Point::new(line, 0))?).map(|row| row == PromptRow::None)
     }
 
-    fn row_wraps(&self, line: i32) -> Result<bool> {
+    pub(crate) fn row_wraps(&self, line: i32) -> Result<bool> {
         row_flag(
             &self.grid_ref(Point::new(line, 0))?,
             sys::GhosttyRowData_GHOSTTY_ROW_DATA_WRAP,
@@ -366,7 +377,7 @@ impl DisplayTerminal {
         Ok(Some(cursor - i32::from(self.prompt_rows_above_cursor()?)))
     }
 
-    fn oldest_line(&self) -> Result<i32> {
+    pub(crate) fn oldest_line(&self) -> Result<i32> {
         i32::try_from(self.scrollback_rows()?)
             .map(|rows| -rows)
             .map_err(|_| GhosttyError::AbiMismatch("scrollback does not fit i32".into()))
