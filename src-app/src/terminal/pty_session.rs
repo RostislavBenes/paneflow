@@ -297,7 +297,7 @@ impl TerminalState {
     }
 
     #[cfg(test)]
-    pub(super) fn queued_pastes(&self) -> Vec<(String, bool)> {
+    pub(crate) fn queued_pastes(&self) -> Vec<(String, bool)> {
         self.pending_input
             .lock()
             .map(|pending| {

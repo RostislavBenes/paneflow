@@ -230,6 +230,13 @@ impl TerminalSessionBackend {
         self.ghostty.command_at(point, seen, part)
     }
 
+    pub(crate) fn text_ends(
+        &self,
+        output_at: Option<(Point, SeenCell)>,
+    ) -> Option<paneflow_terminal_ghostty::TextEnds> {
+        self.ghostty.text_ends(output_at)
+    }
+
     pub(crate) fn mark_output_at(&self, point: Point, seen: SeenCell) -> Option<u64> {
         self.ghostty.mark_output_at(point, seen)
     }

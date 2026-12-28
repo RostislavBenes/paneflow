@@ -21,6 +21,13 @@ pub struct CommandText {
     pub text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextEnds {
+    pub head: String,
+    pub tail: String,
+}
+
+const MAX_CELL_BYTES: usize = 4;
 const RIGHT_PROMPT_GAP: usize = 2;
 const RIGHT_PROMPT_MARGIN: usize = 2;
 
@@ -41,6 +48,53 @@ impl DisplayTerminal {
             return Ok(None);
         };
         self.with_output(command, part)
+    }
+
+    pub fn output_ends_at(&self, line: i32) -> Result<Option<TextEnds>> {
+        self.output_range_at(line)?
+            .map(|range| self.ends_of(range))
+            .transpose()
+    }
+
+    pub fn selection_ends(&self) -> Result<Option<TextEnds>> {
+        self.selection_range()?
+            .map(|range| self.ends_of(range))
+            .transpose()
+    }
+
+    fn ends_of(&self, range: SelectionRange) -> Result<TextEnds> {
+        let columns = self.grid_geometry()?.cols;
+        let rows = i32::try_from(MAX_SELECTION_BYTES / (columns * MAX_CELL_BYTES))
+            .unwrap_or(i32::MAX)
+            .max(1);
+        let SelectionRange {
+            start,
+            end,
+            rectangle,
+        } = range;
+        let head_end = start.line.saturating_add(rows - 1);
+        let tail_start = end.line.saturating_sub(rows - 1);
+        let read = |from: Point, to: Point| {
+            self.bounded_text_of(&sys::GhosttySelection {
+                start: self.grid_ref(from)?,
+                end: self.grid_ref(to)?,
+                rectangle,
+            })
+        };
+        let last_column = if rectangle { end.column } else { columns - 1 };
+        let first_column = if rectangle { start.column } else { 0 };
+        Ok(TextEnds {
+            head: if head_end >= end.line {
+                read(start, end)?
+            } else {
+                read(start, Point::new(head_end, last_column))?
+            },
+            tail: if tail_start <= start.line {
+                read(start, end)?
+            } else {
+                read(Point::new(tail_start, first_column), end)?
+            },
+        })
     }
 
     pub fn last_command_part(&self, part: CommandPart) -> Result<Option<CommandText>> {
@@ -514,6 +568,39 @@ mod tests {
             }
             assert_eq!(shell.at(7), some("3a"));
         }
+    }
+
+    #[test]
+    fn the_ends_of_an_output_too_large_to_copy_are_its_first_and_last_rows() {
+        let mut shell = Shell::new(100, 12);
+        shell
+            .0
+            .set_scrollback_max_bytes(None)
+            .expect("keep every row");
+        let row = "x".repeat(90);
+        let rows: String = (0..6_000).map(|at| format!("{at:05} {row}\r\n")).collect();
+        shell.run("big", &rows);
+        shell.run("after", "small\r\n");
+        let line = -40;
+        assert!(shell.0.command_part_at(line, CommandPart::Output).is_err());
+        let ends = shell
+            .0
+            .output_ends_at(line)
+            .expect("ends")
+            .expect("an output");
+        assert!(ends.head.starts_with("00000 x"));
+        assert!(ends.head.lines().count() > 500);
+        assert!(ends.tail.trim_end().ends_with(&format!("05999 {row}")));
+        assert!(!ends.tail.contains("small"));
+
+        shell.0.select_all().expect("select everything");
+        let ends = shell
+            .0
+            .selection_ends()
+            .expect("ends")
+            .expect("a selection");
+        assert!(ends.head.contains("big"));
+        assert!(ends.tail.contains("small"));
     }
 
     #[test]

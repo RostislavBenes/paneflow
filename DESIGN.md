@@ -1489,6 +1489,12 @@ entry acts at once; with several it opens a submenu in the Agents order, each
 row carrying the runtime logo at 14 px, the tab title and the runtime name;
 with none the entry is disabled and reads `No agent in this workspace`.
 
+The terminal menu ends with `Send Output to Agent` and, over a selection,
+`Send Selection to Agent`. They insert the clicked command and its output, or
+the selected text, in a code fence, with the same choice of agent except the
+one of that terminal itself. Past 32,000 characters the text keeps whole lines
+of its first 8,000 and last 24,000 around `… truncated …`.
+
 A tree row drags as an `chrome_color` chip holding its 16 px file icon and its
 name, and the drag opens nothing. A terminal that accepts input shows a 2 px
 `accent_color` border at 0.7 and an `accent_color` wash at 0.08 while the chip is over it;

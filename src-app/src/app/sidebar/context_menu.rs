@@ -1,11 +1,15 @@
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, ElementId, InteractiveElement, IntoElement,
     ParentElement, Pixels, SharedString, Styled, Window, deferred, div, point, px,
 };
 
+use crate::app::agent_send::{
+    NO_AGENT_ITEM, SEND_OUTPUT_TO_AGENT, SEND_SELECTION_TO_AGENT, labelled_send_item,
+};
 use crate::app::files_tree;
 use crate::app::menu_icons as icon;
 use crate::pane::PaneSurface;
@@ -123,6 +127,10 @@ pub(crate) enum TerminalMenuAction {
     Find {
         output: Option<u64>,
         line: Option<String>,
+    },
+    SendToAgent {
+        surface_id: u64,
+        text: Arc<str>,
     },
 }
 
@@ -797,6 +805,7 @@ impl PaneFlowApp {
     pub(crate) fn terminal_menu(
         &self,
         menu: &TerminalContextMenu,
+        cx: &App,
     ) -> ActionMenu<TerminalMenuAction> {
         let shortcut = |action: &str| {
             self.shortcut_for_action(action)
@@ -815,6 +824,39 @@ impl PaneFlowApp {
             .shortcut(shortcut(action))
         };
         let request = &menu.request;
+        let own_surface = menu
+            .terminal
+            .upgrade()
+            .map(|terminal| terminal.read(cx).surface_id());
+        let agents: Vec<_> = self
+            .agent_targets(cx)
+            .into_iter()
+            .filter(|agent| Some(agent.surface_id) != own_surface)
+            .collect();
+        let send = |label: &'static str, text: &Arc<str>| {
+            labelled_send_item(label, &agents, |surface_id| {
+                TerminalMenuAction::SendToAgent {
+                    surface_id,
+                    text: Arc::clone(text),
+                }
+            })
+        };
+        let send_output = match &request.output_prompt {
+            Some(text) => send(SEND_OUTPUT_TO_AGENT, text)
+                .describe("Put the command and its output in the agent's input"),
+            None if agents.is_empty() => MenuItem::disabled(NO_AGENT_ITEM),
+            None => MenuItem::disabled(SEND_OUTPUT_TO_AGENT),
+        }
+        .mnemonic('s');
+        let send_selection = request
+            .selection_prompt
+            .as_ref()
+            .filter(|_| !agents.is_empty())
+            .map(|text| {
+                send(SEND_SELECTION_TO_AGENT, text)
+                    .describe("Put the selected text in the agent's input")
+                    .mnemonic('e')
+            });
         ActionMenu::new()
             .items(copy)
             .item(
@@ -866,6 +908,9 @@ impl PaneFlowApp {
                 )
                 .mnemonic('f'),
             )
+            .separator()
+            .item(send_output)
+            .items(send_selection)
             .without_filter()
     }
 
@@ -877,6 +922,10 @@ impl PaneFlowApp {
         cx: &mut Context<Self>,
     ) {
         self.terminal_menu_open = None;
+        if let TerminalMenuAction::SendToAgent { surface_id, text } = action {
+            self.send_text_to_agent(*surface_id, text, window, cx);
+            return;
+        }
         let _ = terminal.update(cx, |view, cx| {
             gpui::Focusable::focus_handle(view, cx).focus(window, cx);
             match action {
@@ -888,6 +937,7 @@ impl PaneFlowApp {
                 TerminalMenuAction::Find { output, line } => {
                     view.find_from_menu(*output, line.clone(), window, cx);
                 }
+                TerminalMenuAction::SendToAgent { .. } => {}
             }
         });
     }
@@ -901,7 +951,7 @@ impl PaneFlowApp {
         if menu.terminal.upgrade().is_none() {
             return div().into_any_element();
         }
-        let actions = self.terminal_menu(&menu);
+        let actions = self.terminal_menu(&menu, cx);
         let terminal = menu.terminal.clone();
         let id = SharedString::from(format!("terminal-context-menu-{}", terminal.entity_id()));
         let handlers = self.menu_handlers(
