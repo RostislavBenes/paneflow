@@ -87,6 +87,7 @@ pub struct ProgramStatusRecord {
     updated_at_ms: u64,
     generation: u64,
     owner: Owner,
+    of_a_command: bool,
 }
 
 impl ProgramStatusRecord {
@@ -225,6 +226,24 @@ impl ProgramStatusRecords {
         }
     }
 
+    pub fn reports_taken(&self) -> u64 {
+        self.clock
+    }
+
+    pub fn command_started(&mut self) {
+        self.remove_where(RemovalCause::Clear, |record| record.of_a_command);
+    }
+
+    pub fn command_ended(&mut self, report: ProgramStatusReport) {
+        let (reported, capable) = (self.reported, self.capable);
+        let id = report.id.clone();
+        self.apply(report);
+        (self.reported, self.capable) = (reported, capable);
+        for record in &mut self.records {
+            record.of_a_command |= record.report.id == id;
+        }
+    }
+
     pub fn turns(&self) -> u64 {
         self.turns
     }
@@ -275,6 +294,7 @@ impl ProgramStatusRecords {
             updated_at_ms: self.last_updated_at_ms,
             generation,
             owner: Owner::Unstamped,
+            of_a_command: false,
         };
         let id = stamped.report.id.clone();
         if let Some(record) = self

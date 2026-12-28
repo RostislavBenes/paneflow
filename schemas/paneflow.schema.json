@@ -1068,6 +1068,17 @@
           "type": ["boolean", "null"],
           "description": "Let programs send notifications with OSC 9 or OSC 777.",
           "default": true
+        },
+        "long_commands": {
+          "type": ["boolean", "null"],
+          "description": "Report Done or Error when a shell command that ran at least long_command_seconds ends. Needs the Paneflow shell integration of bash, zsh, fish or PowerShell.",
+          "default": true
+        },
+        "long_command_seconds": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "How many seconds a command must run for its end to be reported.",
+          "default": 30
         }
       }
     },

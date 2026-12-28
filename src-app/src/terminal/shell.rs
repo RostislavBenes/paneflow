@@ -152,13 +152,19 @@ mod tests {
                 .filter_map(|rest| rest.split(']').next())
                 .collect();
             assert_eq!(codes, ["0", "7", "0", "1"], "{bashrc}: {shown:?}");
+            let reported: Vec<&str> = shown
+                .split("\x1b]133;D;")
+                .skip(1)
+                .filter_map(|rest| rest.split('\x07').next())
+                .collect();
+            assert_eq!(reported, codes, "the end of a command carries its code");
         }
     }
 
     fn prompt_mark(script: &str, function: &str) -> Vec<u8> {
         let body = &script[script.find(function).expect("the prompt hook exists")..];
-        let start = body.find("printf '").expect("the hook prints its mark") + "printf '".len();
-        let end = start + body[start..].find('\'').expect("the mark is quoted");
+        let start = body.find("\\e]133;A").expect("the hook prints its mark");
+        let end = start + body[start..].find("\\a").expect("the mark ends") + "\\a".len();
         body[start..end]
             .replace("\\e", "\x1b")
             .replace("\\a", "\x07")

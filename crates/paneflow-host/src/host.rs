@@ -2591,6 +2591,7 @@ impl SessionHost {
             far,
             timings: self.timings,
             sleep_room: self.sleep_room.clone(),
+            settings: Some(self.home.join("paneflow.json")),
         };
         let created = self.launch(
             session,
@@ -2930,6 +2931,7 @@ impl SessionHost {
                 drawn: drawn.clone(),
                 timings: self.timings,
                 sleep_room: self.sleep_room.clone(),
+                settings: Some(self.home.join("paneflow.json")),
             };
             drop(guard);
             record.drawn = drawn;

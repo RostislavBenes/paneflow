@@ -2,7 +2,7 @@ use gpui::{
     AnyElement, ClickEvent, Context, CursorStyle, Div, IntoElement, ParentElement, SharedString,
     Styled, div, prelude::*, px,
 };
-use paneflow_config::schema::NotificationSound;
+use paneflow_config::schema::{NotificationSound, NotificationsConfig};
 use serde_json::json;
 
 use crate::GeneralDropdown;
@@ -23,6 +23,24 @@ const ADD_ICON: &str = "icons/settings/add-01.svg";
 
 fn volume_step(volume: f32) -> u8 {
     (volume * f32::from(VOLUME_STEPS)).round() as u8
+}
+
+const LONG_COMMAND_STEPS: [(u64, &str); 4] =
+    [(10, "10 s"), (30, "30 s"), (60, "1 min"), (300, "5 min")];
+
+fn long_command_label(seconds: u64) -> String {
+    LONG_COMMAND_STEPS
+        .iter()
+        .find(|(step, _)| *step == seconds)
+        .map_or_else(|| format!("{seconds} s"), |(_, label)| (*label).to_owned())
+}
+
+fn long_command_steps(seconds: u64) -> (Option<u64>, Option<u64>) {
+    let steps = || LONG_COMMAND_STEPS.iter().map(|(step, _)| *step);
+    (
+        steps().rev().find(|step| *step < seconds),
+        steps().find(|step| *step > seconds),
+    )
 }
 
 fn described(copy: &'static SettingCopy, row: Div) -> AnyElement {
@@ -89,9 +107,18 @@ impl PaneFlowApp {
                 settings.error_enabled(),
             ),
             (&search::STATUS_DONE, "status_done", settings.done_enabled()),
+            (
+                &search::LONG_COMMANDS,
+                "long_commands",
+                settings.long_commands_enabled(),
+            ),
         ] {
             status = status.row(copy, toggle(copy, key, on, cx));
         }
+        status = status.row(
+            &search::LONG_COMMAND_LENGTH,
+            Self::long_command_row(settings, ink, cx),
+        );
         for (copy, key, state, sound) in [
             (
                 &search::SOUND_WORKING,
@@ -241,6 +268,49 @@ impl PaneFlowApp {
         )
     }
 
+    fn long_command_row(
+        settings: NotificationsConfig,
+        ink: Ink,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let seconds = settings.long_command_length().as_secs();
+        let (shorter, longer) = long_command_steps(seconds);
+        let button = |id, label, icon, to: Option<u64>, cx: &mut Context<Self>| {
+            let to = to.filter(|_| settings.long_commands_enabled());
+            kit::step_button(id, label, icon, to.is_some(), ink).when_some(to, |button, to| {
+                button.on_activate(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.persist_notification_setting("long_command_seconds", json!(to), cx);
+                }))
+            })
+        };
+        let shorten = button(
+            "notifications-long-command-dec",
+            "Report shorter commands",
+            REMOVE_ICON,
+            shorter,
+            cx,
+        );
+        let lengthen = button(
+            "notifications-long-command-inc",
+            "Report only longer commands",
+            ADD_ICON,
+            longer,
+            cx,
+        );
+        described(
+            &search::LONG_COMMAND_LENGTH,
+            kit::row(
+                ink,
+                None,
+                Text::new(search::LONG_COMMAND_LENGTH.title),
+                Some(
+                    kit::stepper(ink, long_command_label(seconds), shorten, lengthen)
+                        .into_any_element(),
+                ),
+            ),
+        )
+    }
+
     fn status_sound_row(
         &self,
         copy: &'static SettingCopy,
@@ -336,5 +406,15 @@ mod tests {
         assert_eq!(volume_step(0.), 0);
         assert_eq!(volume_step(0.7), 7);
         assert_eq!(volume_step(1.), VOLUME_STEPS);
+    }
+
+    #[test]
+    fn the_long_command_length_steps_through_its_choices_from_any_value() {
+        assert_eq!(long_command_steps(10), (None, Some(30)));
+        assert_eq!(long_command_steps(30), (Some(10), Some(60)));
+        assert_eq!(long_command_steps(45), (Some(30), Some(60)));
+        assert_eq!(long_command_steps(300), (Some(60), None));
+        assert_eq!(long_command_label(300), "5 min");
+        assert_eq!(long_command_label(45), "45 s");
     }
 }

@@ -216,6 +216,8 @@ mod tests {
                 system_notifications: Some(true),
                 taskbar_badge: Some(true),
                 terminal_notifications: Some(true),
+                long_commands: Some(true),
+                long_command_seconds: Some(30),
             },
             agents: Some(AgentsConfig {
                 restore_conversations: Some(true),

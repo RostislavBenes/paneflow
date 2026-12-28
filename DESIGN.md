@@ -2360,6 +2360,14 @@ acknowledges visible completions. `secondary-shift-j` jumps through those
 panes. Native OS notifications fire only
 while the window is unfocused.
 
+A shell command that ran at least 30 seconds (`notifications.long_command_seconds`)
+leaves `Done` or `Error` on its pane when it ends, with the marks, sounds and
+notification of a program that reports its own status. The notification names
+the command, then its exit code when it failed and how long it ran, such as
+`exit 101 · 2m 14s`. It stays until the next command starts. A command
+interrupted with Ctrl+C and a program that reported its own status leave
+nothing. `secondary-shift-j` visits such panes after the agents.
+
 ## 7. Platform Materials
 
 One key, `background_style`, picks the window backdrop on every platform:

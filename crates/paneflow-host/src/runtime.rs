@@ -89,6 +89,7 @@ pub struct SpawnSpec {
     pub far: Option<Arc<crate::far::Far>>,
     pub timings: crate::timings::HostTimings,
     pub(crate) sleep_room: Option<Arc<crate::sealed_file::SleepRoom>>,
+    pub settings: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1263,6 +1264,7 @@ struct Session {
     shown_foreground: crate::wrapped_command::ShownForeground,
     record_feed: crate::record_feed::RecordFeed,
     announcement_feed: AnnouncementFeed,
+    long_commands: crate::long_command::LongCommands,
     progress: Option<&'static str>,
     resume_origin: Option<crate::program_resume::PaneOrigin>,
     resume_token: Option<crate::program_resume::PaneToken>,
@@ -1797,6 +1799,9 @@ impl Session {
             shown_foreground: Default::default(),
             record_feed: crate::record_feed::RecordFeed::new(Instant::now()),
             announcement_feed: AnnouncementFeed::default(),
+            long_commands: crate::long_command::LongCommands::configured_by(
+                spec.settings.as_deref(),
+            ),
             progress: None,
             resume_origin: None,
             resume_token: None,
@@ -2403,6 +2408,7 @@ impl Session {
             return;
         }
         self.take_engine_events();
+        self.name_the_running_command();
         self.send_replies();
         let owner = self.stamp_record_owners();
         self.publish_record_changes(owner.as_ref());
@@ -2466,13 +2472,12 @@ impl Session {
                         Instant::now(),
                     );
                 }
-                ghostty::BackendEvent::SemanticPrompt { kind, .. } => {
-                    if kind == ghostty::SemanticPromptKind::PromptStart {
-                        crate::viewport_scan::note_prompt_start();
-                    }
-                }
+                ghostty::BackendEvent::SemanticPrompt {
+                    kind, exit_code, ..
+                } => self.follow_command(kind, exit_code),
                 ghostty::BackendEvent::Reset => {
                     self.images.program_reset_the_terminal();
+                    self.long_commands.forget();
                     self.progress = None;
                     self.announcement_feed
                         .progress(ProgressState::Remove, None, Instant::now());
@@ -2524,6 +2529,45 @@ impl Session {
                 }
             }
         }
+    }
+
+    fn follow_command(&mut self, kind: ghostty::SemanticPromptKind, exit_code: Option<i32>) {
+        let reports = self
+            .status_records()
+            .map_or(0, |records| records.reports_taken());
+        match kind {
+            ghostty::SemanticPromptKind::OutputStart => {
+                self.long_commands.started(Instant::now(), reports);
+                self.change_records(ProgramStatusRecords::command_started);
+            }
+            ghostty::SemanticPromptKind::CommandEnd => {
+                if let Some(report) = self.long_commands.ended(Instant::now(), exit_code, reports) {
+                    self.change_records(|records| records.command_ended(report));
+                }
+            }
+            ghostty::SemanticPromptKind::PromptStart => {
+                crate::viewport_scan::note_prompt_start();
+                self.long_commands.forget();
+            }
+            ghostty::SemanticPromptKind::InputStart => {}
+        }
+    }
+
+    fn name_the_running_command(&mut self) {
+        if !self.long_commands.wants_a_title() {
+            return;
+        }
+        let mut command = self.terminal.as_ref().and_then(|terminal| {
+            terminal
+                .last_command_part(ghostty::CommandPart::Command)
+                .ok()
+                .flatten()
+                .map(|command| command.text)
+        });
+        if let Some(command) = &mut command {
+            self.redact(command);
+        }
+        self.long_commands.name(command.as_deref());
     }
 
     fn redact(&self, text: &mut String) {
@@ -3964,6 +4008,7 @@ pub(crate) mod tests {
             far: None,
             timings: crate::timings::HostTimings::default(),
             sleep_room: None,
+            settings: None,
         }
     }
 
@@ -5590,6 +5635,46 @@ pub(crate) mod tests {
                 ("e".into(), ghostty::ProgramStatusState::Error),
             ]
         );
+    }
+
+    #[test]
+    fn a_long_command_leaves_its_outcome_until_the_next_command_starts() {
+        let (mut session, _messages, _replies) = status_session();
+        let home = tempfile::tempdir().unwrap();
+        session.long_commands = crate::long_command::LongCommands::configured_by(Some(
+            &home.path().join("paneflow.json"),
+        ));
+        let run = |session: &mut Session, typed: &str| {
+            session.feed(
+                format!("\x1b]133;A\x07$ \x1b]133;B\x07{typed}\r\n\x1b]133;C\x07out\r\n")
+                    .as_bytes(),
+            );
+        };
+        run(&mut session, "make all");
+        session.feed("row\r\n".repeat(2_000).as_bytes());
+        session.long_commands.backdate(Duration::from_secs(61));
+        session.feed(b"\x1b]133;D;2\x07\x1b]133;A\x07$ ");
+        {
+            let records = session.records();
+            let report = records.get("").expect("the outcome");
+            assert_eq!(report.state, ghostty::ProgramStatusState::Error);
+            assert_eq!(report.title, "make all");
+            assert_eq!(report.message, "exit 2 · 1m 1s");
+            assert!(!records.has_reported() && !records.is_capable());
+        }
+
+        run(&mut session, "ls");
+        assert!(session.records().is_empty(), "a new command clears it");
+        session.feed(b"\x1b]133;D;1\x07\x1b]133;A\x07$ ");
+        assert!(session.records().is_empty(), "a short one leaves nothing");
+
+        run(&mut session, "agent");
+        session.feed(b"\x1b]7501;state=done:app=agent\x07");
+        session.long_commands.backdate(Duration::from_secs(61));
+        session.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        assert_eq!(session.records().get("").expect("its own").app, "agent");
+        run(&mut session, "ls");
+        assert_eq!(session.records().len(), 1, "a program's own report stays");
     }
 
     #[test]
