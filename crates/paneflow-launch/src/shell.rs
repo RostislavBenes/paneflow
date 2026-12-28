@@ -98,6 +98,12 @@ __paneflow_path_prepend() {
     PATH="${PANEFLOW_BIN_DIR}:${p}"
     export PATH
 }
+__paneflow_keep_status() {
+    __paneflow_status=$?
+}
+__paneflow_give_status() {
+    return "${__paneflow_status:-0}"
+}
 __paneflow_osc133_precmd() {
     printf '\e]133;A;redraw=last\a'
 }
@@ -126,7 +132,7 @@ __paneflow_resume() {
     "$__paneflow_resume_launcher" "$handoff"
 }
 PS0=$'\e]133;C\a'"${PS0-}"
-PROMPT_COMMAND="__paneflow_resume;__paneflow_osc133_precmd;__paneflow_osc7;__paneflow_path_prepend${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+PROMPT_COMMAND="__paneflow_keep_status;__paneflow_resume;__paneflow_osc133_precmd;__paneflow_osc7;__paneflow_path_prepend${PROMPT_COMMAND:+;__paneflow_give_status;$PROMPT_COMMAND}"
 if [[ "$(declare -p PROMPT_COMMAND)" == "declare -a"* ]]; then
     PROMPT_COMMAND+=(__paneflow_osc133_input)
 else
@@ -1196,8 +1202,7 @@ mod tests {
         assert!(super::ZSH_OSC7.contains("add-zsh-hook precmd __paneflow_osc133_precmd"));
         assert!(super::ZSH_OSC7.contains("add-zsh-hook preexec __paneflow_osc133_preexec"));
         assert!(
-            super::BASH_OSC7
-                .contains("PROMPT_COMMAND=\"__paneflow_resume;__paneflow_osc133_precmd;")
+            super::BASH_OSC7.contains("PROMPT_COMMAND=\"__paneflow_keep_status;__paneflow_resume;")
         );
         assert!(super::BASH_OSC7.contains("PS0=$'\\e]133;C\\a'"));
         assert!(super::FISH_OSC7.contains("--on-event fish_prompt"));

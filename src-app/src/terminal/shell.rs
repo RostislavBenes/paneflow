@@ -116,6 +116,45 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn typed_in_bash(bashrc: &str, typed: &str) -> String {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".bashrc"), bashrc).unwrap();
+        let rcfile = home.path().join("integration");
+        std::fs::write(&rcfile, paneflow_launch::shell::BASH_OSC7).unwrap();
+        let mut shell = std::process::Command::new("bash")
+            .args(["--noprofile", "--rcfile"])
+            .arg(&rcfile)
+            .arg("-i")
+            .env("HOME", home.path())
+            .env_remove("PANEFLOW_BIN_DIR")
+            .env_remove("PROMPT_COMMAND")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut shell.stdin.take().unwrap(), typed.as_bytes()).unwrap();
+        String::from_utf8(shell.wait_with_output().unwrap().stdout).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_prompt_commands_of_the_user_read_the_exit_code_of_the_last_command() {
+        for bashrc in [
+            "first() { echo \"[first $?]\"; }\nPROMPT_COMMAND=first",
+            "first() { echo \"[first $?]\"; }\nPROMPT_COMMAND=(first)",
+        ] {
+            let shown = typed_in_bash(bashrc, "(exit 7)\ntrue\nfalse\n");
+            let codes: Vec<&str> = shown
+                .split("[first ")
+                .skip(1)
+                .filter_map(|rest| rest.split(']').next())
+                .collect();
+            assert_eq!(codes, ["0", "7", "0", "1"], "{bashrc}: {shown:?}");
+        }
+    }
+
     fn prompt_mark(script: &str, function: &str) -> Vec<u8> {
         let body = &script[script.find(function).expect("the prompt hook exists")..];
         let start = body.find("printf '").expect("the hook prints its mark") + "printf '".len();
