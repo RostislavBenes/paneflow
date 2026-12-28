@@ -16,9 +16,10 @@ use crate::{
     PreviousTab, Quit, ResetTerminal, RevealWorkspaceInFileManager, ScrollPageDown, ScrollPageUp,
     SearchNext, SearchPrev, SelectWorkspace1, SelectWorkspace2, SelectWorkspace3, SelectWorkspace4,
     SelectWorkspace5, SelectWorkspace6, SelectWorkspace7, SelectWorkspace8, SelectWorkspace9,
-    SplitEqualize, SplitHorizontally, SplitVertically, StopSession, TerminalCopy,
-    TerminalCopyLastCommand, TerminalCopyLastCommandAndOutput, TerminalCopyLastOutput,
-    TerminalPaste, TerminalSelectAll, ToggleFloatingPane, ToggleSearch, ToggleZoom, UndoClosePane,
+    ShowRecentCommands, SplitEqualize, SplitHorizontally, SplitVertically, StopSession,
+    TerminalCopy, TerminalCopyLastCommand, TerminalCopyLastCommandAndOutput,
+    TerminalCopyLastOutput, TerminalPaste, TerminalSelectAll, ToggleFloatingPane, ToggleSearch,
+    ToggleZoom, UndoClosePane,
 };
 use crate::{MoveWorkspaceToSpace, NewSpace, NextSpace, PreviousSpace};
 
@@ -369,6 +370,12 @@ pub(super) const ACTIONS: &[ActionMeta] = &[
         group: ShortcutGroup::Terminal,
     },
     ActionMeta {
+        name: "show_recent_commands",
+        factory: || Box::new(ShowRecentCommands),
+        description: "Recent commands",
+        group: ShortcutGroup::Terminal,
+    },
+    ActionMeta {
         name: "scroll_page_up",
         factory: || Box::new(ScrollPageUp),
         description: "Scroll up",
@@ -675,6 +682,7 @@ pub(super) fn context_for_action(name: &str) -> Option<&'static str> {
         | "terminal_copy_last_output"
         | "terminal_copy_last_command"
         | "terminal_copy_last_command_and_output"
+        | "show_recent_commands"
         | "scroll_page_up"
         | "scroll_page_down"
         | "jump_prev_prompt"

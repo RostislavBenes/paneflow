@@ -353,6 +353,10 @@ impl TextInput {
         cx.notify();
     }
 
+    pub(crate) fn has_selection(&self) -> bool {
+        !self.selected_range.is_empty()
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.set_value(SharedString::default(), cx);
     }

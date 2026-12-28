@@ -347,7 +347,7 @@ pub(crate) fn list_height(rows: usize, viewport_height: f32, has_body: bool) -> 
 
 impl PaneFlowApp {
     pub(crate) fn prompt_may_show(&self) -> bool {
-        !self.command_palette_open && self.file_finder.is_none()
+        !self.command_palette_open && self.file_finder.is_none() && self.recent_commands.is_none()
     }
 
     pub(crate) fn show_next_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {

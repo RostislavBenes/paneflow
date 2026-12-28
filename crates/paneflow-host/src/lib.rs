@@ -37,6 +37,7 @@ mod input_parts;
 mod kept_output;
 pub mod keystroke;
 mod long_command;
+pub use long_command::duration_text;
 pub mod machine;
 pub mod maintenance;
 #[cfg(windows)]
@@ -57,6 +58,7 @@ pub mod program_resume;
 pub mod program_status;
 pub mod protocol;
 pub mod pty;
+mod recent_commands;
 mod record_feed;
 pub mod remote;
 pub mod resume_launch;

@@ -31,9 +31,9 @@ pub mod shell;
 pub mod types;
 pub mod view;
 
-pub(crate) use input::{MenuCopy, TerminalMenuRequest};
-pub(crate) use pty_session::TerminalSessionBackend;
+pub(crate) use input::{MenuCopy, TerminalMenuRequest, selection_too_large_notice};
 pub use pty_session::TerminalState;
+pub(crate) use pty_session::{CommandOnScreen, FoundOutput, TerminalSessionBackend};
 #[cfg(test)]
 pub(crate) use pty_session::{
     start_render_content_timing_probe, take_render_content_lock_durations,

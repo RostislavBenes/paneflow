@@ -207,6 +207,7 @@ fn redraw_group_on_change(
         | TerminalEvent::PickCodePath { .. }
         | TerminalEvent::TreeFileDropped { .. }
         | TerminalEvent::FontZoomChanged
+        | TerminalEvent::RecentCommandsRequested { .. }
         | TerminalEvent::FleetSearchRequested { .. }
         | TerminalEvent::ProgramNotification { .. }
         | TerminalEvent::BellRang

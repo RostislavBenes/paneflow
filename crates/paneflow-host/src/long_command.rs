@@ -67,7 +67,7 @@ impl LongCommands {
         let elapsed = now.saturating_duration_since(running.started_at);
         if elapsed < paneflow_config::schema::SHORTEST_LONG_COMMAND
             || running.reports_before != reports
-            || exit_code.is_some_and(|code| INTERRUPTED.contains(&code))
+            || exit_code.is_some_and(was_interrupted)
             || elapsed < self.threshold()?
         {
             return None;
@@ -103,6 +103,10 @@ impl LongCommands {
     }
 }
 
+pub(crate) fn was_interrupted(exit_code: i32) -> bool {
+    INTERRUPTED.contains(&exit_code)
+}
+
 fn title_of(command: &str) -> Option<String> {
     let mut lines = command.trim().lines();
     let first = crate::program_status::one_line(lines.next()?)?;
@@ -114,7 +118,7 @@ fn title_of(command: &str) -> Option<String> {
     Some(format!("{}{CUT_MARK}", first[..end].trim_end()))
 }
 
-fn duration_text(elapsed: Duration) -> String {
+pub fn duration_text(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     let (hours, minutes, rest) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     match (hours, minutes) {

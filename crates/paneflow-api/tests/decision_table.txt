@@ -613,6 +613,10 @@ session.program_records host window allowed:instance allowed:instance none
 session.program_records host pane allowed:instance allowed:instance none
 session.program_records host external allowed:instance allowed:instance none
 session.program_records host unverified refused:unverified_caller refused:unverified_caller none
+session.recent_commands host window allowed:instance allowed:instance none
+session.recent_commands host pane allowed:instance allowed:instance none
+session.recent_commands host external allowed:instance allowed:instance none
+session.recent_commands host unverified refused:unverified_caller refused:unverified_caller none
 session.resume_attempt host window refused:principal_refused refused:principal_refused none
 session.resume_attempt host pane allowed:instance allowed:instance none
 session.resume_attempt host external refused:principal_refused refused:principal_refused none

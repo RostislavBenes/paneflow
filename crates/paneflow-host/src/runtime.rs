@@ -13,6 +13,7 @@ use crate::announcement_feed::{AnnouncementFeed, ProgramAnnouncement};
 use crate::wrapped_command::Foreground;
 use paneflow_api::methods::announcements::ProgressState;
 use paneflow_api::methods::program_records::RecordNews;
+use paneflow_api::methods::recent_commands::RecentCommandsResult;
 use paneflow_config::schema::SessionGeneration;
 use paneflow_terminal_ghostty as ghostty;
 use portable_pty::{CommandBuilder, PtySize};
@@ -261,6 +262,10 @@ enum Command {
     Checkpoint(SyncSender<Result<Checkpoint, RuntimeError>>),
     CheckpointSize(SyncSender<Result<usize, RuntimeError>>),
     Text(SyncSender<Result<String, RuntimeError>>),
+    RecentCommands(
+        Option<u64>,
+        SyncSender<Result<RecentCommandsResult, RuntimeError>>,
+    ),
     Viewport(SyncSender<Result<ViewportScan, RuntimeError>>),
     BracketedPaste(SyncSender<Result<bool, RuntimeError>>),
     Format(Box<ScreenRequest>, SyncSender<Result<String, RuntimeError>>),
@@ -949,6 +954,10 @@ impl SessionRuntime {
         self.ask(Command::Text)
     }
 
+    pub fn recent_commands(&self, only: Option<u64>) -> Result<RecentCommandsResult, RuntimeError> {
+        self.ask(|reply| Command::RecentCommands(only, reply))
+    }
+
     pub fn viewport_scan(&self, budget: Duration) -> Result<ViewportScan, RuntimeError> {
         self.ask_within(budget, Command::Viewport)
     }
@@ -1265,6 +1274,8 @@ struct Session {
     record_feed: crate::record_feed::RecordFeed,
     announcement_feed: AnnouncementFeed,
     long_commands: crate::long_command::LongCommands,
+    recent_commands: crate::recent_commands::RecentCommands,
+    prompt_marks: ghostty::Osc133Scanner,
     progress: Option<&'static str>,
     resume_origin: Option<crate::program_resume::PaneOrigin>,
     resume_token: Option<crate::program_resume::PaneToken>,
@@ -1799,6 +1810,8 @@ impl Session {
             shown_foreground: Default::default(),
             record_feed: crate::record_feed::RecordFeed::new(Instant::now()),
             announcement_feed: AnnouncementFeed::default(),
+            recent_commands: crate::recent_commands::RecentCommands::default(),
+            prompt_marks: ghostty::Osc133Scanner::default(),
             long_commands: crate::long_command::LongCommands::configured_by(
                 spec.settings.as_deref(),
             ),
@@ -2184,7 +2197,14 @@ impl Session {
             self.request_listing(Instant::now() + LISTING_INTERVAL);
         }
         let mut rest = chunk;
+        let unread_marks = self.prompt_marks.clone();
+        let mut piece_end = self.next_piece_end(chunk, 0);
         while !rest.is_empty() {
+            let fed = chunk.len() - rest.len();
+            while piece_end <= fed {
+                self.take_engine_events();
+                piece_end = self.next_piece_end(chunk, piece_end);
+            }
             let until_ground = !self.pending_ground.is_empty();
             let Some(terminal) = self.terminal.as_mut() else {
                 self.shared.stream.append(&self.images.take_held());
@@ -2205,7 +2225,7 @@ impl Session {
             let next = if ends_an_image_command {
                 &rest[..1]
             } else {
-                rest
+                &rest[..piece_end - fed]
             };
             let stop = match terminal.feed_to_application_command(next, until_ground) {
                 Ok(stop) => stop,
@@ -2238,7 +2258,21 @@ impl Session {
             }
         }
         self.drain_engine_events();
-        chunk.len() - rest.len()
+        let fed = chunk.len() - rest.len();
+        if !rest.is_empty() {
+            self.prompt_marks = unread_marks;
+            let mut read = 0;
+            while read < fed {
+                read = self.next_piece_end(&chunk[..fed], read);
+            }
+        }
+        fed
+    }
+
+    fn next_piece_end(&mut self, chunk: &[u8], from: usize) -> usize {
+        self.prompt_marks
+            .next_output_start(&chunk[from..])
+            .map_or(chunk.len(), |end| from + end)
     }
 
     fn settle_image_command(&mut self, end: u8) {
@@ -2538,15 +2572,20 @@ impl Session {
         match kind {
             ghostty::SemanticPromptKind::OutputStart => {
                 self.long_commands.started(Instant::now(), reports);
+                if let Some(terminal) = self.terminal.as_mut() {
+                    self.recent_commands.started(terminal);
+                }
                 self.change_records(ProgramStatusRecords::command_started);
             }
             ghostty::SemanticPromptKind::CommandEnd => {
+                self.recent_commands.ended(exit_code);
                 if let Some(report) = self.long_commands.ended(Instant::now(), exit_code, reports) {
                     self.change_records(|records| records.command_ended(report));
                 }
             }
             ghostty::SemanticPromptKind::PromptStart => {
                 crate::viewport_scan::note_prompt_start();
+                self.recent_commands.ended(None);
                 self.long_commands.forget();
             }
             ghostty::SemanticPromptKind::InputStart => {}
@@ -2571,11 +2610,7 @@ impl Session {
     }
 
     fn redact(&self, text: &mut String) {
-        if let Some(token) = &self.resume_token
-            && text.contains(token.expose())
-        {
-            *text = text.replace(token.expose(), "[redacted]");
-        }
+        redact(self.resume_token.as_ref(), text);
     }
 
     fn announce(&mut self, now: Instant) {
@@ -2728,6 +2763,15 @@ impl Session {
             }
             Command::Text(reply) => {
                 let _ = reply.send(text(terminal));
+            }
+            Command::RecentCommands(only, reply) => {
+                let listed = self
+                    .recent_commands
+                    .list(terminal, only, |text| {
+                        redact(self.resume_token.as_ref(), text)
+                    })
+                    .map_err(|e| RuntimeError::Engine(e.to_string()));
+                let _ = reply.send(listed);
             }
             Command::Viewport(reply) => {
                 let _ = reply.send(self.viewport_scan());
@@ -3528,6 +3572,9 @@ fn refuse(command: Command, error: RuntimeError) {
         Command::Text(reply) => {
             let _ = reply.send(Err(error));
         }
+        Command::RecentCommands(_, reply) => {
+            let _ = reply.send(Err(error));
+        }
         Command::Viewport(reply) => {
             let _ = reply.send(Err(error));
         }
@@ -3663,6 +3710,14 @@ fn checkpoint(
         facts: terminal.program_facts(),
         remote_generation: None,
     })
+}
+
+fn redact(token: Option<&crate::program_resume::PaneToken>, text: &mut String) {
+    if let Some(token) = token
+        && text.contains(token.expose())
+    {
+        *text = text.replace(token.expose(), "[redacted]");
+    }
 }
 
 fn text(terminal: &mut ghostty::DisplayTerminal) -> Result<String, RuntimeError> {
@@ -5675,6 +5730,85 @@ pub(crate) mod tests {
         assert_eq!(session.records().get("").expect("its own").app, "agent");
         run(&mut session, "ls");
         assert_eq!(session.records().len(), 1, "a program's own report stays");
+    }
+
+    fn run_command(session: &mut Session, typed: &str, output: &str, code: i32) {
+        session.feed(
+            format!(
+                "{typed}\r\n\x1b]133;C\x07{output}\x1b]133;D;{code}\x07\x1b]133;A\x07$ \x1b]133;B\x07"
+            )
+            .as_bytes(),
+        );
+    }
+
+    fn listed(session: &mut Session, only: Option<u64>) -> RecentCommandsResult {
+        let (tx, rx) = sync_channel(1);
+        session.handle(Command::RecentCommands(only, tx));
+        rx.recv().unwrap().unwrap()
+    }
+
+    #[test]
+    fn the_recent_commands_keep_their_outcome_folder_and_place() {
+        use paneflow_api::methods::recent_commands::CommandOutcome;
+
+        let (mut session, _messages, _replies) = status_session();
+        session.feed(b"\x1b]7;file:///w/one\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        run_command(&mut session, "make", "boom\r\n", 2);
+        session.feed(b"\r\n\x1b]133;D;2\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        run_command(&mut session, "clear", "\x1b[H\x1b[2J\x1b[3J", 0);
+        session.feed(b"\x1b]7;file:///w/two\x07");
+        session.feed(
+            b"a\r\n\x1b]133;C\x07x\r\n\x1b]133;D;130\x07\x1b]133;A\x07$ \x1b]133;B\x07b\r\n\x1b]133;C\x07y",
+        );
+        let list = listed(&mut session, None);
+        let rows: Vec<_> = list
+            .commands
+            .iter()
+            .map(|command| {
+                (
+                    command.command.as_str(),
+                    command.outcome,
+                    command.shown,
+                    command.cwd.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("b", CommandOutcome::Running, true, Some("/w/two")),
+                ("a", CommandOutcome::Interrupted, true, Some("/w/two")),
+                ("clear", CommandOutcome::Succeeded, false, Some("/w/one")),
+                ("make", CommandOutcome::Failed, false, Some("/w/one")),
+            ]
+        );
+        assert_eq!(list.cwd.as_deref(), Some("/w/two"));
+        assert_eq!(list.commands[3].exit_code, Some(2));
+
+        let only = listed(&mut session, Some(list.commands[1].id));
+        assert_eq!(only.commands.len(), 1);
+        assert_eq!(only.commands[0].prompts_below, Some(1));
+    }
+
+    #[test]
+    fn the_recent_commands_are_bounded_and_a_long_one_is_whole_only_by_id() {
+        let (mut session, _messages, _replies) = status_session();
+        session.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        let long = format!("echo {}", "x".repeat(400));
+        run_command(&mut session, "first", "", 0);
+        for _ in 0..200 {
+            run_command(&mut session, &long, "", 0);
+        }
+        let list = listed(&mut session, None);
+        assert_eq!(list.commands.len(), 200);
+        assert!(
+            list.commands
+                .iter()
+                .all(|command| command.cut && command.id > 0)
+        );
+        let only = listed(&mut session, Some(list.commands[0].id));
+        assert_eq!(only.commands[0].command, long);
+        assert!(!only.commands[0].cut);
     }
 
     #[test]

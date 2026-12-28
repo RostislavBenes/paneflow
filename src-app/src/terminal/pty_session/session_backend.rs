@@ -47,6 +47,22 @@ pub(crate) enum SelectionCopy {
     TooLarge { limit: usize },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FoundOutput {
+    None,
+    Text(String),
+    TooLarge {
+        limit: usize,
+        ends: paneflow_terminal_ghostty::TextEnds,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CommandOnScreen {
+    pub(crate) line: i32,
+    pub(crate) output: FoundOutput,
+}
+
 pub(crate) struct PendingTerminalBackend {
     pub(in crate::terminal) ghostty: GhosttyRuntimePending,
 }
@@ -228,6 +244,15 @@ impl TerminalSessionBackend {
         part: paneflow_terminal_ghostty::CommandPart,
     ) -> SelectionCopy {
         self.ghostty.command_at(point, seen, part)
+    }
+
+    pub(crate) fn find_command(
+        &self,
+        prompts_below: usize,
+        text: std::sync::Arc<str>,
+        select: bool,
+    ) -> Option<CommandOnScreen> {
+        self.ghostty.find_command(prompts_below, text, select)
     }
 
     pub(crate) fn text_ends(

@@ -1486,6 +1486,10 @@ fn dispatch(
             let records = host.program_records(&param_session(params)?)?;
             Ok(to_value(&ProgramRecordsResult { records }))
         }
+        "session.recent_commands" => {
+            let commands = host.recent_commands(&param_session(params)?, params["id"].as_u64())?;
+            Ok(to_value(&commands))
+        }
         "session.stop" => {
             let session = param_session(params)?;
             let generation = param_generation(params)?;

@@ -182,7 +182,7 @@ fn menu_copy(
     }
 }
 
-pub(super) fn selection_too_large_notice(limit: usize) -> String {
+pub(crate) fn selection_too_large_notice(limit: usize) -> String {
     format!(
         "Selection not copied: it is larger than the {} KB copy limit.",
         limit / 1_000
@@ -2145,6 +2145,20 @@ impl TerminalView {
         }
         self.terminal.dirty = true;
         cx.notify();
+    }
+
+    pub(crate) fn show_line(&mut self, line: i32, cx: &mut Context<Self>) {
+        self.stop_scroll_motion();
+        let offset = usize::try_from(line.saturating_neg()).unwrap_or(0);
+        if self
+            .terminal
+            .session_backend()
+            .restore_display_offset(offset)
+            .is_ok()
+        {
+            self.terminal.dirty = true;
+            cx.notify();
+        }
     }
 
     pub(super) fn jump_to_prompt(&mut self, backward: bool, cx: &mut Context<Self>) {

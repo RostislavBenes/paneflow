@@ -138,6 +138,7 @@ impl DisplayTerminal {
             mouse_encoder_size: None,
             gesture: None,
             last_output_start: None,
+            command_marks: crate::command_marks::CommandMarks::default(),
             marked_output: None,
             output_marks: 0,
             output_search: None,

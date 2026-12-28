@@ -46,6 +46,7 @@ pub(crate) mod pane_seen;
 pub(crate) mod prompts;
 pub mod pull_request;
 pub mod quit_dialog;
+pub mod recent_commands;
 pub mod recents;
 pub mod render;
 pub mod self_update_flow;
