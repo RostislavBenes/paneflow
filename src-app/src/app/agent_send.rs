@@ -16,11 +16,14 @@ use crate::ui_primitives::action_menu::{ActionMenu, MenuGlyph, MenuItem};
 use crate::workspace::Workspace;
 
 pub(crate) const SEND_TO_AGENT: &str = "Send to Agent";
+pub(crate) const SEND_OUTPUT_TO_AGENT: &str = "Send Output to Agent";
+pub(crate) const SEND_SELECTION_TO_AGENT: &str = "Send Selection to Agent";
 pub(crate) const NO_AGENT: &str = "No agent in this workspace";
 pub(crate) const NO_AGENT_ITEM: &str = "No Agent in This Workspace";
 pub(crate) const AGENT_GONE: &str = "This agent's terminal is no longer open";
 pub(crate) const COMMENT_MAX_CHARS: usize = 16_000;
 pub(crate) const QUOTED_MAX_CHARS: usize = 32_000;
+const HEAD_MAX_CHARS: usize = 8_000;
 pub(crate) const TRUNCATION_MARK: &str = "… truncated …";
 const SEND_ICON: &str = "icons/menu/terminal.svg";
 const LOGO_SIZE: f32 = 14.0;
@@ -115,6 +118,47 @@ fn code_fence(body: &str) -> String {
     "`".repeat(longest.max(2) + 1)
 }
 
+pub(crate) fn shortened(text: &str) -> String {
+    if text.chars().nth(QUOTED_MAX_CHARS).is_none() {
+        text.to_owned()
+    } else {
+        joined_ends(text, text)
+    }
+}
+
+pub(crate) fn joined_ends(head: &str, tail: &str) -> String {
+    let head = match head.char_indices().nth(HEAD_MAX_CHARS) {
+        Some((cut, _)) => head[..cut]
+            .rsplit_once('\n')
+            .map_or(&head[..cut], |(whole, _)| whole),
+        None => head,
+    };
+    let kept = QUOTED_MAX_CHARS - HEAD_MAX_CHARS;
+    let tail = match tail.char_indices().rev().nth(kept - 1) {
+        Some((cut, _)) if cut > 0 => tail[cut..]
+            .split_once('\n')
+            .map_or(&tail[cut..], |(_, whole)| whole),
+        _ => tail,
+    };
+    format!(
+        "{}\n{TRUNCATION_MARK}\n{}",
+        head.trim_end_matches('\n'),
+        tail.trim_start_matches('\n')
+    )
+}
+
+pub(crate) fn terminal_prompt(command: Option<&str>, output: &str) -> Option<String> {
+    let output = output.trim_end();
+    if output.is_empty() {
+        return None;
+    }
+    let fence = code_fence(output);
+    let command = command
+        .map(|command| format!("$ {}\n", truncated(command.trim(), COMMENT_MAX_CHARS)))
+        .unwrap_or_default();
+    Some(format!("{command}{fence}\n{output}\n{fence}\n"))
+}
+
 pub(crate) fn comment_prompt(root: &Path, comment: &RangeComment) -> String {
     let relative = workspace_relative_path(root, &comment.path);
     let location = if comment.last_line > comment.first_line {
@@ -192,12 +236,21 @@ pub(crate) fn send_to_agent_item<A: Clone + 'static>(
     targets: &[AgentTarget],
     action: impl Fn(u64) -> A,
 ) -> MenuItem<A> {
-    let item = match targets {
+    labelled_send_item(SEND_TO_AGENT, targets, action)
+        .icon(SEND_ICON)
+        .mnemonic('s')
+}
+
+pub(crate) fn labelled_send_item<A: Clone + 'static>(
+    label: &'static str,
+    targets: &[AgentTarget],
+    action: impl Fn(u64) -> A,
+) -> MenuItem<A> {
+    match targets {
         [] => MenuItem::disabled(NO_AGENT_ITEM),
-        [only] => MenuItem::new(SEND_TO_AGENT, action(only.surface_id)),
-        many => MenuItem::submenu(SEND_TO_AGENT, agent_choices(many, None, action)),
-    };
-    item.icon(SEND_ICON).mnemonic('s')
+        [only] => MenuItem::new(label, action(only.surface_id)),
+        many => MenuItem::submenu(label, agent_choices(many, None, action)),
+    }
 }
 
 #[derive(Clone)]
@@ -319,6 +372,16 @@ impl PaneFlowApp {
         self.prefill_agent(surface_id, &text, Some(origin), window, cx);
     }
 
+    pub(crate) fn send_text_to_agent(
+        &mut self,
+        surface_id: u64,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prefill_agent(surface_id, text, None, window, cx);
+    }
+
     fn prefill_agent(
         &mut self,
         surface_id: u64,
@@ -419,6 +482,36 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_terminal_text_is_fenced_under_its_command() {
+        assert_eq!(
+            terminal_prompt(Some("cargo test "), "a\n```\nb\n\n").as_deref(),
+            Some("$ cargo test\n````\na\n```\nb\n````\n")
+        );
+        assert_eq!(
+            terminal_prompt(None, "part").as_deref(),
+            Some("```\npart\n```\n")
+        );
+        assert_eq!(terminal_prompt(Some("cd x"), " \n"), None);
+    }
+
+    #[test]
+    fn a_long_output_keeps_whole_lines_of_its_start_and_more_of_its_end() {
+        assert_eq!(shortened("one\ntwo"), "one\ntwo");
+        let text: String = (0..20_000).map(|line| format!("line {line}\n")).collect();
+        let short = shortened(&text);
+        assert!(short.chars().count() <= QUOTED_MAX_CHARS + TRUNCATION_MARK.chars().count() + 2);
+        let (head, tail) = short
+            .split_once(&format!("\n{TRUNCATION_MARK}\n"))
+            .expect("one cut");
+        assert!(head.starts_with("line 0\n") && text.contains(&format!("{head}\n")));
+        assert!(tail.ends_with("line 19999\n") && text.contains(&format!("\n{tail}")));
+        assert!(tail.len() > 2 * head.len());
+
+        let single = "\u{10d}".repeat(QUOTED_MAX_CHARS + 1);
+        assert!(shortened(&single).contains(TRUNCATION_MARK));
     }
 
     #[test]

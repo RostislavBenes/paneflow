@@ -963,6 +963,15 @@ impl GhosttySession {
         }))
     }
 
+    pub(super) fn text_ends(
+        &self,
+        output_at: Option<(Point, ghostty::SeenCell)>,
+    ) -> Option<ghostty::TextEnds> {
+        self.request(|reply| RuntimeMessage::TextEnds { output_at, reply })
+            .and_then(Result::ok)
+            .flatten()
+    }
+
     pub(super) fn mark_output_at(&self, point: Point, seen: ghostty::SeenCell) -> Option<u64> {
         self.request(|reply| RuntimeMessage::MarkOutputAt { point, seen, reply })
             .and_then(Result::ok)

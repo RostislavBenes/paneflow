@@ -12,6 +12,7 @@ use gpui::{
 
 use paneflow_terminal_ghostty::{self as ghostty, CommandPart};
 
+use crate::app::agent_send::{joined_ends, shortened, terminal_prompt};
 use crate::app::diff_dock::code::spawn_blocking_then;
 use crate::terminal::types::{
     GridPointer, HyperlinkSource, HyperlinkZone, Modes, Point, SelectionGeometry, SelectionKind,
@@ -112,9 +113,11 @@ pub(crate) struct TerminalMenuRequest {
     pub(crate) output: MenuCopy,
     pub(crate) command_and_output: MenuCopy,
     pub(crate) output_mark: Option<u64>,
+    pub(crate) output_prompt: Option<Arc<str>>,
+    pub(crate) selection_prompt: Option<Arc<str>>,
 }
 
-fn findable_line(selection: SelectionCopy) -> Option<String> {
+fn findable_line(selection: &SelectionCopy) -> Option<String> {
     let SelectionCopy::Text(text) = selection else {
         return None;
     };
@@ -122,6 +125,43 @@ fn findable_line(selection: SelectionCopy) -> Option<String> {
     let findable =
         !line.is_empty() && !line.contains('\n') && line.len() <= crate::search::MAX_QUERY_LEN;
     findable.then(|| line.to_owned())
+}
+
+fn output_prompt(
+    backend: &super::TerminalSessionBackend,
+    point: Point,
+    seen: Option<&ghostty::SeenCell>,
+    command: &MenuCopy,
+    output: &MenuCopy,
+) -> Option<Arc<str>> {
+    let command = match command {
+        MenuCopy::Text(command) => Some(command.text.as_ref()),
+        MenuCopy::None | MenuCopy::TooLarge { .. } => None,
+    };
+    let output = match output {
+        MenuCopy::None => return None,
+        MenuCopy::Text(output) => shortened(&output.text),
+        MenuCopy::TooLarge { .. } => {
+            let ends = backend.text_ends(Some((point, seen?.clone())))?;
+            joined_ends(&ends.head, &ends.tail)
+        }
+    };
+    terminal_prompt(command, &output).map(Into::into)
+}
+
+fn selection_prompt(
+    backend: &super::TerminalSessionBackend,
+    selection: &SelectionCopy,
+) -> Option<Arc<str>> {
+    let selected = match selection {
+        SelectionCopy::Empty => return None,
+        SelectionCopy::Text(text) => shortened(text),
+        SelectionCopy::TooLarge { .. } => {
+            let ends = backend.text_ends(None)?;
+            joined_ends(&ends.head, &ends.tail)
+        }
+    };
+    terminal_prompt(None, &selected).map(Into::into)
 }
 
 fn menu_copy(
@@ -1479,37 +1519,41 @@ impl TerminalView {
         let backend = self.terminal.session_backend();
         cx.spawn(
             async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                let (command, output, command_and_output, output_mark, selected_line) = cx
+                let request = cx
                     .background_executor()
                     .spawn(async move {
                         let copy = |part| match &seen {
                             Some(seen) => menu_copy(&backend, point, seen, part),
                             None => MenuCopy::None,
                         };
+                        let command = copy(CommandPart::Command);
                         let output = copy(CommandPart::Output);
                         let output_mark = match (&output, &seen) {
                             (MenuCopy::None, _) | (_, None) => None,
                             (_, Some(seen)) => backend.mark_output_at(point, seen.clone()),
                         };
-                        (
-                            copy(CommandPart::Command),
+                        let selection = backend.selection_for_copy();
+                        TerminalMenuRequest {
+                            position,
+                            has_selection: backend.has_selection(),
+                            selected_line: findable_line(&selection),
+                            output_prompt: output_prompt(
+                                &backend,
+                                point,
+                                seen.as_ref(),
+                                &command,
+                                &output,
+                            ),
+                            selection_prompt: selection_prompt(&backend, &selection),
+                            command_and_output: copy(CommandPart::CommandAndOutput),
+                            command,
                             output,
-                            copy(CommandPart::CommandAndOutput),
                             output_mark,
-                            findable_line(backend.selection_for_copy()),
-                        )
+                        }
                     })
                     .await;
-                let _ = this.update(cx, |view, cx| {
-                    cx.emit(TerminalEvent::OpenContextMenu(TerminalMenuRequest {
-                        position,
-                        has_selection: view.terminal.session_backend().has_selection(),
-                        selected_line,
-                        command,
-                        output,
-                        command_and_output,
-                        output_mark,
-                    }));
+                let _ = this.update(cx, |_, cx| {
+                    cx.emit(TerminalEvent::OpenContextMenu(request));
                 });
             },
         )

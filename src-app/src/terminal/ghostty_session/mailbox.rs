@@ -77,6 +77,10 @@ pub(super) enum RuntimeMessage {
         part: ghostty::CommandPart,
         text: Arc<str>,
     },
+    TextEnds {
+        output_at: Option<(Point, ghostty::SeenCell)>,
+        reply: SyncSender<ghostty::Result<Option<ghostty::TextEnds>>>,
+    },
     MarkOutputAt {
         point: Point,
         seen: ghostty::SeenCell,

@@ -330,6 +330,16 @@ pub(super) fn handle_terminal_command(
                     .map(|copied| copied.map(|copied| copied.text)),
             );
         }
+        RuntimeMessage::TextEnds { output_at, reply } => {
+            gate.catch_up(inner, terminal);
+            let _ = reply.send(match output_at {
+                None => terminal.selection_ends(),
+                Some((point, seen)) => {
+                    shown_now(inner, ghostty_point(point), Some(&seen), ghostty::Aim::Line)
+                        .map_or(Ok(None), |point| terminal.output_ends_at(point.line))
+                }
+            });
+        }
         RuntimeMessage::MarkOutputAt { point, seen, reply } => {
             gate.catch_up(inner, terminal);
             let point = shown_now(inner, ghostty_point(point), Some(&seen), ghostty::Aim::Line);
