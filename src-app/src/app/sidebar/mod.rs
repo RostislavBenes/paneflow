@@ -47,7 +47,7 @@ use tab_row::{checkout_diffstat_visible, tab_has_own_checkout, workspace_checkou
 
 use crate::ui_primitives::AccessibleControlExt as _;
 use crate::{
-    PaneFlowApp, SIDEBAR_WIDTH, TabDrag, TabKey, WorkspaceDrag, WorkspaceDragPreview, ai_types,
+    PaneFlowApp, SIDEBAR_WIDTH, TabDrag, TabKey, WorkspaceDrag, ai_types,
     app::pull_request::PullRequest,
     pane_drag::{PaneDrag, SurfaceDrag},
     settings::components::with_alpha,
@@ -61,6 +61,8 @@ fn remote_inset(row: gpui::Div) -> gpui::Div {
 }
 
 const SIDEBAR_EMPTY_STATE_WIDTH: f32 = 192.0;
+pub(super) const SIDEBAR_NEW_SESSION: &str = "New session";
+pub(super) const NEW_SESSION_ICON: &str = "icons/new-session.svg";
 const SIDEBAR_EMPTY_OPEN_FOLDER: &str = "Open folder";
 const SIDEBAR_EMPTY_CLONE_REPO: &str = "Clone repository";
 pub(crate) const COMMAND_PALETTE_ICON: &str = "icons/command-key.svg";
@@ -76,15 +78,20 @@ fn sidebar_empty_state_button(
 ) -> gpui::Stateful<gpui::Div> {
     let button = crate::settings::components::select_item(SharedString::from(id), false, ui)
         .role(gpui::Role::Button)
-        .aria_label(label);
-    let button = match shortcut {
-        Some(key) => button.aria_keyshortcuts(SharedString::from(key.to_string())),
-        None => button,
-    };
-    button
+        .aria_label(label)
         .w_full()
         .justify_center()
-        .child(div().text_color(ui.text_color).child(label))
+        .child(div().text_color(ui.text_color).child(label));
+    button.when_some(shortcut, |button, key| {
+        let key = SharedString::from(key.to_owned());
+        button.aria_keyshortcuts(key.clone()).child(
+            div()
+                .flex_none()
+                .text_size(px(11.))
+                .text_color(ui.text_muted_color)
+                .child(key),
+        )
+    })
 }
 
 fn sidebar_motion_topology(workspaces: &[Workspace], shown: &[usize]) -> Vec<(u64, Vec<u64>)> {
@@ -99,9 +106,16 @@ fn sidebar_motion_topology(workspaces: &[Workspace], shown: &[usize]) -> Vec<(u6
 
 fn workspace_matches(workspace: &Workspace, query: &str) -> bool {
     query.is_empty()
-        || [&workspace.title, &workspace.cwd, &workspace.git_branch]
-            .iter()
-            .any(|value| value.to_lowercase().contains(query))
+        || [
+            workspace.sidebar_title(),
+            &workspace.cwd,
+            &workspace.git_branch,
+        ]
+        .iter()
+        .any(|value| value.to_lowercase().contains(query))
+        || workspace
+            .session_checkout()
+            .is_some_and(|(_, branch)| branch.to_lowercase().contains(query))
 }
 
 fn sidebar_matching_tabs(
@@ -120,8 +134,6 @@ fn sidebar_matching_tabs(
     (workspace_matches || !tabs.is_empty()).then_some(tabs)
 }
 
-const SIDEBAR_SCROLLBAR_TINT: f32 = 0.25;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SidebarHeaderAction {
     Activity,
@@ -129,6 +141,7 @@ pub(crate) enum SidebarHeaderAction {
     Spaces,
     Customize,
     NewWorkspace,
+    NewTab,
 }
 
 pub(crate) fn sidebar_title_action_slots(sidebar_width: f32, brand_extent: f32) -> usize {
@@ -170,7 +183,7 @@ fn sidebar_empty_state_message(
     active_space: Option<&paneflow_config::schema::SpaceId>,
 ) -> String {
     if config.spaces.is_empty() {
-        "Open a folder to start a workspace".to_string()
+        "Get started".to_string()
     } else {
         format!(
             "No workspaces in {}",
@@ -448,7 +461,10 @@ impl PaneFlowApp {
         .into_any_element()
     }
 
-    fn sidebar_header_actions(&self) -> Vec<SidebarHeaderAction> {
+    fn sidebar_header_actions(&self, slots: usize) -> Vec<SidebarHeaderAction> {
+        if self.remote_hosts.active() {
+            return vec![SidebarHeaderAction::NewTab];
+        }
         let mut actions = vec![
             SidebarHeaderAction::Activity,
             SidebarHeaderAction::CommandPalette,
@@ -460,6 +476,11 @@ impl PaneFlowApp {
             SidebarHeaderAction::Customize,
             SidebarHeaderAction::NewWorkspace,
         ]);
+        let tab_slot = slots
+            .checked_sub(1)
+            .unwrap_or(actions.len())
+            .min(actions.len());
+        actions.insert(tab_slot, SidebarHeaderAction::NewTab);
         actions
     }
 
@@ -482,7 +503,7 @@ impl PaneFlowApp {
         } else {
             0
         };
-        self.sidebar_header_actions()
+        self.sidebar_header_actions(shown)
             .into_iter()
             .skip(shown)
             .collect()
@@ -491,15 +512,14 @@ impl PaneFlowApp {
     pub(crate) fn render_sidebar_title_actions(
         &self,
         ui: crate::theme::ColorPalette,
+        width: f32,
+        height: gpui::Pixels,
+        opacity: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let new_workspace_tooltip = self.shortcut_for_action("new_workspace").map_or_else(
-            || "New workspace".to_string(),
-            |key| format!("New workspace  {key}"),
-        );
         let slots = self.sidebar_header_slots(cx);
         let buttons: Vec<AnyElement> = self
-            .sidebar_header_actions()
+            .sidebar_header_actions(slots)
             .into_iter()
             .take(slots)
             .filter_map(|action| match action {
@@ -519,39 +539,72 @@ impl PaneFlowApp {
                         cx,
                     ))
                 }
-                SidebarHeaderAction::NewWorkspace => Some(
-                    sidebar_header_button(
-                        "sidebar-new-workspace",
-                        "sidebar-new-workspace-group",
-                        false,
+                SidebarHeaderAction::NewWorkspace | SidebarHeaderAction::NewTab => {
+                    let tab = action == SidebarHeaderAction::NewTab;
+                    let (id, group, label, name, icon, ink) = if tab {
+                        (
+                            "sidebar-new-tab",
+                            "sidebar-new-tab-group",
+                            "New tab",
+                            "new_tab",
+                            "icons/plus.svg",
+                            ui.text_muted_color,
+                        )
+                    } else {
+                        (
+                            "sidebar-new-workspace",
+                            "sidebar-new-workspace-group",
+                            SIDEBAR_EMPTY_OPEN_FOLDER,
+                            "new_workspace",
+                            "icons/folder-open.svg",
+                            sidebar_header_soft_ink(ui),
+                        )
+                    };
+                    let tooltip = self
+                        .shortcut_for_action(name)
+                        .map_or_else(|| label.to_owned(), |key| format!("{label}  {key}"));
+                    let inactive =
+                        tab && !self.remote_hosts.active() && self.shown_workspace_idx().is_none();
+                    Some(
+                        sidebar_header_button(id, group, false)
+                            .when(inactive, |button| button.opacity(0.4))
+                            .role(Role::Button)
+                            .aria_label(label)
+                            .delayed_tooltip(crate::ui_primitives::text_tooltip(tooltip))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_activate(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                if tab {
+                                    this.handle_new_tab(&crate::NewTab, window, cx);
+                                } else {
+                                    this.create_workspace_with_picker(window, cx);
+                                }
+                            }))
+                            .child(sidebar_header_glyph(icon, group, ink, ui.text_color))
+                            .into_any_element(),
                     )
-                    .role(Role::Button)
-                    .aria_label("New workspace")
-                    .delayed_tooltip(crate::ui_primitives::text_tooltip(
-                        new_workspace_tooltip.clone(),
-                    ))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_activate(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.create_workspace_with_picker(window, cx);
-                    }))
-                    .child(sidebar_header_glyph(
-                        "icons/plus.svg",
-                        "sidebar-new-workspace-group",
-                        ui.text_muted_color,
-                        ui.text_color,
-                    ))
-                    .into_any_element(),
-                ),
+                }
             })
             .collect();
         div()
-            .id("sidebar-title-actions")
-            .occlude()
-            .flex_none()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(px(width))
+            .h(height)
+            .pr(px(crate::app::constants::SIDEBAR_TITLE_ACTIONS_INSET))
             .flex()
-            .flex_row()
             .items_center()
-            .children(buttons)
+            .justify_end()
+            .opacity(opacity)
+            .child(
+                div()
+                    .id("sidebar-title-actions")
+                    .occlude()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .children(buttons),
+            )
             .into_any_element()
     }
 
@@ -602,10 +655,11 @@ impl PaneFlowApp {
             .pb(px(4.))
             .child(pane_fan::fan_stage());
 
-        if !self
-            .workspaces
-            .iter()
-            .any(|ws| crate::app::spaces::in_space(ws, self.active_space.as_ref()))
+        if !self.activity_rows_shown()
+            && !self
+                .workspaces
+                .iter()
+                .any(|ws| crate::app::spaces::in_space(ws, self.active_space.as_ref()))
         {
             list = list.child(if compact {
                 self.render_compact_empty_state(ui, cx)
@@ -616,7 +670,11 @@ impl PaneFlowApp {
 
         let edge_fade = EdgeFadeLine::default();
         list = self.render_workspace_rows(list, &edge_fade, ui, window, cx);
-        list = list.children(self.remote_hosts.iter().map(|item| {
+        let remote_hosts = self
+            .remote_hosts
+            .iter()
+            .filter(|_| !self.activity_rows_shown());
+        list = list.children(remote_hosts.map(|item| {
             if compact {
                 return self.render_compact_remote_host(item, ui, cx);
             }
@@ -638,7 +696,7 @@ impl PaneFlowApp {
                             .bg(crate::app::constants::sidebar_tab_hover_background())
                             .text_color(ui.text_color)
                     })
-                    .cursor_pointer()
+                    .cursor_default()
             };
             let host = id.clone();
             let open = match item.install_address() {
@@ -714,7 +772,9 @@ impl PaneFlowApp {
                     let selected = self.remote_hosts.selected(&server, workspace);
                     let ports = item.ports_line(workspace);
                     let named = match &ports {
-                        Some(ports) => format!("{label}: {}, listening: {ports}", row.title),
+                        Some(ports) => {
+                            format!("{label}: {}, listening: {ports}", row.title)
+                        }
                         None => format!("{label}: {}", row.title),
                     };
                     let title = div()
@@ -725,7 +785,7 @@ impl PaneFlowApp {
                         .role(Role::TreeItem)
                         .aria_level(1)
                         .aria_selected(selected)
-                        .cursor_pointer()
+                        .cursor_default()
                         .rounded(SIDEBAR_TAB_CORNER_RADIUS)
                         .when(selected, |row| {
                             row.bg(crate::app::constants::sidebar_tab_hover_background())
@@ -775,7 +835,7 @@ impl PaneFlowApp {
         if let Some((agents, _)) = agents {
             sidebar = sidebar.child(crate::ui_primitives::clip_below_line(agents, bubble_top));
         }
-        sidebar = sidebar.child(self.render_sidebar_settings_footer(window, cx));
+        sidebar = sidebar.child(self.render_sidebar_footer(window, cx));
         sidebar
     }
 
@@ -860,7 +920,7 @@ impl PaneFlowApp {
                 None,
                 Some(hover_bg),
             )
-            .cursor_pointer()
+            .cursor_default()
             .on_activate(cx.listener(|_this, _: &ClickEvent, _window, cx| {
                 crate::worker_bootstrap::retry();
                 cx.notify();
@@ -880,17 +940,32 @@ impl PaneFlowApp {
         ui: crate::theme::ColorPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        sidebar_compact_tile(
-            "sidebar-empty-open-folder",
-            sidebar_row_radius(),
-            ("icons/folder-plus.svg", ui.text_muted_color),
-            SIDEBAR_EMPTY_OPEN_FOLDER.into(),
-            false,
-            cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.create_workspace_with_picker(window, cx);
-            }),
-        )
-        .into_any_element()
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(SIDEBAR_ROW_SPACING))
+            .child(sidebar_compact_tile(
+                "sidebar-empty-new-session",
+                sidebar_row_radius(),
+                (NEW_SESSION_ICON, ui.text_muted_color),
+                SIDEBAR_NEW_SESSION.into(),
+                false,
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.start_session(window, cx);
+                }),
+            ))
+            .child(sidebar_compact_tile(
+                "sidebar-empty-open-folder",
+                sidebar_row_radius(),
+                ("icons/folder-plus.svg", ui.text_muted_color),
+                SIDEBAR_EMPTY_OPEN_FOLDER.into(),
+                false,
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.create_workspace_with_picker(window, cx);
+                }),
+            ))
+            .into_any_element()
     }
 
     fn render_compact_remote_host(
@@ -948,11 +1023,6 @@ impl PaneFlowApp {
         ui: crate::theme::ColorPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let open_key = self
-            .shortcut_for_action("new_workspace")
-            .map(str::to_string);
-        let divider = || div().flex_1().h(px(1.)).bg(ui.divider_color);
-
         div()
             .flex_1()
             .flex()
@@ -977,40 +1047,29 @@ impl PaneFlowApp {
                     )
                     .child(
                         sidebar_empty_state_button(
-                            "sidebar-empty-open-folder",
-                            SIDEBAR_EMPTY_OPEN_FOLDER,
-                            open_key.as_deref(),
+                            "sidebar-empty-new-session",
+                            SIDEBAR_NEW_SESSION,
+                            self.shortcut_for_action("new_session"),
                             ui,
                         )
-                        .on_activate(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.create_workspace_with_picker(window, cx);
-                        }))
-                        .when_some(open_key, |button, key| {
-                            button.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(11.))
-                                    .text_color(ui.text_muted_color)
-                                    .child(key),
-                            )
-                        }),
+                        .on_activate(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                this.start_session(window, cx);
+                            },
+                        )),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .py(px(2.))
-                            .child(divider())
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(10.))
-                                    .text_color(ui.text_muted_color)
-                                    .child("or"),
-                            )
-                            .child(divider()),
+                        sidebar_empty_state_button(
+                            "sidebar-empty-open-folder",
+                            SIDEBAR_EMPTY_OPEN_FOLDER,
+                            self.shortcut_for_action("new_workspace"),
+                            ui,
+                        )
+                        .on_activate(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                this.create_workspace_with_picker(window, cx);
+                            },
+                        )),
                     )
                     .child(
                         sidebar_empty_state_button(
@@ -1190,17 +1249,26 @@ impl PaneFlowApp {
                         cx,
                     )
                     .into_any_element(),
-                SidebarRow::Tab(i, tab_idx) => self
-                    .render_tab_row(
-                        i,
-                        tab_idx,
-                        keyboard_focused && self.sidebar_cursor_matches(*row),
-                        ui,
-                        cx,
-                    )
-                    .into_any_element(),
+                SidebarRow::Tab(i, tab_idx) => {
+                    with_tab_style(self.cached_config.sidebar_tab_style, || {
+                        self.render_tab_row(
+                            i,
+                            tab_idx,
+                            keyboard_focused && self.sidebar_cursor_matches(*row),
+                            ui,
+                            cx,
+                        )
+                        .into_any_element()
+                    })
+                }
             };
             let key = *row;
+            let (SidebarRow::Folder(ws_idx) | SidebarRow::Tab(ws_idx, _)) = *row;
+            let ends_its_workspace = !matches!(
+                animated_rows.get(k + 1),
+                Some((SidebarRow::Tab(next, _), _)) if *next == ws_idx
+            );
+            let workspace = (query.is_empty() && !animating).then(|| self.workspaces[ws_idx].id);
             let app = cx.weak_entity();
             let tab_id = match *row {
                 SidebarRow::Tab(i, tab_idx) => self
@@ -1213,7 +1281,19 @@ impl PaneFlowApp {
             let (offset, lifted) = tab_id.map_or((0., false), |id| {
                 self.sidebar_tab_drag.row_offset(id, dragging, now)
             });
-            let content = if lifted {
+            let (shift, moving) = self
+                .sidebar_tab_drag
+                .drops
+                .workspace_offset(self.workspaces[ws_idx].id, now);
+            let heading = if tab_id.is_none() {
+                self.sidebar_tab_drag
+                    .drops
+                    .heading_correction(self.workspaces[ws_idx].id, now)
+            } else {
+                0.
+            };
+            let offset = offset + shift + heading;
+            let content = if lifted || moving {
                 gpui::deferred(content)
                     .with_priority(tab_drag::LIFTED_ROW_LAYER)
                     .into_any_element()
@@ -1234,6 +1314,15 @@ impl PaneFlowApp {
                                     .borrow_mut()
                                     .heights
                                     .insert(key, f32::from(bounds.size.height));
+                                let drops = &mut this.sidebar_tab_drag.drops;
+                                if k == 0 {
+                                    drops.clear_groups();
+                                }
+                                if let Some(workspace) = workspace {
+                                    let mut resting = bounds;
+                                    resting.origin.y -= px(offset);
+                                    drops.record(workspace, tab_id, resting, ends_its_workspace);
+                                }
                                 if let Some(id) = tab_id {
                                     this.sidebar_tab_drag.record_rect(
                                         id,
@@ -1248,6 +1337,8 @@ impl PaneFlowApp {
                         |_, _, _, _| {},
                     )
                     .absolute()
+                    .top_0()
+                    .left_0()
                     .size_full(),
                 );
             let height = self
@@ -1258,26 +1349,49 @@ impl PaneFlowApp {
                 .copied()
                 .unwrap_or(SIDEBAR_ROW_PADDING_Y * 2. + SIDEBAR_ROW_LINE_HEIGHT);
             let row_slot = edge_faded(sidebar_list_row(natural, *amount, height), edge_fade);
-            let (SidebarRow::Folder(ws_idx) | SidebarRow::Tab(ws_idx, _)) = *row;
-            let ends_its_workspace = !matches!(
-                animated_rows.get(k + 1),
-                Some((SidebarRow::Tab(next, _), _)) if *next == ws_idx
-            );
             let detached = if ends_its_workspace {
                 self.sidebar_detached_rows(ws_idx, &query, compact, cx)
             } else {
                 Vec::new()
             };
-            list =
-                if detached.is_empty() {
-                    list.child(row_slot)
-                } else {
-                    list.child(div().flex_none().w_full().child(row_slot).children(
-                        detached.into_iter().map(|held| {
-                            edge_faded(self.render_detached_row(held, ui, cx), edge_fade)
-                        }),
-                    ))
-                };
+            list = if detached.is_empty() {
+                list.child(row_slot)
+            } else {
+                let app = cx.weak_entity();
+                let measure = gpui::canvas(
+                    move |bounds, _, cx| {
+                        if let Some(id) = workspace {
+                            let _ = app.update(cx, |this, _| {
+                                this.sidebar_tab_drag.drops.extend_group(id, bounds)
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full();
+                list.child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .w_full()
+                        .child(row_slot)
+                        .children(detached.into_iter().map(|held| {
+                            let row = self.render_detached_row(held, ui, cx);
+                            let row = if moving {
+                                gpui::deferred(row)
+                                    .with_priority(tab_drag::LIFTED_ROW_LAYER)
+                                    .into_any_element()
+                            } else {
+                                row.into_any_element()
+                            };
+                            edge_faded(div().relative().top(px(shift)).child(row), edge_fade)
+                        }))
+                        .child(measure),
+                )
+            };
         }
         if self.sidebar_tab_drag.is_animating(now) {
             window.request_animation_frame();
@@ -1331,9 +1445,17 @@ impl PaneFlowApp {
             .flex_col()
             .min_h_0()
             .on_drag_move(
+                cx.listener(|this, e: &gpui::DragMoveEvent<WorkspaceDrag>, _, cx| {
+                    this.sidebar_tab_drag
+                        .drops
+                        .move_workspace(e.drag(cx).id, e.event.position);
+                    cx.notify();
+                }),
+            )
+            .on_drag_move(
                 cx.listener(|this, e: &gpui::DragMoveEvent<TabDrag>, _window, cx| {
                     let drag = e.drag(cx).clone();
-                    if this.drag_sidebar_tab(&drag, e.event.position, cx) {
+                    if this.drag_sidebar_tab(&drag, e.event.position) {
                         cx.notify();
                     }
                 }),
@@ -1348,9 +1470,7 @@ impl PaneFlowApp {
             .child(
                 crate::ui_primitives::floating_scrollbar::floating_scrollbar(
                     self.sidebar_scroll.clone(),
-                    crate::theme::active_palette()
-                        .overlay_tint_color
-                        .opacity(SIDEBAR_SCROLLBAR_TINT),
+                    crate::theme::active_palette().scrollbar_bar_color,
                 ),
             )
             .child(Self::render_sidebar_drop_placeholder(cx))
@@ -1360,11 +1480,16 @@ impl PaneFlowApp {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_empty_sidebar_offers_open_folder_and_clone_repository_as_named_buttons() {
+    fn the_empty_sidebar_offers_a_session_a_folder_and_a_clone_as_named_buttons() {
         use crate::ui_primitives::AccessibleControlExt as _;
         use gpui::accesskit::{Action, Node, Role};
         let ui = crate::theme::active_palette();
         for (id, label, shortcut) in [
+            (
+                "sidebar-empty-new-session",
+                super::SIDEBAR_NEW_SESSION,
+                None,
+            ),
             (
                 "sidebar-empty-open-folder",
                 super::SIDEBAR_EMPTY_OPEN_FOLDER,
@@ -1460,7 +1585,7 @@ mod tests {
         let mut config = paneflow_config::schema::PaneFlowConfig::default();
         assert_eq!(
             super::sidebar_empty_state_message(&config, None),
-            "Open a folder to start a workspace"
+            "Get started"
         );
         config.spaces.push(paneflow_config::schema::SpaceConfig {
             id: space(1),

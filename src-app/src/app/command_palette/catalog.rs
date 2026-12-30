@@ -484,9 +484,10 @@ fn action_values(entries: &[(&str, &'static str)]) -> Vec<ScopeValue> {
         .collect()
 }
 
-const SETTINGS_PAGES: [(&str, SettingsSection); 12] = [
+const SETTINGS_PAGES: [(&str, SettingsSection); 13] = [
     ("General", SettingsSection::General),
     ("Notifications", SettingsSection::Notifications),
+    ("Interface", SettingsSection::Interface),
     ("Themes", SettingsSection::Appearance),
     ("Terminal", SettingsSection::Terminal),
     ("Shells", SettingsSection::Shells),
@@ -1020,9 +1021,17 @@ pub(crate) const COMMANDS: &[Command] = &[
         kind: Kind::Run(|app, _window, cx| app.mark_active_tab_unread(cx)),
     },
     Command {
-        label: "New workspace",
+        label: "New session",
+        icon: Some("icons/palette/computer-terminal-02.svg"),
+        keywords: "start shell terminal home",
+        needs: Needs::Always,
+        section: Section::Workspaces,
+        kind: Kind::Action("new_session"),
+    },
+    Command {
+        label: "Open folder…",
         icon: Some("icons/palette/folder-add.svg"),
-        keywords: "project folder open",
+        keywords: "new workspace project",
         needs: Needs::Always,
         section: Section::Workspaces,
         kind: Kind::Action("new_workspace"),
@@ -1501,19 +1510,6 @@ pub(crate) const COMMANDS: &[Command] = &[
         kind: Kind::Toggle {
             read: |app| app.cached_config.reduce_motion.unwrap_or(false),
             write: |app, next, cx| app.persist_setting(false, "reduce_motion", json!(next), cx),
-        },
-    },
-    Command {
-        label: "Comfortable density",
-        icon: Some("icons/palette/layout-grid.svg"),
-        keywords: "appearance compact panes gutter spacing cards layout",
-        needs: Needs::Always,
-        section: Section::Appearance,
-        kind: Kind::Toggle {
-            read: |app| app.cached_config.comfortable_density_enabled(),
-            write: |app, next, cx| {
-                app.persist_setting(false, "comfortable_density", json!(next), cx)
-            },
         },
     },
     Command {

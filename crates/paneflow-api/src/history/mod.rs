@@ -8,6 +8,7 @@ mod client_scripts;
 mod client_server_names;
 mod data_streams;
 mod detached_surfaces;
+mod dropped_flags;
 mod embedded_tailscale;
 mod empty_workspace;
 mod event_schemas;
@@ -17,6 +18,7 @@ mod file_viewer;
 mod files;
 mod grouped_input;
 mod groups;
+mod held_notifications;
 mod host_edits;
 mod key_actions;
 mod key_modes;
@@ -282,7 +284,7 @@ impl History {
             base: 1,
             revisions: vec![
                 Revision {
-                    added_methods: &["sandbox.trust_folder", "client.keys"],
+                    added_methods: &["client.keys"],
                     requires: uses_floating_panes,
                     ..Revision::new(FLOATING_PANES_REVISION)
                 },
@@ -347,6 +349,8 @@ impl History {
                 viewer_open::revision(),
                 pending_launches::revision(),
                 aimed_input::revision(),
+                held_notifications::revision(),
+                dropped_flags::revision(),
                 recent_commands::revision(),
             ],
         }

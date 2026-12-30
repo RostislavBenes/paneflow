@@ -1,5 +1,4 @@
 mod agent_panel;
-mod agent_sandbox;
 mod config;
 mod identity;
 mod language_servers;
@@ -12,7 +11,6 @@ mod space;
 mod terminal;
 
 pub use agent_panel::*;
-pub use agent_sandbox::*;
 pub use config::*;
 pub use identity::*;
 pub use language_servers::*;
@@ -73,8 +71,9 @@ mod tests {
             unfocused_pane_opacity: Some(0.7),
             adaptive_color_palette: Some(true),
             reduce_motion: Some(false),
-            comfortable_density: Some(true),
             interface_style: Some(InterfaceStyle::Classic),
+            sidebar_tab_style: Some(InterfaceStyle::Rounded),
+            activity_tab_style: Some(InterfaceStyle::Classic),
             glass_panes: Some(false),
             app_icon: Some(AppIcon::Dusk),
             pane_buttons: PaneButtonsConfig {
@@ -267,6 +266,7 @@ mod tests {
         let mut schema_top_level = object_keys(&schema["properties"]);
         schema_top_level.remove("$schema");
         schema_top_level.remove("$schemaVersion");
+        assert!(schema_top_level.remove("server"));
 
         assert_eq!(
             object_keys(&serialized),
@@ -500,8 +500,8 @@ mod tests {
     #[test]
     fn unfocused_pane_dim_alpha_inverts_clamps_and_disables() {
         assert!(
-            PaneFlowConfig::default().resolved_unfocused_pane_dim_alpha() == 0.0,
-            "default 1.0 opacity must paint no overlay"
+            (PaneFlowConfig::default().resolved_unfocused_pane_dim_alpha() - 0.35).abs() < 1e-6,
+            "unfocused terminals blend 35% toward the background"
         );
         let cfg = PaneFlowConfig {
             unfocused_pane_opacity: Some(1.0),
@@ -522,7 +522,7 @@ mod tests {
             unfocused_pane_opacity: Some(f32::NAN),
             ..Default::default()
         };
-        assert_eq!(cfg.resolved_unfocused_pane_dim_alpha(), 0.0);
+        assert!((cfg.resolved_unfocused_pane_dim_alpha() - 0.35).abs() < 1e-6);
     }
 
     #[test]

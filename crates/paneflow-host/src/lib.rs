@@ -15,13 +15,14 @@ pub mod bootstrap;
 pub mod client;
 pub mod client_key;
 pub mod cold_text;
+#[cfg(windows)]
+pub mod console_guard;
 pub mod control;
 pub mod data_stream;
 pub mod drawn;
 pub mod endpoint;
 pub mod env;
 pub mod far;
-mod folder_claims;
 pub mod genuine;
 pub mod helpers;
 pub mod host;
@@ -36,6 +37,7 @@ pub mod input_mode;
 mod input_parts;
 mod kept_output;
 pub mod keystroke;
+mod local_folder;
 mod long_command;
 pub use long_command::duration_text;
 pub mod machine;
@@ -45,9 +47,11 @@ mod managed_pi;
 pub mod manifest;
 pub mod owner_facts;
 pub mod owner_watch;
+#[cfg(any(target_os = "macos", test))]
+mod paced_input;
 pub mod pairing;
-pub mod pane_endpoint;
 pub mod pane_facts;
+pub mod pane_folder;
 pub mod peer;
 pub mod persistence;
 pub mod port_watch;
@@ -65,7 +69,6 @@ pub mod resume_launch;
 pub mod resume_rules;
 pub mod runtime;
 pub mod runtime_observer;
-pub mod sandbox;
 mod sealed_file;
 pub mod server;
 pub mod service;
@@ -90,7 +93,7 @@ pub use paneflow_config::schema::{HostInstanceToken, SessionGeneration, SessionI
 pub use bootstrap::{
     BootstrapError, HostLifetime, Probe, ensure_host_running, ensure_host_running_for, probe,
 };
-pub use client::{HostClient, HostClientError};
+pub use client::{HostClient, HostClientError, SessionTextReply};
 pub use host::{
     CellSize, CreateSession, HostError, RemovedAfterStop, SessionAppearance, SessionHost,
     SessionReconnection, SessionRow, SessionSummary,

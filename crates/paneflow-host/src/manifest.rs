@@ -9,6 +9,7 @@ use paneflow_config::schema::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::pane_folder::{FolderThere, PaneFolder};
 use crate::process::ProcessIdentity;
 use crate::runtime_observer::RuntimeObservation;
 
@@ -35,12 +36,6 @@ pub struct SessionLaunch {
     pub unset_env: Vec<String>,
     pub cols: u16,
     pub rows: u16,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub sandbox: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub sandbox_unix_scope: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox_folder: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drawn: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,6 +98,8 @@ pub struct SessionManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_there: Option<FolderThere>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_hook: Option<HookRecord>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub hook_revision: u64,
@@ -134,6 +131,25 @@ pub struct SessionManifest {
     pub host_build_id: String,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+impl SessionManifest {
+    pub fn folder(&self) -> PaneFolder {
+        if self.launch.host.is_some() {
+            return PaneFolder::of_another_host(self.folder_there.as_ref());
+        }
+        PaneFolder::of_this_host(self.current_cwd.as_ref().unwrap_or(&self.cwd).clone())
+    }
+
+    pub fn folder_here(&self) -> String {
+        let folder = self.folder();
+        folder.here().unwrap_or(&self.cwd).to_owned()
+    }
+
+    pub fn reported_folder(&self) -> Option<PaneFolder> {
+        let reported = self.current_cwd.is_some() || self.folder_there.is_some();
+        reported.then(|| self.folder())
+    }
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -360,39 +376,6 @@ pub fn list_manifest_paths(home: &Path) -> io::Result<Vec<PathBuf>> {
     manifest_paths_in(&paneflow_home::host_sessions_dir_in(home))
 }
 
-pub(crate) fn keep_folders_of_saved_sandboxed_panes(home: &Path) -> io::Result<()> {
-    for path in manifest_paths_in(&paneflow_home::saved_sessions_dir_in(home))? {
-        match read_manifest(&path) {
-            Ok(manifest) => keep_folder_of_a_sandboxed_pane(home, &manifest),
-            Err(error) => log::warn!(
-                "paneflow-host: skipping unreadable manifest {}: {error}",
-                path.display()
-            ),
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn keep_folder_of_a_sandboxed_pane(home: &Path, manifest: &SessionManifest) {
-    if !manifest.launch.sandbox {
-        return;
-    }
-    let kept = crate::sandbox::SandboxPlan::new(
-        home,
-        manifest.session.as_str(),
-        Path::new(&manifest.cwd),
-        [],
-    )
-    .staying_in(manifest.launch.sandbox_folder.clone())
-    .keep_admitted_folder();
-    if let Err(error) = kept {
-        log::warn!(
-            "paneflow-host: {} is not recorded as a sandboxed folder: {error}",
-            manifest.cwd
-        );
-    }
-}
-
 fn manifest_paths_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     let entries = match std::fs::read_dir(dir) {
@@ -434,9 +417,6 @@ mod tests {
                 unset_env: Vec::new(),
                 cols: 80,
                 rows: 24,
-                sandbox: false,
-                sandbox_unix_scope: false,
-                sandbox_folder: None,
                 drawn: false,
                 host: None,
                 profile: Default::default(),
@@ -450,6 +430,7 @@ mod tests {
             name: None,
             title: None,
             current_cwd: None,
+            folder_there: None,
             last_hook: None,
             hook_revision: 0,
             generation_started_at_ms: None,
@@ -672,7 +653,6 @@ mod tests {
                     path: "/work".into(),
                     source: paneflow_program_resume::CwdSource::Spawn,
                 },
-                sandbox: None,
                 facts: Default::default(),
                 user: Default::default(),
             };

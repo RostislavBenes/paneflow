@@ -85,7 +85,6 @@ libm = "0.2.16"
 regex = "1"
 open = "5"
 pulldown-cmark = { version = "0.10", default-features = false }
-ureq.workspace = true
 imara-diff = { version = "0.2", default-features = false }
 paneflow-textdiff.workspace = true
 paneflow-scroll.workspace = true
@@ -125,6 +124,7 @@ unicode-width.workspace = true
 ignore = "0.4"
 
 minisign-verify = "0.2.5"
+paneflow-http.workspace = true
 paneflow-minisign.workspace = true
 paneflow-sound.workspace = true
 
@@ -168,6 +168,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security_Cryptography_Catalog",
     "Win32_Security_Cryptography_Sip",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

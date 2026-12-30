@@ -132,13 +132,10 @@ impl Preset {
         }
     }
 
-    fn env(
-        &self,
-        config: &PaneFlowConfig,
-    ) -> Result<Option<std::collections::HashMap<String, String>>, String> {
+    fn env(&self) -> Option<std::collections::HashMap<String, String>> {
         match &self.source {
-            PresetSource::Agent(launch) => launch.launch_env(config),
-            _ => Ok(None),
+            PresetSource::Agent(launch) => launch.process_env(),
+            _ => None,
         }
     }
 
@@ -210,7 +207,7 @@ pub(crate) struct PanePaletteState {
 impl PaneFlowApp {
     pub(crate) fn launch_preset(&mut self, preset: &Preset) -> Result<PresetLaunch, String> {
         preset.ensure_launchable()?;
-        let mut env = preset.env(&self.cached_config)?;
+        let mut env = preset.env();
         if preset.opens_a_team() {
             env.get_or_insert_with(Default::default).insert(
                 crate::tmux_compat::TEAM_ENV.to_string(),
@@ -842,7 +839,7 @@ impl PaneFlowApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor(CursorStyle::PointingHand)
+                    .cursor(CursorStyle::Arrow)
                     .hover(move |style| {
                         style.bg(crate::ui_primitives::icon_button_wash(ui.text_color))
                     })
@@ -893,7 +890,7 @@ impl PaneFlowApp {
             .track_focus(&self.pane_palette_focus)
             .on_key_down(cx.listener(Self::handle_pane_palette_key_down))
             .map(|card| match frame {
-                crate::layout::CardFrame::Card => card.child(squircle_fill(
+                crate::layout::CardFrame::Floating => card.child(squircle_fill(
                     crate::app::constants::PANE_RADIUS,
                     crate::theme::active_palette().background,
                 )),
@@ -901,12 +898,6 @@ impl PaneFlowApp {
                     edges,
                     crate::theme::active_palette().background,
                 )),
-                crate::layout::CardFrame::Morph { outer, comfort } => {
-                    card.child(crate::ui_primitives::squircle::squircle_corners_fill(
-                        crate::layout::morph_corners(outer, comfort),
-                        crate::theme::active_palette().background,
-                    ))
-                }
             })
             .child(
                 div()
@@ -920,7 +911,7 @@ impl PaneFlowApp {
             )
             .when_some(
                 match frame {
-                    crate::layout::CardFrame::Card | crate::layout::CardFrame::Morph { .. } => None,
+                    crate::layout::CardFrame::Floating => None,
                     crate::layout::CardFrame::Flush(edges) => Some(edges),
                 },
                 |card, edges| card.child(crate::layout::flush_border(edges, ui.divider_color)),
@@ -1177,7 +1168,7 @@ impl PaneFlowApp {
                     .path("icons/chevron-down.svg")
                     .text_color(ui.text_muted_color),
             )
-            .cursor(CursorStyle::PointingHand)
+            .cursor(CursorStyle::Arrow)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_activate(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                 if let Some(draft) = this
@@ -1433,7 +1424,7 @@ fn palette_preset_row(
     .when(!launchable, |row| {
         row.aria_description(PRESET_NOT_INSTALLED)
     })
-    .cursor(CursorStyle::PointingHand)
+    .cursor(CursorStyle::Arrow)
     .gap(px(8.))
     .h(px(34.))
     .child(icon)
@@ -1487,7 +1478,7 @@ fn palette_branch_trigger(
     .role(Role::Button)
     .aria_label(SharedString::from(branch_trigger_label(&current)))
     .aria_expanded(open)
-    .cursor(CursorStyle::PointingHand)
+    .cursor(CursorStyle::Arrow)
     .child(
         svg()
             .size(px(11.))
@@ -1530,7 +1521,7 @@ fn palette_worktree_switch(worktree: bool, ui: crate::theme::ColorPalette) -> St
         .gap(px(6.))
         .rounded(px(6.))
         .hover(|style| style.bg(with_alpha(ui.overlay_tint_color, 0.05)))
-        .cursor(CursorStyle::PointingHand)
+        .cursor(CursorStyle::Arrow)
         .child(
             div()
                 .flex_1()
@@ -1664,7 +1655,7 @@ mod tests {
     #[test]
     fn a_refused_launch_is_a_status_that_reads_its_reason() {
         let ui = crate::theme::active_palette();
-        let reason = "invalid config key agents.hermes.sandbox: Sandbox 'paneflow' is not available on macos; the agent profile hermes does not start";
+        let reason = "Hermes is not installed - install its CLI, or hide it in Settings > Agents";
         let (role, node) = exposed(&palette_refusal(reason.to_string(), ui));
         assert_eq!(role, Role::Status);
         assert_eq!(node.label(), Some(reason));

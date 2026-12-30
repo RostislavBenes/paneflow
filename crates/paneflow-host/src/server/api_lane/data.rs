@@ -689,7 +689,6 @@ impl HostData {
         let streams = match &self.origin {
             Origin::Local | Origin::OtherAccount(_) => self.host.streaming_connections(),
             Origin::Remote(_) => self.host.network_streams(),
-            Origin::Pane(_) => return Ok(None),
         };
         super::super::streaming_slot(streams)
             .map(Some)
@@ -1918,10 +1917,16 @@ mod tests {
             .manifest
             .session;
         let slow = request(
-            [(
-                "PANEFLOW_TEST_CHILD_START_GATE".to_string(),
-                gate.display().to_string(),
-            )]
+            [
+                (
+                    "PANEFLOW_TEST_CHILD_START_GATE".to_string(),
+                    gate.display().to_string(),
+                ),
+                (
+                    "PANEFLOW_TEST_CHILD_START_UNDATED".to_string(),
+                    "1".to_string(),
+                ),
+            ]
             .into(),
         );
         let Opened::Welcome(mut control) =

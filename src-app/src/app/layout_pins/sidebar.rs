@@ -16,6 +16,38 @@ fn open_a_sidebar_wide_enough_for_every_title_action() {
 }
 
 #[gpui::test]
+fn pin_star_banner_keeps_its_squircle_in_both_styles(cx: &mut TestAppContext) {
+    use crate::ui_primitives::interface_style::set_interface_style;
+    use crate::ui_primitives::squircle::take_continuous_fills;
+    use paneflow_config::schema::InterfaceStyle::{Classic, Rounded};
+
+    if super::ran_in_its_own_home(pin_star_banner_keeps_its_squircle_in_both_styles) {
+        return;
+    }
+    let rig = super::Rig::mount_rendered(cx);
+    for style in [Classic, Rounded] {
+        rig.cx.update(|window, cx| {
+            rig.app.update(cx, |app, cx| {
+                app.cached_config.interface_style = Some(style);
+                set_interface_style(style, cx);
+                cx.notify();
+            });
+            window.refresh();
+            take_continuous_fills();
+            window.draw(cx).clear(cx);
+        });
+        let banner = rig.cx.debug_bounds("sidebar-star-field").unwrap();
+        let corners = gpui::Corners::all(crate::ui_primitives::ROW_RADIUS);
+        assert!(
+            take_continuous_fills()
+                .iter()
+                .any(|(area, radii, _)| *area == banner && *radii == corners),
+            "{style:?}"
+        );
+    }
+}
+
+#[gpui::test]
 fn pin_the_tab_rename_field_spans_its_row_and_takes_the_typed_title(cx: &mut TestAppContext) {
     if super::ran_in_its_own_home(pin_the_tab_rename_field_spans_its_row_and_takes_the_typed_title)
     {
@@ -165,12 +197,14 @@ fn pin_the_sidebar_actions_share_the_title_row_with_the_menu_and_end_at_the_side
     let space = bounds(cx, "sidebar-space-trigger");
     let customize = bounds(cx, "sidebar-customize");
     let new_workspace = bounds(cx, "sidebar-new-workspace");
+    let new_tab = bounds(cx, "sidebar-new-tab");
     for (name, control) in [
         ("activity", activity),
         ("command palette", palette),
         ("space", space),
         ("customize", customize),
-        ("new workspace", new_workspace),
+        ("open folder", new_workspace),
+        ("new tab", new_tab),
     ] {
         assert_eq!(
             control.center().y,
@@ -196,13 +230,15 @@ fn pin_the_sidebar_actions_share_the_title_row_with_the_menu_and_end_at_the_side
             activity.right(),
             palette.right(),
             space.right(),
-            customize.right()
+            customize.right(),
+            new_workspace.right()
         ],
         [
             palette.left(),
             space.left(),
             customize.left(),
-            new_workspace.left()
+            new_workspace.left(),
+            new_tab.left()
         ],
         "the header buttons touch, as their hover fills do"
     );
@@ -213,7 +249,7 @@ fn pin_the_sidebar_actions_share_the_title_row_with_the_menu_and_end_at_the_side
     );
     assert!(
         space.right() <= customize.left() && customize.right() <= new_workspace.left(),
-        "space, customize, then new workspace: {space:?} {customize:?} {new_workspace:?}"
+        "space, customize, then open folder: {space:?} {customize:?} {new_workspace:?}"
     );
     assert_eq!(
         space.size.width, customize.size.width,
@@ -221,9 +257,9 @@ fn pin_the_sidebar_actions_share_the_title_row_with_the_menu_and_end_at_the_side
     );
     let sidebar_width = cx.update(|_, cx| app.read(cx).sidebar_width());
     assert_eq!(
-        new_workspace.right(),
+        new_tab.right(),
         px(sidebar_width - crate::app::constants::SIDEBAR_TITLE_ACTIONS_INSET),
-        "new workspace ends at the sidebar's edge"
+        "new tab ends at the sidebar's edge"
     );
     for activity_open in [true, false] {
         let activity = bounds(cx, "sidebar-activity").center();
@@ -235,6 +271,25 @@ fn pin_the_sidebar_actions_share_the_title_row_with_the_menu_and_end_at_the_side
             "the activity button switches the view"
         );
     }
+    let new_session = bounds(cx, "sidebar-new-session");
+    cx.simulate_click(new_session.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    let session = cx.update(|_, cx| {
+        let app = app.read(cx);
+        let idx = app.shown_workspace_idx().expect("the session is shown");
+        assert!(app.workspaces[idx].active_tab().has_panes());
+        assert_eq!(app.workspaces[idx].tabs().len(), 1);
+        app.workspaces[idx].id
+    });
+    cx.simulate_click(new_tab.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let app = app.read(cx);
+        let ws = app.active_workspace().expect("the session is still shown");
+        assert_eq!(ws.id, session);
+        assert_eq!(ws.tabs().len(), 2);
+        assert_eq!(ws.active_tab().id, ws.tabs()[1].id);
+    });
 }
 
 #[gpui::test]
@@ -320,7 +375,11 @@ fn pin_rounded_panes_rise_into_the_title_row_beside_the_window_controls_card(
         "a Rounded pane header is compact"
     );
     let sidebar_band_center = (top + px(crate::app::constants::ROUNDED_PANE_HEADER_HEIGHT)) / 2.;
-    for selector in ["title-bar-main-menu-trigger", "sidebar-new-workspace"] {
+    for selector in [
+        "title-bar-main-menu-trigger",
+        "sidebar-new-workspace",
+        "sidebar-new-tab",
+    ] {
         let control = cx
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} is painted"));
@@ -543,25 +602,37 @@ fn pin_the_sidebar_footer_ends_on_the_panes_bottom_edge(cx: &mut TestAppContext)
         cx.debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} is painted"))
     };
-    let panes_bottom = window_bottom
-        - px(crate::app::constants::PANEL_INSET + crate::app::constants::PANE_OUTER_GUTTER);
+    let panes_bottom = window_bottom - px(crate::app::constants::PANEL_INSET);
     let filter = bounds(cx, "sidebar-filter");
-    let settings = bounds(cx, "sidebar-settings-trigger");
-    assert_eq!(
-        (filter.bottom(), settings.bottom()),
-        (panes_bottom, panes_bottom),
-        "the footer controls stop where the panes stop"
-    );
-    assert_eq!(
-        settings.size,
-        gpui::size(px(36.), filter.size.height),
-        "the Settings button is as tall as the filter, and square"
-    );
-    assert_eq!(
-        bounds(cx, "sidebar-settings-glyph").size,
-        gpui::size(px(18.), px(18.)),
-        "the Settings glyph balances the 20 px filter glyph"
-    );
+    assert!(cx.debug_bounds("sidebar-settings-trigger").is_none());
+    let session = bounds(cx, "sidebar-new-session");
+    assert_eq!(session.size, gpui::size(px(36.), px(36.)));
+    assert_eq!(session.bottom(), panes_bottom);
+    assert_eq!(filter.bottom(), panes_bottom);
+    assert!(filter.right() <= session.left());
+
+    for width in [240., 180., 179., 120.] {
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.sidebar_resize =
+                    crate::app::sidebar::SidebarResize::restored(Some(width), false);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let session = bounds(cx, "sidebar-new-session");
+        let filter = bounds(cx, "sidebar-filter");
+        assert!(filter.bottom() <= session.top() || filter.right() <= session.left());
+        let banner = bounds(cx, "sidebar-star-field");
+        assert_eq!(filter.left() + px(4.), banner.left());
+        assert_eq!(session.right() - px(4.), banner.right());
+        let link = bounds(cx, "sidebar-star-banner");
+        let dismiss = bounds(cx, "sidebar-star-dismiss");
+        assert_eq!(link.size.height, session.size.height);
+        assert_eq!(link.center().y, dismiss.center().y);
+        assert!(link.right() <= dismiss.left());
+        assert!(dismiss.right() <= px(width));
+    }
 
     let narrowest = 44.;
     cx.update(|_, cx| {
@@ -572,21 +643,117 @@ fn pin_the_sidebar_footer_ends_on_the_panes_bottom_edge(cx: &mut TestAppContext)
         });
     });
     cx.run_until_parked();
-    let narrow_settings = bounds(cx, "sidebar-settings-trigger");
+    assert!(cx.debug_bounds("sidebar-settings-trigger").is_none());
+    let narrow_session = bounds(cx, "sidebar-new-session");
+    assert!(cx.debug_bounds("sidebar-star-banner").is_none());
+    assert!(cx.debug_bounds("sidebar-star-dismiss").is_none());
     assert_eq!(
         (
-            narrow_settings.bottom(),
-            narrow_settings.center().x,
-            narrow_settings.size
+            narrow_session.bottom(),
+            narrow_session.center().x,
+            narrow_session.size
         ),
-        (panes_bottom, px(narrowest / 2.), settings.size),
-        "Settings keeps its height on the screen in a narrow sidebar"
+        (panes_bottom, px(narrowest / 2.), session.size),
+        "New session stays centered at the bottom of a narrow sidebar"
     );
-    assert_eq!(
-        bounds(cx, "sidebar-empty-open-folder").size,
-        gpui::size(px(32.), px(32.)),
-        "an empty narrow sidebar offers Open folder as a tile"
-    );
+    for selector in ["sidebar-empty-new-session", "sidebar-empty-open-folder"] {
+        assert_eq!(
+            bounds(cx, selector).size,
+            gpui::size(px(32.), px(32.)),
+            "an empty narrow sidebar offers {selector} as a tile"
+        );
+    }
+}
+
+#[gpui::test]
+fn pin_footer_controls_share_the_new_session_hover(cx: &mut TestAppContext) {
+    use crate::app::usage::model::InventoryEntry;
+    use crate::ui_primitives::interface_style::set_interface_style;
+    use crate::ui_primitives::squircle::take_continuous_fills;
+    use paneflow_agent_config::usage::accounts::{OriginKind, OriginRef, UsageAccount, UsageAgent};
+    use paneflow_agent_config::usage::status_line::StatusLineState;
+    use paneflow_config::schema::InterfaceStyle::{Classic, Rounded};
+
+    if super::ran_in_its_own_home(pin_footer_controls_share_the_new_session_hover) {
+        return;
+    }
+    let rig = super::Rig::mount_rendered(cx);
+    rig.cx.update(|_, cx| {
+        crate::ui_primitives::set_reduce_motion(true, cx);
+        rig.app.update(cx, |app, cx| {
+            let entry = InventoryEntry {
+                account: UsageAccount {
+                    agent: UsageAgent::Codex,
+                    config_dir: ".codex".into(),
+                    origins: vec![OriginRef {
+                        kind: OriginKind::Default,
+                        name: String::new(),
+                    }],
+                    label: "Default".into(),
+                    api_billing: false,
+                },
+                status_line: StatusLineState::Missing,
+            };
+            app.usage.set_snapshot_for_test(vec![entry], Vec::new());
+            cx.notify();
+        });
+    });
+    for style in [Classic, Rounded] {
+        rig.cx.update(|_, cx| {
+            rig.app.update(cx, |app, cx| {
+                app.cached_config.interface_style = Some(style);
+                set_interface_style(style, cx);
+                cx.notify();
+            });
+        });
+        rig.cx.run_until_parked();
+        for id in [
+            "sidebar-new-session",
+            "sidebar-usage-capsule",
+            "sidebar-filter",
+        ] {
+            let button = rig
+                .cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(button.size.height, px(36.));
+            if id != "sidebar-filter" {
+                assert_eq!(button.size.width, px(36.));
+            }
+            for hover in [true, false] {
+                let position = if hover {
+                    button.center()
+                } else {
+                    point(px(0.), px(0.))
+                };
+                rig.cx
+                    .simulate_mouse_move(position, None, gpui::Modifiers::none());
+                rig.cx.run_until_parked();
+                rig.cx.update(|window, cx| {
+                    window.refresh();
+                    take_continuous_fills();
+                    window.draw(cx).clear(cx);
+                });
+                let fills = take_continuous_fills();
+                let painted = fills.iter().find(|(area, radii, _)| {
+                    area.center() == button.center()
+                        && area.size == gpui::size(button.size.width - px(8.), px(28.))
+                        && *radii == gpui::Corners::all(px(8.))
+                });
+                assert_eq!(painted.is_some(), hover, "{style:?} {id}");
+                if let Some((area, _, _)) = painted {
+                    let banner = rig.cx.debug_bounds("sidebar-star-field").unwrap();
+                    match id {
+                        "sidebar-filter" => assert_eq!(area.left(), banner.left(), "{style:?}"),
+                        "sidebar-new-session" => {
+                            assert_eq!(area.right(), banner.right(), "{style:?}")
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[gpui::test]
@@ -807,10 +974,11 @@ fn workspace_git_counts_make_room_for_actions_on_hover(cx: &mut TestAppContext) 
         "the counts use the action slot at rest"
     );
     assert_eq!(hovered.size, resting.size);
-    assert!(
-        hovered.right() < chevron.left() && chevron.right() < add_tab.left(),
-        "the counts clear the buttons"
+    assert_eq!(
+        chevron.left() - hovered.right(),
+        px(crate::app::sidebar::SIDEBAR_TITLE_ROW_GAP)
     );
+    assert!(chevron.right() < add_tab.left());
 
     cx.simulate_mouse_move(point(px(0.), px(0.)), None, gpui::Modifiers::none());
     cx.run_until_parked();
@@ -978,7 +1146,6 @@ fn pin_classic_tabs_are_compact_and_nest_their_card_badge(cx: &mut TestAppContex
         app.update(cx, |app, cx| {
             let classic = paneflow_config::schema::InterfaceStyle::Classic;
             app.cached_config.interface_style = Some(classic);
-            app.cached_config.comfortable_density = Some(true);
             crate::ui_primitives::interface_style::set_interface_style(classic, cx);
             let ws_id = next_workspace_id_in(None);
             let terminal = cx.new(|cx| TerminalView::new(ws_id, cx));
@@ -993,8 +1160,8 @@ fn pin_classic_tabs_are_compact_and_nest_their_card_badge(cx: &mut TestAppContex
         let pane = &app.active_workspace().unwrap().active_tab().shown_panes()[0];
         assert_eq!(
             pane.read(cx).card_frame(),
-            crate::layout::CardFrame::Card,
-            "a comfortable Classic pane draws a standalone card"
+            crate::layout::CardFrame::Flush(crate::layout::grid_edges(true)),
+            "a lone Classic pane fills the grid"
         );
     });
     let header = cx
@@ -1160,7 +1327,7 @@ fn pin_a_hidden_sidebar_takes_the_app_icon_with_it_and_leaves_the_menu(cx: &mut 
 #[gpui::test]
 fn pin_the_main_menu_takes_the_header_buttons_a_small_sidebar_cannot_show(cx: &mut TestAppContext) {
     use crate::app::sidebar::SidebarHeaderAction::{
-        Activity, CommandPalette, Customize, NewWorkspace,
+        Activity, CommandPalette, Customize, NewTab, NewWorkspace,
     };
     if super::ran_in_its_own_home(
         pin_the_main_menu_takes_the_header_buttons_a_small_sidebar_cannot_show,
@@ -1202,7 +1369,7 @@ fn pin_the_main_menu_takes_the_header_buttons_a_small_sidebar_cannot_show(cx: &m
     cx.run_until_parked();
     assert_eq!(
         moved(cx),
-        [Activity, CommandPalette, Customize, NewWorkspace]
+        [Activity, CommandPalette, Customize, NewWorkspace, NewTab]
     );
 
     pick("alt-t", cx);
@@ -1346,6 +1513,19 @@ fn pin_dock_tabs_wear_their_surface_badge(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(kinds, ["changes", "file", "files"]);
+    let panel = cx.debug_bounds("diff-dock-panel").unwrap();
+    let viewport = cx.debug_bounds("dock-viewport").unwrap();
+    assert_eq!(viewport.right(), panel.right());
+    assert_eq!(
+        viewport.left(),
+        panel.left() + crate::app::constants::DIFF_DOCK_CONTENT_INSET
+    );
+    let options = cx.debug_bounds("diff-dock-options").unwrap().center();
+    for open in [true, false] {
+        cx.simulate_click(options, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("diff-options-whitespace").is_some(), open);
+    }
     let bounds = |cx: &mut VisualTestContext, selector: String| {
         cx.debug_bounds(Box::leak(selector.into_boxed_str()))
     };
@@ -1450,7 +1630,6 @@ fn pin_dock_tabs_wear_their_surface_badge(cx: &mut TestAppContext) {
             );
             let centers: Vec<_> = [
                 "diff-dock-tab-new",
-                "diff-dock-agent-sessions",
                 "diff-dock-maximize",
                 "toggle-diff-dock",
             ]
@@ -1464,7 +1643,7 @@ fn pin_dock_tabs_wear_their_surface_badge(cx: &mut TestAppContext) {
             .collect();
             let steps: Vec<_> = centers.windows(2).map(|pair| pair[1] - pair[0]).collect();
             assert_eq!(
-                steps, [steps[0]; 3],
+                steps, [steps[0]; 2],
                 "the dock actions keep their rhythm up to the dock toggle: {centers:?}"
             );
             cx.update(|_, cx| {
@@ -1511,11 +1690,7 @@ fn pin_dock_tabs_wear_their_surface_badge(cx: &mut TestAppContext) {
                 }
             }
         }
-        for selector in [
-            "diff-dock-tab-new",
-            "diff-dock-agent-sessions",
-            "diff-dock-maximize",
-        ] {
+        for selector in ["diff-dock-tab-new", "diff-dock-maximize"] {
             let button = cx
                 .debug_bounds(selector)
                 .unwrap_or_else(|| panic!("{style:?}: {selector} is painted"));
@@ -1706,4 +1881,149 @@ fn paneflow_that_says(word: &str, folder: &std::path::Path) -> std::path::PathBu
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     program
+}
+
+#[gpui::test]
+fn toast_surface_follows_interface_style_and_glass(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(toast_surface_follows_interface_style_and_glass) {
+        return;
+    }
+    use paneflow_config::schema::InterfaceStyle::{Classic, Rounded};
+    let mut rig = super::Rig::mount_rendered(cx);
+    let message = "Could not open this workspace.\nCheck the folder and try again.";
+    rig.act(|app, _, cx| {
+        crate::ui_primitives::set_reduce_motion(true, cx);
+        let mut toast = crate::app::notifications::Toast::standing(message.into());
+        toast.actions.push(crate::ToastAction::RetryUpdate);
+        app.toast = Some(toast);
+        cx.notify();
+    });
+    for (style, glass) in [
+        (Rounded, false),
+        (Rounded, true),
+        (Classic, true),
+        (Classic, false),
+    ] {
+        rig.act(|app, _, cx| {
+            app.cached_config.interface_style = Some(style);
+            app.cached_config.glass_panes = Some(glass);
+            crate::ui_primitives::interface_style::set_interface_style(style, cx);
+            cx.notify();
+        });
+        let frame = rig.cx.debug_bounds("toast-frame").expect("visible toast");
+        let text = rig.cx.debug_bounds(message).expect("visible message");
+        assert!(text.size.height > px(30.));
+        let height = frame.size.height.as_f32();
+        let radius = match style {
+            Rounded => height / 2.,
+            Classic => 12.,
+        };
+        let glow = gpui::linear_gradient(
+            180.,
+            gpui::linear_color_stop(gpui::white().opacity(0.045), 0.),
+            gpui::linear_color_stop(
+                gpui::white().opacity(0.0279),
+                (2. / height * 100_000.).round() / 100_000.,
+            ),
+        );
+        rig.cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            let bounds = frame.scale(scale);
+            let quads = window.painted_quads();
+            let mut layers = quads.iter().filter(|q| q.bounds == bounds);
+            assert!(
+                layers
+                    .clone()
+                    .any(|q| q.corner_radii.top_left.0 == radius * scale
+                        && q.content_mask.bounds.contains(&bounds.origin)),
+                "{style:?} toast radius {radius}"
+            );
+            assert_eq!(layers.any(|q| q.background == glow), glass, "{style:?}");
+        });
+    }
+}
+
+#[gpui::test]
+fn long_toast_text_clears_the_rounded_ends(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(long_toast_text_clears_the_rounded_ends) {
+        return;
+    }
+    let mut rig = super::Rig::mount_rendered(cx);
+    let message =
+        "One line\nTwo lines\nThree lines\nFour lines\nFive lines\nSix lines\nSeven lines";
+    rig.act(|app, _, cx| {
+        let style = paneflow_config::schema::InterfaceStyle::Rounded;
+        app.cached_config.interface_style = Some(style);
+        crate::ui_primitives::interface_style::set_interface_style(style, cx);
+        app.toast = Some(crate::app::notifications::Toast::standing(message.into()));
+        cx.notify();
+    });
+    let frame = rig.cx.debug_bounds("toast-frame").unwrap();
+    let text = rig.cx.debug_bounds(message).unwrap();
+    let radius = frame.size.height.as_f32() / 2.;
+    let half_text = text.size.height.as_f32() / 2.;
+    let inset = px(radius - (radius * radius - half_text * half_text).sqrt());
+    assert!(text.left() >= frame.left() + inset);
+    assert!(text.right() <= frame.right() - inset);
+}
+
+#[gpui::test]
+fn dock_glass(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(dock_glass) {
+        return;
+    }
+    forget_the_previous_pin();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        cx.set_global(DisplayOnlyTerminals);
+        cx.set_global(FakeHost::default());
+    });
+    let (app, cx) = cx.add_window_view(|_, cx| PaneFlowApp::start(Startup::Conformance, cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            let rounded = paneflow_config::schema::InterfaceStyle::Rounded;
+            app.cached_config.interface_style = Some(rounded);
+            crate::ui_primitives::interface_style::set_interface_style(rounded, cx);
+            let ws_id = next_workspace_id_in(None);
+            let terminal = cx.new(|cx| TerminalView::new(ws_id, cx));
+            let pane = app.create_pane(terminal, ws_id, cx);
+            let idx = app.add_workspace_in(Workspace::with_id(ws_id, "alpha", pane), None, cx);
+            app.select_workspace_through_model(idx, cx);
+            crate::ui_primitives::set_reduce_motion(true, cx);
+            app.cached_config.glass_panes = Some(true);
+            app.toggle_diff_dock(cx);
+        });
+    });
+    cx.run_until_parked();
+    let dock = cx.debug_bounds("diff-dock-panel").unwrap();
+    let glow = gpui::linear_gradient(
+        180.,
+        gpui::linear_color_stop(gpui::white().opacity(0.045), 0.),
+        gpui::linear_color_stop(
+            gpui::white().opacity(0.0279),
+            (2. / dock.size.height.as_f32() * 100_000.).round() / 100_000.,
+        ),
+    );
+    let painted = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let bounds = dock.scale(window.scale_factor());
+            window
+                .painted_quads()
+                .iter()
+                .any(|q| q.bounds == bounds && q.background == glow)
+        })
+    };
+    assert!(painted(cx));
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.cached_config.glass_panes = Some(false);
+            cx.notify();
+        })
+    });
+    assert!(!painted(cx));
 }

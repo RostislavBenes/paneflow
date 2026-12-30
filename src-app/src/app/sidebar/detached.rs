@@ -425,6 +425,7 @@ impl PaneFlowApp {
                     cx.notify();
                 }
             }));
+        let tab_style = self.cached_config.sidebar_tab_style;
         let shape = SelectionShape::default();
         let (_, hovered) = sidebar_row_fills(false);
         let row = sidebar_row_skin(shell, group, shape, None, None)
@@ -458,13 +459,10 @@ impl PaneFlowApp {
                         ui,
                         close,
                     );
+                    let title = sidebar_tab_title(title, None, logo.is_some());
                     sidebar_title_row(
                         content_width,
-                        div().children(logo).child(sidebar_title_with_trailing(
-                            title,
-                            None::<AnyElement>,
-                            0.,
-                        )),
+                        div().children(logo).child(title),
                         div()
                             .flex_none()
                             .flex()
@@ -477,7 +475,11 @@ impl PaneFlowApp {
                 let hovered = hovered.filter(|_| reveal > 0.);
                 row.extend(
                     hovered
-                        .map(|fill| sidebar_row_hover_fill(shape, fill, reveal))
+                        .map(|fill| {
+                            with_tab_style(tab_style, || {
+                                sidebar_row_hover_fill(shape, fill, reveal)
+                            })
+                        })
                         .into_iter()
                         .chain([content.into_any_element()]),
                 );

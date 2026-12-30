@@ -65,6 +65,21 @@ impl PaneFlowApp {
         }
     }
 
+    fn new_surface_place(
+        &self,
+        pane: &Entity<PaneGroup>,
+        ws_id: u64,
+        cx: &Context<Self>,
+    ) -> (
+        Option<std::path::PathBuf>,
+        Option<paneflow_config::schema::SessionId>,
+    ) {
+        match crate::app::layout_bridge::shown_from_another_host(pane, cx) {
+            Some(session) => (dirs::home_dir(), Some(session)),
+            None => (self.new_surface_cwd(pane, ws_id, cx), None),
+        }
+    }
+
     pub(crate) fn new_surface_cwd(
         &self,
         pane: &Entity<PaneGroup>,
@@ -159,15 +174,24 @@ impl PaneFlowApp {
                     );
                     return;
                 }
-                let cwd = self.new_surface_cwd(&pane, ws_id, cx);
+                let (cwd, beside) = self.new_surface_place(&pane, ws_id, cx);
+                let folder = cwd.clone().filter(|_| beside.is_none());
                 let added = self.add_surface_through_model(
                     &pane,
+                    folder,
                     None,
                     Box::new(move |_, ws_id, cx| {
-                        crate::app::layout_bridge::subscribed_terminal(
-                            cx.new(|cx| TerminalView::with_cwd(ws_id, cwd, None, cx)),
-                            cx,
-                        )
+                        let start = crate::terminal::view::SurfaceStart {
+                            beside,
+                            ..Default::default()
+                        };
+                        let profile = paneflow_config::schema::TerminalSurfaceProfile::Normal;
+                        let view = cx.new(|cx| {
+                            TerminalView::with_cwd_env_and_profile(
+                                ws_id, cwd, None, start, profile, cx,
+                            )
+                        });
+                        crate::app::layout_bridge::subscribed_terminal(view, cx)
                     }),
                     cx,
                 );
@@ -225,14 +249,17 @@ impl PaneFlowApp {
                         return;
                     }
                 };
-                let cwd = self.new_surface_cwd(&pane, ws_id, cx);
+                let (cwd, beside) = self.new_surface_place(&pane, ws_id, cx);
+                let folder = cwd.clone().filter(|_| beside.is_none());
                 let added = self.add_surface_through_model(
                     &pane,
+                    folder,
                     shell.clone(),
                     Box::new(move |_, ws_id, cx| {
                         let start = crate::terminal::view::SurfaceStart {
                             env,
                             shell,
+                            beside,
                             ..Default::default()
                         };
                         let view = cx.new(|cx| {
@@ -256,96 +283,12 @@ impl PaneFlowApp {
                     terminal.update(cx, |view, _cx| view.declare_agent_from_command(command));
                 }
             }
-            PaneEvent::ToggleAgentSessions => {
-                if self.agent_sessions.sessions_sidebar_open {
-                    self.close_sessions_sidebar(cx);
-                    return;
-                }
-                self.open_sessions_sidebar_for_pane(&pane, None, cx);
-            }
             PaneEvent::OpenPaneMenu { position } => {
                 self.dismiss_transient_surfaces();
                 self.pane_menu_open = Some(crate::PaneContextMenu {
                     pane: pane.downgrade(),
                     position: *position,
                 });
-                cx.notify();
-            }
-            PaneEvent::DropSessionSplit {
-                edge,
-                agent,
-                session_id,
-                cwd,
-            } => {
-                let edge = *edge;
-                let agent = *agent;
-                let session_id = session_id.clone();
-                let cwd = cwd.clone();
-                let target = pane.clone();
-
-                let Some((ws_idx, tab_idx)) =
-                    self.workspaces.iter().enumerate().find_map(|(idx, ws)| {
-                        ws.tab_index_containing_pane(&target).map(|t| (idx, t))
-                    })
-                else {
-                    return;
-                };
-
-                if edge.is_some()
-                    && self.workspaces[ws_idx]
-                        .tabs()
-                        .get(tab_idx)
-                        .is_some_and(|tab| tab.is_zoomed())
-                {
-                    self.show_toast("Unzoom before splitting panes", cx);
-                    return;
-                }
-                if edge.is_some()
-                    && !self.workspaces[ws_idx]
-                        .tabs()
-                        .get(tab_idx)
-                        .is_some_and(|tab| tab.can_add_pane())
-                {
-                    return;
-                }
-
-                let ws_id = self.workspaces[ws_idx].id;
-                let cwd_path = (!cwd.is_empty()).then(|| std::path::PathBuf::from(&cwd));
-                let term = cx.new(|cx| {
-                    TerminalView::with_cwd_and_profile(
-                        ws_id,
-                        cwd_path,
-                        None,
-                        TerminalSurfaceProfile::Agent,
-                        cx,
-                    )
-                });
-                if let Some(resume) = crate::app::sessions_sidebar::resume_command(
-                    agent,
-                    &session_id,
-                    &self.cached_config,
-                ) {
-                    term.read(cx).send_command(&resume);
-                    term.update(cx, |view, _cx| {
-                        view.declare_launched_agent(agent.terminal_agent())
-                    });
-                }
-
-                match edge {
-                    Some(edge) => {
-                        let new_pane = self.create_pane(term, ws_id, cx);
-                        if !self.split_with_pane_through_model(&target, edge, &new_pane, cx) {
-                            return;
-                        }
-                    }
-                    None => {
-                        let new_pane = self.create_pane(term, ws_id, cx);
-                        if !self.open_pane_in_new_workspace_tab(ws_idx, new_pane.clone(), cx) {
-                            return;
-                        }
-                        self.pending_pane_focus = Some(new_pane);
-                    }
-                }
                 cx.notify();
             }
             PaneEvent::Split(direction) => {
@@ -496,8 +439,14 @@ impl PaneFlowApp {
             terminal::TerminalEvent::TreeFileDropped { path, root, window } => {
                 self.tree_file_dropped(terminal, path.clone(), root.clone(), *window, cx);
             }
-            terminal::TerminalEvent::ProgramNotification { title, body } => {
-                self.show_terminal_notification(&terminal, title, body, cx);
+            terminal::TerminalEvent::ProgramNotification {
+                title,
+                body,
+                receipt,
+            } => {
+                terminal::ShownReceipt::show(receipt.as_ref(), || {
+                    self.show_terminal_notification(&terminal, title, body, cx);
+                });
             }
             terminal::TerminalEvent::BellRang => {
                 self.ring_terminal_bell(terminal.read(cx).surface_id(), cx);

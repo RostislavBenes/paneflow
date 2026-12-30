@@ -44,7 +44,6 @@ pub(crate) fn title_bar_content_top(rem_size: Pixels) -> Pixels {
     crate::ui_primitives::interface_style::pick(height - px(ROUNDED_PANE_TOP), height)
 }
 pub(crate) const SETTINGS_CARD_RADIUS: Pixels = px(20.);
-pub(crate) const TOAST_RADIUS: Pixels = px(20.);
 pub(crate) const DIFF_DOCK_CONTENT_INSET: Pixels = px(8.);
 pub(crate) const PANE_CONTENT_INSET_X: f32 = 10.;
 pub(crate) const PANE_CONTENT_INSET_Y: f32 = 6.;
@@ -226,32 +225,6 @@ pub(crate) fn filter_match_color() -> Hsla {
         0x0550ae
     } else {
         0x5aa6ff
-    })
-    .into()
-}
-
-const STAR_BANNER_BLUE: u32 = 0x1a6ff6;
-
-pub(crate) fn star_banner_wash() -> gpui::Background {
-    let (lead, tail) = if crate::theme::active_palette().background.l > 0.5 {
-        (0.16, 0.04)
-    } else {
-        (0.30, 0.07)
-    };
-    let blue: Hsla = gpui::rgb(STAR_BANNER_BLUE).into();
-    gpui::linear_gradient(
-        90.,
-        gpui::linear_color_stop(blue.opacity(lead), 0.),
-        gpui::linear_color_stop(blue.opacity(tail), 1.),
-    )
-    .color_space(gpui::ColorSpace::Oklab)
-}
-
-pub(crate) fn star_banner_glyph_color() -> Hsla {
-    gpui::rgb(if crate::theme::active_palette().background.l > 0.5 {
-        STAR_BANNER_BLUE
-    } else {
-        0x8fb8ff
     })
     .into()
 }

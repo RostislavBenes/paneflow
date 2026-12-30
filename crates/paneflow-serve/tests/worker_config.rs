@@ -303,6 +303,87 @@ fn a_save_reloads_a_broken_edit_keeps_the_previous_configuration_and_a_delete_cl
 }
 
 #[test]
+fn an_init_lua_missing_for_a_moment_stays_loaded_unless_a_reload_is_asked() {
+    let home = tempfile::tempdir().unwrap();
+    write_init(
+        home.path(),
+        "paneflow.host{ label = 'lab', endpoints = { 'ws://127.0.0.1:9' } }",
+    );
+    let worker = support::open(home.path()).unwrap();
+    loaded(home.path());
+    let hosts = || {
+        let listed = call(home.path(), "hosts.list", json!({})).unwrap();
+        listed["hosts"].as_array().unwrap().len()
+    };
+    assert_eq!(hosts(), 1);
+    let init = paneflow_home::init_lua_path_in(home.path());
+    let aside = home.path().join("aside");
+    for _ in 0..3 {
+        std::fs::rename(&init, &aside).unwrap();
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(hosts(), 1);
+        }
+        std::fs::rename(&aside, &init).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    let events = reloaded_events(home.path());
+    assert!(
+        events.iter().all(|event| event["data"]["found"] == true),
+        "{events:?}"
+    );
+    std::fs::rename(&init, &aside).unwrap();
+    let asked = call(home.path(), "config.reload", json!({})).unwrap();
+    assert_eq!(asked["found"], false, "{asked}");
+    assert_eq!(hosts(), 0);
+    worker.stop();
+}
+
+fn declares_nothing_soon(home: &Path) {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let listed = call(home, "hosts.list", json!({})).unwrap();
+        if listed["hosts"] == json!([]) {
+            return;
+        }
+        assert!(Instant::now() < end, "still declared: {listed}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn an_init_lua_emptied_then_deleted_declares_nothing_any_more() {
+    let home = tempfile::tempdir().unwrap();
+    let init = paneflow_home::init_lua_path_in(home.path());
+    let declared = "paneflow.host{ label = 'lab', endpoints = { 'ws://127.0.0.1:9' } }";
+    write_init(home.path(), declared);
+    let worker = support::open(home.path()).unwrap();
+    loaded(home.path());
+    std::fs::write(&init, "").unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::remove_file(&init).unwrap();
+    declares_nothing_soon(home.path());
+    worker.stop();
+}
+
+#[test]
+fn an_init_lua_empty_at_a_start_then_deleted_declares_nothing_any_more() {
+    let home = tempfile::tempdir().unwrap();
+    let init = paneflow_home::init_lua_path_in(home.path());
+    let declared = "paneflow.host{ label = 'lab', endpoints = { 'ws://127.0.0.1:9' } }";
+    write_init(home.path(), declared);
+    let worker = support::open(home.path()).unwrap();
+    loaded(home.path());
+    worker.stop();
+    std::fs::write(&init, "").unwrap();
+    let worker = support::open(home.path()).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::remove_file(&init).unwrap();
+    declares_nothing_soon(home.path());
+    worker.stop();
+}
+
+#[test]
 fn config_reload_forces_a_load_and_a_required_file_is_watched() {
     let home = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(home.path().join("lua")).unwrap();

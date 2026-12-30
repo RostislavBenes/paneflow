@@ -29,7 +29,7 @@ use crate::protocol::ClientHello;
 
 const SECOND_LOOK_DELAY: Duration = Duration::from_millis(50);
 const NETWORK_CLIENT: &str = "paneflow-network";
-const WHO_MAY_USE_THE_LISTENER: &str = "any program of this computer may use this listener, and on Linux and macOS a sandboxed pane is not reliably kept out of it";
+const WHO_MAY_USE_THE_LISTENER: &str = "any program of this computer may use this listener";
 const UNIDENTIFIED_PROGRAM: &str = "the server cannot tell which program of this computer opened this network connection, and its log says why; use the paneflow command or the local endpoint";
 const UNDECIDED_PROGRAM: &str = "the server cannot tell yet whether the program that opened this network connection belongs to a pane that is still starting; connect again in a moment";
 const OWN_TAILNET_PROGRAM: &str = "the tailnet address serves other devices, not the programs of this computer; use the paneflow command or the local endpoint";
@@ -685,6 +685,46 @@ mod tests {
     use crate::server::{METHOD_WHOAMI, tests::test_endpoint};
 
     const WAIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn the_public_schema_offers_every_setting_the_server_reads() {
+        fn offered(schema: &serde_json::Value) -> Option<serde_json::Value> {
+            let properties = schema["properties"].as_object()?;
+            assert_eq!(schema["additionalProperties"], false);
+            Some(
+                properties
+                    .iter()
+                    .map(|(name, value)| {
+                        let inner = offered(value).unwrap_or(serde_json::Value::Null);
+                        (name.clone(), inner)
+                    })
+                    .collect(),
+            )
+        }
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../schemas/paneflow.schema.json")).unwrap();
+        let Server {
+            listen: _,
+            allow_anonymous: _,
+            allowed_origins: _,
+            tailnet: Tailnet {
+                enabled: _,
+                port: _,
+            },
+            pairing: Pairing {
+                listen: _,
+                relay: _,
+            },
+        } = Server::default();
+        assert_eq!(
+            offered(&schema["properties"]["server"]),
+            Some(json!({
+                "listen": null, "allow_anonymous": null, "allowed_origins": null,
+                "tailnet": {"enabled": null, "port": null},
+                "pairing": {"listen": null, "relay": null},
+            }))
+        );
+    }
 
     #[test]
     fn a_server_that_keeps_administrator_rights_refuses_every_network_address() {
@@ -1393,7 +1433,10 @@ mod tests {
             let ticket = Ticket::decode(answer["payload"]["ticket"].as_str().unwrap()).unwrap();
             DataStream::hello(endpoint(), TERMINAL_SUBPROTOCOL, ticket, patience)
         };
-        let slow = request(json!({"PANEFLOW_TEST_CHILD_START_GATE": gate}));
+        let slow = request(json!({
+            "PANEFLOW_TEST_CHILD_START_GATE": gate,
+            "PANEFLOW_TEST_CHILD_START_UNDATED": "1",
+        }));
         thread::scope(|scope| {
             let starting = scope.spawn(|| machine.host.create(slow));
             let deadline = Instant::now() + patience;

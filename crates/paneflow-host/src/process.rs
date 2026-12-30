@@ -5,13 +5,13 @@ use paneflow_peer::ParentLink;
 pub use paneflow_peer::WindowsProcessEntry;
 use serde::{Deserialize, Serialize};
 use std::io;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::time::Duration;
 use std::time::Instant;
 
 const DISCOVERY_PASSES: usize = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProcessIdentity {
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -603,15 +603,31 @@ fn windows_wait_timeout_ms(remaining: Duration) -> Option<u32> {
 }
 
 #[cfg(windows)]
-struct WindowsTerminationHandle {
+pub(crate) struct WindowsTerminationHandle {
     identity: ProcessIdentity,
     handle: std::os::windows::io::OwnedHandle,
     seen_ended_at: Option<Instant>,
 }
 
 #[cfg(windows)]
+impl std::os::windows::io::AsHandle for WindowsTerminationHandle {
+    fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        self.handle.as_handle()
+    }
+}
+
+#[cfg(windows)]
 impl WindowsTerminationHandle {
-    fn open(identity: ProcessIdentity) -> io::Result<Self> {
+    pub(crate) fn end(&self) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::STATUS_CONTROL_C_EXIT;
+        use windows_sys::Win32::System::Threading::TerminateProcess;
+        if unsafe { TerminateProcess(self.raw(), STATUS_CONTROL_C_EXIT.cast_unsigned()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open(identity: ProcessIdentity) -> io::Result<Self> {
         use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
@@ -682,7 +698,7 @@ impl WindowsTerminationHandle {
         }
     }
 
-    fn exited(&self) -> bool {
+    pub(crate) fn exited(&self) -> bool {
         (unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.raw(), 0) })
             == windows_sys::Win32::Foundation::WAIT_OBJECT_0
     }
@@ -895,8 +911,24 @@ pub fn terminate_windows_process_tree(
 }
 
 #[cfg(target_os = "linux")]
+const PROGRAM_CHANGE_PATIENCE: Duration = Duration::from_millis(100);
+
+#[cfg(target_os = "linux")]
+fn command_line(pid: u32) -> Option<Vec<u8>> {
+    let read = || std::fs::read(format!("/proc/{pid}/cmdline")).ok();
+    let runs_a_program = || std::fs::read_link(format!("/proc/{pid}/exe")).is_ok();
+    let mut bytes = read()?;
+    let give_up = Instant::now() + PROGRAM_CHANGE_PATIENCE;
+    while bytes.is_empty() && runs_a_program() && Instant::now() < give_up {
+        std::thread::sleep(Duration::from_millis(1));
+        bytes = read()?;
+    }
+    Some(bytes)
+}
+
+#[cfg(target_os = "linux")]
 pub fn process_argv(pid: u32) -> Option<Vec<String>> {
-    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let bytes = command_line(pid)?;
     let argv = bytes
         .split(|byte| *byte == 0)
         .filter(|part| !part.is_empty())
@@ -1266,26 +1298,37 @@ pub(crate) mod tests {
         owner.signal(true);
         #[cfg(windows)]
         owner.terminate(Instant::now() + WINDOWS_PROCESS_TREE_TERMINATION_BUDGET);
-        let lives = spared.map(|process| process.is_provably_live());
-        for child in [
-            &mut shell,
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let stopped = loop {
+            let ended = program.try_wait().unwrap();
+            if ended.is_some() || Instant::now() >= deadline {
+                break ended.is_some_and(|status| !status.success());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let ended_by_themselves = [
             &mut older_than_the_shell,
             &mut older_than_the_program,
             &mut of_unknown_age,
-        ] {
+        ]
+        .map(|child| {
+            drop(child.stdin.take());
+            child.wait().unwrap().success()
+        });
+        for child in [&mut shell, &mut program] {
             let _ = child.kill();
             child.wait().unwrap();
         }
-        let stopped = !started.is_provably_live();
-        let _ = program.kill();
-        program.wait().unwrap();
 
         assert_eq!(
             (tracked, unresolved),
             (1, 1),
             "only the shell's program counts"
         );
-        assert_eq!(lives, [true; 3], "the stop never reaches a foreign process");
+        assert_eq!(
+            ended_by_themselves, [true; 3],
+            "the stop never reaches a foreign process"
+        );
         assert!(stopped, "the stop reaches the shell's program");
     }
 
@@ -1651,6 +1694,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_process_that_ended_is_gone_before_its_parent_collects_it() {
+        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let ended = ProcessIdentity::capture(child.id());
+        assert_eq!(ended.verify(), ProcessVerdict::Live);
+        child.kill().unwrap();
+        let give_up = Instant::now() + std::time::Duration::from_secs(60);
+        while ended.verify() != ProcessVerdict::Gone && Instant::now() < give_up {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let verdict = ended.verify();
+        child.wait().unwrap();
+        assert_eq!(verdict, ProcessVerdict::Gone);
+    }
+
+    #[test]
     fn a_process_that_ends_between_two_reads_of_its_state_is_gone() {
         let ending = ProcessIdentity {
             pid: 4_242,
@@ -1727,6 +1789,30 @@ pub(crate) mod tests {
         assert_eq!(parse_procargs2(&[]), None);
         assert_eq!(parse_procargs2(&[1, 0, 0]), None);
         assert_eq!(parse_procargs2(&0i32.to_ne_bytes()), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_that_just_replaced_another_already_gives_its_arguments() {
+        const ARGUMENTS: usize = 100_000;
+        for _ in 0..200 {
+            let mut program = std::process::Command::new("/bin/sh")
+                .args(["-c", "read go", "sh"])
+                .args(std::iter::repeat_n("a", ARGUMENTS))
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let started = loop {
+                match process_argv(program.id()) {
+                    Some(argv) if argv[0] != "/bin/sh" => {}
+                    argv => break argv,
+                }
+            };
+            drop(program.stdin.take());
+            program.wait().unwrap();
+            let argv = started.expect("a running program has arguments");
+            assert_eq!(argv.len(), ARGUMENTS + 4);
+        }
     }
 
     #[test]

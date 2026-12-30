@@ -4,27 +4,22 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::{Duration, SystemTime};
 
-use paneflow_home::FolderIdentity;
+use paneflow_home::{FolderIdentity, held::KnownFiles};
 
-use crate::beside::CheckedOut;
 use crate::command::{ANSWER_IN_ENGLISH, GitProfile, REACH_DEEP_FOLDERS, git};
-use crate::confinement::{links_that_lead_out, refuse_a_way_out};
-use crate::deletion::NotRemoved;
-use crate::hardening::{
-    FilteredFiles, give_the_sparse_checkout_of, refuse_files_of_withheld_filters,
-};
-use crate::pointers::{self, place_named_in, without_line_end};
-use crate::private_config::printed;
+use crate::deletion::{self, GitDirectory, Kept, NotRemoved, SetAside, is_about_unsaved_work};
+use crate::pointers::{self, without_line_end};
+use crate::reference_tables::ReferenceTables;
 use crate::saved_files::{Files, Seed, hides_files_from_status, index_records, parse_listing};
 use crate::snapshot::{IndexSnapshot, names_a_place_outside, private_scratch_folder};
 use crate::unsaved::{Removed, refuse_what_no_snapshot_saves};
-use crate::work_tree::{self, WorkTreeHold};
 use crate::worktree_content::path_from_bytes;
 
 pub(crate) const GIT_DEADLINE: Duration = crate::command::time_allowed(Duration::from_secs(10));
 pub(crate) const ADD_DEADLINE: Duration = crate::command::time_allowed(Duration::from_secs(120));
 pub(crate) const STDOUT_CAP: u64 = 256 * 1024;
 const LISTING_STDOUT_CAP: u64 = 512 * 1024 * 1024;
+const COMMITS_TO_NAME: usize = 3;
 const REMOVE_ATTEMPTS: usize = 6;
 const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(250);
 
@@ -166,7 +161,7 @@ fn repo_name(repo_root: &Path) -> String {
 }
 
 fn repo_identity_key(repo_root: &Path) -> String {
-    pointers::canonical(repo_root)
+    std::fs::canonicalize(repo_root)
         .map(without_verbatim_prefix)
         .unwrap_or_else(|_| repo_root.to_path_buf())
         .to_string_lossy()
@@ -203,7 +198,7 @@ fn in_paneflow_path_form(repo_root: &Path, path: PathBuf) -> PathBuf {
         if let Ok(rest) = path.strip_prefix(&root) {
             return root.join(rest);
         }
-        let Ok(resolved) = pointers::canonical(&root) else {
+        let Ok(resolved) = std::fs::canonicalize(&root) else {
             continue;
         };
         if let Ok(rest) = path.strip_prefix(without_verbatim_prefix(resolved)) {
@@ -264,7 +259,7 @@ pub fn is_paneflow_worktree_dir(repo_root: &Path, branch: &str, path: &Path) -> 
 
 pub fn created_at(worktree_path: &Path) -> Option<SystemTime> {
     owner_marker_path(worktree_path)
-        .and_then(|marker| pointers::look(&marker, Path::metadata).ok())
+        .and_then(|marker| marker.metadata().ok())
         .and_then(|meta| meta.modified().ok())
 }
 
@@ -333,19 +328,66 @@ impl Checkout<'_> {
         answer(self.git(GitProfile::Probe, &args), &args, GIT_DEADLINE)
     }
 
-    fn first_commit_or_later(&self) -> Result<Option<String>, String> {
+    fn commit_of_head(&self) -> Result<Option<String>, String> {
         let args = ["rev-parse", "--verify", "--quiet", "HEAD"];
         found(self.git(GitProfile::Probe, &args), &args)
     }
 
+    fn refuse_a_missing_head(&self) -> Result<(), String> {
+        let head = self.commit_of_head()?;
+        let Some(missing) = self.missing_among(&head.into_iter().collect())? else {
+            return Ok(());
+        };
+        let log = self.reflog();
+        let such_as = if log.is_file() {
+            format!(
+                "the last one in {} that still exists",
+                crate::paths::shown(&log)
+            )
+        } else {
+            "the one another branch is on".to_string()
+        };
+        Err(format!(
+            "HEAD names the commit {missing}, which is missing or damaged. Bring it back with git \
+             fetch if a remote holds it. Otherwise choose another commit, such as {such_as}, and \
+             run in this worktree: git update-ref HEAD <commit>, then try again"
+        ))
+    }
+
+    fn missing_among(&self, commits: &BTreeSet<String>) -> Result<Option<String>, String> {
+        if commits.is_empty() {
+            return Ok(None);
+        }
+        let named = one_per_line(commits);
+        let listed = self.list_fed_with(named, &["cat-file", "--batch-check"])?;
+        let mut missing = listed.lines().filter_map(|line| line.split_once(' '));
+        Ok(missing
+            .find(|(_, found)| *found == "missing")
+            .map(|(commit, _)| commit.to_string()))
+    }
+
     fn head_to_save(&self) -> Result<String, String> {
-        self.head().map_err(|error| match self.branch() {
-            Ok(Some(branch)) => format!(
+        self.head().map_err(|error| {
+            let Ok(Some(branch)) = self.branch() else {
+                return error;
+            };
+            let why = format!(
                 "its branch {branch} has no commit, or was deleted, so a snapshot has nothing to \
-                 build on. Commit the files in a terminal, or bring the branch back with: git \
-                 update-ref refs/heads/<branch> <commit>, then try again"
-            ),
-            Ok(None) | Err(_) => error,
+                 build on"
+            );
+            match self.commits_left_behind() {
+                Ok(commits) if commits.is_empty() => format!(
+                    "{why}. Commit the files in a terminal, or bring the branch back with: git \
+                     update-ref refs/heads/<branch> <commit>, then try again"
+                ),
+                Ok(commits) => format!(
+                    "{why}, and only the reflog or a private reference of this worktree still \
+                     holds {}. Keep each one with: git branch <name> <commit>, then try again. You \
+                     can delete that branch once the worktree is removed",
+                    named_at_most(COMMITS_TO_NAME, &commits)
+                ),
+                Err(error) => error,
+            }
         })
     }
 
@@ -377,42 +419,28 @@ impl Checkout<'_> {
     }
 
     fn commits_left_behind(&self) -> Result<Vec<String>, String> {
-        let is_recorded = pointers::is_there(&self.git_dir.join("logs").join("HEAD"))?
-            || pointers::is_there(&self.git_dir.join("reftable"))?;
-        if !is_recorded {
+        let mut recorded = self.commits_recorded_here()?;
+        recorded.extend(self.commits_of_private_references()?);
+        if !recorded.is_empty() {
+            let still_listed = self.commits_of_stashes()?;
+            recorded.retain(|commit| !still_listed.contains(commit));
+        }
+        if recorded.is_empty() {
             return Ok(Vec::new());
         }
-        let recorded_of = |references: &str| {
-            let list = ["log", "--walk-reflogs", "--format=%H", references, "--"];
-            let command = self.git(GitProfile::Probe, &list);
-            let listed = crate::command::run(command, ADD_DEADLINE, LISTING_STDOUT_CAP)
-                .map_err(|error| error.of("git log"))?;
-            succeeded(&listed, "git log --walk-reflogs")?;
-            let listed = String::from_utf8_lossy(&listed.stdout);
-            Ok::<BTreeSet<String>, String>(listed.lines().map(str::to_string).collect())
-        };
+        let has_a_commit = self.commit_of_head()?.is_some();
         let held_by_none = |commits: String| {
             let list = ["rev-list", "--parents", "--ignore-missing", "--stdin"];
-            let held = ["--not", "HEAD", "--branches", "--remotes", "--tags"];
-            let (listed, truncated) = crate::command::run_feeding_stdin_keeping_stdout_head(
-                self.git(GitProfile::Probe, &[&list[..], &held].concat()),
-                commits.into_bytes(),
-                ADD_DEADLINE,
-                LISTING_STDOUT_CAP,
-            )
-            .map_err(|error| error.of("git rev-list"))?;
-            succeeded(&listed, "git rev-list")?;
-            if truncated {
-                return Err("git rev-list listed too many commits".to_string());
-            }
-            Ok(String::from_utf8_lossy(&listed.stdout).into_owned())
+            let held = ["--not", "--branches", "--remotes", "--tags"];
+            let head = has_a_commit.then_some("HEAD");
+            let list: Vec<&str> = list.into_iter().chain(held).chain(head).collect();
+            self.list_fed_with(commits, &list)
         };
-        let of_head = recorded_of("HEAD")?;
-        let mut commits: String = of_head.iter().map(|commit| format!("{commit}\n")).collect();
-        if commits.is_empty() || held_by_none(commits.clone())?.is_empty() {
+        let mut commits = one_per_line(&recorded);
+        if held_by_none(commits.clone())?.is_empty() {
             return Ok(Vec::new());
         }
-        for commit in recorded_of("--branches")? {
+        for commit in self.commits_in_reflogs_of_branches()? {
             commits.push_str(&format!("^{commit}\n"));
         }
         let listed = held_by_none(commits)?;
@@ -425,9 +453,196 @@ impl Checkout<'_> {
             .collect())
     }
 
+    fn reflog(&self) -> PathBuf {
+        self.git_dir.join("logs").join("HEAD")
+    }
+
+    fn commits_recorded_here(&self) -> Result<BTreeSet<String>, String> {
+        let mut commits = BTreeSet::new();
+        let mut left = vec![self.git_dir.join("logs")];
+        while let Some(log) = left.pop() {
+            if !pointers::is_there(&log)? {
+                continue;
+            }
+            let found = log
+                .symlink_metadata()
+                .map_err(|error| pointers::cannot_read(&log, &error))?;
+            if found.is_dir() {
+                left.extend(pointers::folder_entries(&log)?);
+                continue;
+            }
+            let advice = || {
+                format!(
+                    "Look in {} for the commits you need, keep each one with: git branch <name> \
+                     <commit>, then delete that file and try again",
+                    crate::paths::shown(&log)
+                )
+            };
+            let recorded = pointers::read_bytes_up_to(LISTING_STDOUT_CAP, &log)?
+                .as_deref()
+                .and_then(commits_in_a_reflog)
+                .ok_or_else(|| {
+                    format!(
+                        "a reflog of this worktree is damaged, so a commit that only it holds \
+                         would not show. {}",
+                        advice()
+                    )
+                })?;
+            if let Some(missing) = self.missing_among(&recorded)? {
+                return Err(format!(
+                    "a reflog of this worktree names the commit {missing}, which is missing or \
+                     damaged. {}",
+                    advice()
+                ));
+            }
+            commits.extend(recorded);
+        }
+        if ReferenceTables::are_in(&self.git_dir)? {
+            let objects = self.repository()?.join("objects");
+            let format = self.object_format()?;
+            let tables = ReferenceTables::copied_from(&self.git_dir, &objects, &format)?;
+            commits.extend(tables.commits_in_reflogs()?);
+        }
+        Ok(commits)
+    }
+
+    fn commits_in_reflogs_of_branches(&self) -> Result<BTreeSet<String>, String> {
+        let repository = self.repository()?;
+        let list = ["for-each-ref", "--format=%(refname)", "refs/heads"];
+        let branches = self.list_fed_with(String::new(), &list)?;
+        let mut commits = BTreeSet::new();
+        for branch in branches.lines() {
+            let log = repository.join("logs").join(branch);
+            let content = pointers::read_bytes_up_to(LISTING_STDOUT_CAP, &log);
+            let content = content.ok().flatten().unwrap_or_default();
+            let lines = content.split(|byte| *byte == b'\n');
+            commits.extend(lines.filter_map(commits_in_a_line).flatten());
+        }
+        if ReferenceTables::are_in(&repository)? {
+            let objects = repository.join("objects");
+            let format = self.object_format()?;
+            let tables = ReferenceTables::copied_from(&repository, &objects, &format)?;
+            commits.extend(tables.commits_in_reflogs_of_branches()?);
+        }
+        Ok(commits)
+    }
+
+    fn repository(&self) -> Result<PathBuf, String> {
+        crate::repo::resolve_main_git_dir(&self.git_dir)
+            .filter(|shared| !same_directory(shared, &self.git_dir))
+            .ok_or_else(|| "Paneflow cannot find the repository of this worktree".to_string())
+    }
+
+    fn object_format(&self) -> Result<String, String> {
+        let ask = ["rev-parse", "--show-object-format"];
+        answer(self.git(GitProfile::Probe, &ask), &ask, GIT_DEADLINE)
+    }
+
+    fn commits_of_stashes(&self) -> Result<BTreeSet<String>, String> {
+        const ONLY_THE_STASH: &str = "--glob=refs/stas[h]";
+        let list = ["log", "--walk-reflogs", "--format=%H", ONLY_THE_STASH, "--"];
+        let command = self.git(GitProfile::Probe, &list);
+        let listed = crate::command::run(command, ADD_DEADLINE, LISTING_STDOUT_CAP)
+            .map_err(|error| error.of("git log"))?;
+        succeeded(&listed, "git log --walk-reflogs")?;
+        let listed = String::from_utf8_lossy(&listed.stdout);
+        Ok(listed.lines().map(str::to_string).collect())
+    }
+
+    fn commits_of_private_references(&self) -> Result<BTreeSet<String>, String> {
+        const BROKEN: &str = "broken ref";
+        let list = [
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/bisect",
+            "refs/rewritten",
+            "refs/worktree",
+        ];
+        let mut command = self.git(GitProfile::Probe, &list);
+        command.envs(ANSWER_IN_ENGLISH.iter().copied());
+        let listed = crate::command::run(command, GIT_DEADLINE, LISTING_STDOUT_CAP)
+            .map_err(|error| error.of("git for-each-ref"))?;
+        succeeded(&listed, "git for-each-ref")?;
+        let warned = String::from_utf8_lossy(&listed.stderr);
+        if let Some(broken) = warned.lines().find(|line| line.contains(BROKEN)) {
+            return Err(format!(
+                "Git cannot read a private reference of this worktree: {broken}. If you do not \
+                 need it, delete its file in {}, then try again",
+                crate::paths::shown(&self.git_dir)
+            ));
+        }
+        let commits = String::from_utf8_lossy(&listed.stdout);
+        let commits = commits.lines().map(str::to_string).collect();
+        match self.missing_among(&commits)? {
+            Some(missing) => Err(format!(
+                "a private reference of this worktree (refs/bisect, refs/rewritten or \
+                 refs/worktree) names the commit {missing}, which is missing or damaged. If you do \
+                 not need that reference, delete it in this worktree with: git update-ref -d \
+                 <reference>, then try again"
+            )),
+            None => Ok(commits),
+        }
+    }
+
+    fn list_fed_with(&self, stdin: String, list: &[&str]) -> Result<String, String> {
+        let what = what_git_was_asked(list);
+        let (listed, truncated) = crate::command::run_feeding_stdin_keeping_stdout_head(
+            self.git(GitProfile::Probe, list),
+            stdin.into_bytes(),
+            ADD_DEADLINE,
+            LISTING_STDOUT_CAP,
+        )
+        .map_err(|error| error.of(&what))?;
+        succeeded(&listed, &what)?;
+        if truncated {
+            return Err(format!("{what} listed too many commits"));
+        }
+        Ok(String::from_utf8_lossy(&listed.stdout).into_owned())
+    }
+
     fn branch(&self) -> Result<Option<String>, String> {
         let args = ["symbolic-ref", "--quiet", "--short", "HEAD"];
         found(self.git(GitProfile::Probe, &args), &args)
+    }
+}
+
+fn commits_in_a_reflog(content: &[u8]) -> Option<BTreeSet<String>> {
+    if content.is_empty() {
+        return Some(BTreeSet::new());
+    }
+    let lines = content.strip_suffix(b"\n")?.split(|byte| *byte == b'\n');
+    let commits: Option<Vec<Vec<String>>> = lines.map(commits_in_a_line).collect();
+    Some(commits?.into_iter().flatten().collect())
+}
+
+fn commits_in_a_line(line: &[u8]) -> Option<Vec<String>> {
+    const LENGTHS: [usize; 2] = [40, 64];
+    let mut words = line.splitn(3, |byte| *byte == b' ');
+    let (before, after, _who) = (words.next()?, words.next()?, words.next()?);
+    let is_whole =
+        |commit: &[u8]| LENGTHS.contains(&commit.len()) && commit.iter().all(u8::is_ascii_hexdigit);
+    if before.len() != after.len() || !is_whole(before) || !is_whole(after) {
+        return None;
+    }
+    let is_a_commit = |commit: &&[u8]| commit.iter().any(|digit| *digit != b'0');
+    let commits = [before, after].into_iter().filter(is_a_commit);
+    Some(
+        commits
+            .map(|commit| String::from_utf8_lossy(commit).into_owned())
+            .collect(),
+    )
+}
+
+fn one_per_line(commits: &BTreeSet<String>) -> String {
+    commits.iter().map(|commit| format!("{commit}\n")).collect()
+}
+
+fn named_at_most(most: usize, commits: &[String]) -> String {
+    let named = commits.iter().take(most).map(String::as_str);
+    let named = named.collect::<Vec<_>>().join(", ");
+    match commits.len().saturating_sub(most) {
+        0 => named,
+        others => format!("{named} and {others} more"),
     }
 }
 
@@ -564,30 +779,20 @@ fn is_held_by_a_reference(repo_root: &Path, commit: &str) -> Result<bool, String
     Ok(!probe_git(repo_root, &list, GIT_DEADLINE)?.is_empty())
 }
 
-fn holds_nothing_to_save(
-    repo_root: &Path,
-    worktree_path: &Path,
-    left_out: &[String],
-) -> Result<bool, String> {
+fn holds_nothing_to_save(repo_root: &Path, worktree_path: &Path) -> Result<bool, String> {
     let checkout = Checkout {
         path: worktree_path,
         git_dir: registered_git_dir(repo_root, worktree_path)?,
     };
-    Ok(left_out.is_empty()
-        && is_clean(worktree_path)?
+    checkout.refuse_a_missing_head()?;
+    Ok(is_clean(worktree_path)?
         && !hides_files_from_status(worktree_path, GIT_DEADLINE)?
         && checkout.edits_set_aside()?.is_empty()
         && checkout.commits_left_behind()?.is_empty()
         && (checkout.branch()?.is_some() || is_held_by_a_reference(repo_root, &checkout.head()?)?))
 }
 
-fn snapshot_worktree(
-    repo_root: &Path,
-    worktree_path: &Path,
-    recorded_path: &Path,
-    ways_out: &[String],
-    restricted: bool,
-) -> Result<Option<Snapshot>, String> {
+fn snapshot_worktree(repo_root: &Path, worktree_path: &Path) -> Result<Option<Snapshot>, String> {
     let checkout = Checkout {
         path: worktree_path,
         git_dir: registered_git_dir(repo_root, worktree_path)?,
@@ -596,38 +801,15 @@ fn snapshot_worktree(
     let branch = checkout.branch()?;
     let set_aside = checkout.edits_set_aside()?;
     let left_behind = checkout.commits_left_behind()?;
-    let kept_out: Vec<String> = ways_out
-        .iter()
-        .map(|link| format!(":(exclude,literal){link}"))
-        .collect();
-    refuse_files_of_withheld_filters(
-        worktree_path,
-        FilteredFiles::StoredFrom {
-            git_dir: &checkout.git_dir,
-            kept_out: &kept_out,
-        },
-    )?;
     let committed = files_of(&checkout, &head)?;
     let read_index =
         || IndexSnapshot::take(worktree_path, std::time::Instant::now() + ADD_DEADLINE);
     let indexed = read_index()?;
-    let read_seed = || {
-        Seed::read(
-            worktree_path,
-            &committed,
-            ways_out,
-            restricted,
-            ADD_DEADLINE,
-        )
-    };
-    let seed = read_seed()?;
+    let seed = Seed::read(worktree_path, &committed, ADD_DEADLINE)?;
     let deadline = std::time::Instant::now() + ADD_DEADLINE;
     let followed = seed.with_submodules_at_their_commit(worktree_path, deadline)?;
     let submodules = followed.iter().filter(|(_, listed)| listed.is_gitlink());
-    let links = ways_out.iter().map(|link| link.as_bytes().to_vec());
-    let left_alone: Vec<Vec<u8>> = links
-        .chain(submodules.map(|(path, _)| path.clone()))
-        .collect();
+    let left_alone: Vec<Vec<u8>> = submodules.map(|(path, _)| path.clone()).collect();
     let index = SnapshotIndex::holding(&checkout, &followed)?;
     index.leave_absent(&seed.absent_by_choice)?;
     index.add_everything_but(&left_alone)?;
@@ -635,18 +817,6 @@ fn snapshot_worktree(
     seed.refuse_new_repositories_in(worktree_path, &stored)?;
     let tree = index.tree()?;
     drop(index);
-    let before = SavedBefore::of(repo_root, &checkout, recorded_path, &head)?;
-    let tree = match &before {
-        Some(before) => {
-            let whole = before.with(&stored);
-            if whole == stored {
-                tree
-            } else {
-                SnapshotIndex::holding(&checkout, &whole)?.tree()?
-            }
-        }
-        None => tree,
-    };
     let tracks = |index: &IndexSnapshot| -> Vec<_> {
         let tracked = index.entries().iter();
         tracked
@@ -660,10 +830,10 @@ fn snapshot_worktree(
             })
             .collect()
     };
-    if tracks(&read_index()?) != tracks(&indexed) || (restricted && read_seed()? != seed) {
+    if tracks(&read_index()?) != tracks(&indexed) {
         return Err(format!(
             "the files in {} changed while Paneflow saved it",
-            recorded_path.display()
+            worktree_path.display()
         ));
     }
     let staged = seed.staged_with_the_submodule_commits_of(&stored);
@@ -681,14 +851,13 @@ fn snapshot_worktree(
         && set_aside.is_empty()
         && left_behind.is_empty()
         && staged == head_tree
-        && ways_out.is_empty()
         && (branch.is_some() || is_held_by_a_reference(repo_root, &head)?);
     if nothing_to_save {
         return Ok(None);
     }
     let named_after = branch.as_deref().map_or_else(
         || {
-            let folder = recorded_path.file_name().unwrap_or_default();
+            let folder = worktree_path.file_name().unwrap_or_default();
             folder.to_string_lossy()
         },
         Into::into,
@@ -736,12 +905,16 @@ fn snapshot_worktree(
         let message = format!(
             "Paneflow snapshot of {}\n\nPaneflow-Path: {}\nPaneflow-Branch: {}\nPaneflow-Head: {head}\nPaneflow-Taken-At: {taken_at}\n",
             branch.as_deref().unwrap_or("detached HEAD"),
-            recorded_path.display(),
+            worktree_path.display(),
             branch.as_deref().unwrap_or(""),
         );
         commit_holding(&tree, &parents, &message)
     };
-    if let Some(earlier) = before.and_then(|before| before.snapshot)
+    let is_of_this_worktree = |known: &Snapshot| known.head == head && known.path == worktree_path;
+    let earlier = list_snapshots(repo_root)?
+        .into_iter()
+        .find(is_of_this_worktree);
+    if let Some(earlier) = earlier
         && taken(earlier.taken_at)? == earlier.commit
     {
         return Ok(Some(earlier));
@@ -754,7 +927,7 @@ fn snapshot_worktree(
         commit,
         head,
         branch,
-        path: recorded_path.to_path_buf(),
+        path: worktree_path.to_path_buf(),
         taken_at,
     }))
 }
@@ -838,8 +1011,6 @@ pub fn parse_snapshot_refs(stdout: &str) -> Vec<Snapshot> {
 }
 
 pub fn delete_snapshot(repo_root: &Path, snapshot: &Snapshot) -> Result<(), String> {
-    let hold = work_tree::hold_git_directory(repo_root)?;
-    let repo_root = hold.repository();
     let delete = ["update-ref", "-d", &snapshot.reference, &snapshot.commit];
     run_git(repo_root, &delete, GIT_DEADLINE)
         .map(|_| ())
@@ -853,6 +1024,7 @@ pub fn delete_snapshot(repo_root: &Path, snapshot: &Snapshot) -> Result<(), Stri
 }
 
 pub fn restore_snapshot(repo_root: &Path, snapshot: &Snapshot) -> Result<PathBuf, String> {
+    finish_earlier_removals(repo_root);
     let entries = list_worktrees(repo_root)?;
     let label = snapshot.label();
     let path = if !pointers::may_exist(&snapshot.path)
@@ -864,59 +1036,51 @@ pub fn restore_snapshot(repo_root: &Path, snapshot: &Snapshot) -> Result<PathBuf
             BranchCheckout::Existing(path) | BranchCheckout::Create(path) => path,
         }
     };
-    let hold = work_tree::hold(repo_root, &path)?;
-    let (held_repo, held_path) = (hold.repository(), hold.work_tree());
-    pointers::refuse_what_exists(held_path, "exists; remove it first, then restore again")?;
-    for written in [&snapshot.head, &snapshot.commit] {
-        refuse_files_of_withheld_filters(
-            held_repo,
-            FilteredFiles::WrittenByANewCheckoutOf(written),
-        )?;
-    }
-    if let Some(parent) = held_path.parent() {
+    pointers::refuse_what_exists(&path, "exists; remove it first, then restore again")?;
+    if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    let path_s = held_path.to_string_lossy().into_owned();
-    run_deep_git(
-        held_repo,
-        &["worktree", "add", "--detach", &path_s, &snapshot.head],
-        ADD_DEADLINE,
-    )
-    .map_err(|error| said_when_made(held_path, error))?;
+    let path_s = path.to_string_lossy().into_owned();
+    let over_a_dead_registration = has_lost_its_head(repo_root, &path).then_some("--force");
+    let add: Vec<&str> = ["worktree", "add", "--detach"]
+        .into_iter()
+        .chain(over_a_dead_registration)
+        .chain([path_s.as_str(), &snapshot.head])
+        .collect();
+    run_deep_git(repo_root, &add, ADD_DEADLINE).map_err(|error| said_when_made(&path, error))?;
     let finish = || -> Result<(), String> {
-        name_its_git_directory(&hold)?;
-        keep_sparse_checkout(&hold, held_repo, held_path);
-        log_commits_left_behind(held_path, snapshot)?;
+        log_commits_left_behind(&path, snapshot)?;
         if let Some(branch) = snapshot.branch.as_deref()
             && !entries
                 .iter()
                 .any(|entry| entry.branch.as_deref() == Some(branch))
-            && reference_at(held_repo, &format!("refs/heads/{branch}"))?.as_ref()
+            && reference_at(repo_root, &format!("refs/heads/{branch}"))?.as_ref()
                 == Some(&snapshot.head)
         {
-            run_deep_git(held_path, &["switch", "--quiet", branch], ADD_DEADLINE)?;
+            run_deep_git(&path, &["switch", "--quiet", branch], ADD_DEADLINE)?;
         }
         let tree = format!("{}^{{tree}}", snapshot.commit);
-        run_deep_git(held_path, &["read-tree", "-m", "-u", &tree], ADD_DEADLINE)?;
-        write_files_a_sparse_checkout_skips(held_path, snapshot)?;
-        let staged = parents_of(held_repo, &snapshot.commit)?
+        run_deep_git(&path, &["read-tree", "-m", "-u", &tree], ADD_DEADLINE)?;
+        write_files_a_sparse_checkout_skips(&path, snapshot)?;
+        let staged = parents_of(repo_root, &snapshot.commit)?
             .get(1)
             .map(|staged| format!("{staged}^{{tree}}"));
         let reset = ["reset", "--quiet"].into_iter();
         let reset = reset.chain(staged.as_deref()).chain(["--", "."]);
-        run_deep_git(held_path, &reset.collect::<Vec<_>>(), ADD_DEADLINE)?;
-        write_owner_marker(held_path, repo_root, &label)?;
-        for failure in copy_include_files(held_repo, held_path).failures {
+        run_deep_git(&path, &reset.collect::<Vec<_>>(), ADD_DEADLINE)?;
+        write_owner_marker(&path, repo_root, &label)?;
+        for failure in copy_include_files(repo_root, &path).failures {
             log::warn!("snapshot restore: {failure}");
         }
-        give_back_edits_set_aside(held_repo, snapshot)
+        give_back_edits_set_aside(repo_root, snapshot)
     };
     if let Err(e) = finish() {
-        let _ = remove_held_checkout(&hold, held_repo, held_path, Removal::Forced);
+        let _ = files_to_delete(repo_root, &path)
+            .and_then(|files| remove_checkout(repo_root, &path, Removal::Forced, &files));
         return Err(e);
     }
-    let _ = delete_snapshot(held_repo, snapshot);
+    let _ = delete_snapshot(repo_root, snapshot);
     Ok(path)
 }
 
@@ -1032,23 +1196,10 @@ pub fn retry_while_held<E>(
     outcome
 }
 
-fn links_out_of(hold: &WorkTreeHold) -> Result<Vec<String>, String> {
-    if !hold.is_restricted() {
-        return Ok(Vec::new());
-    }
-    let git_dir = registered_git_dir(hold.repository(), hold.work_tree())?;
-    links_that_lead_out(hold.work_tree(), &git_dir)
-}
-
-fn refuse_a_removal_that_loses_work(
-    hold: &WorkTreeHold,
-    left_out: &[String],
-) -> Result<(), String> {
+fn refuse_a_removal_that_loses_work(repo_root: &Path, worktree_path: &Path) -> Result<(), String> {
     let removed = Removed {
-        checkout: hold.work_tree(),
-        git_dir: &registered_git_dir(hold.repository(), hold.work_tree())?,
-        left_out,
-        restricted: hold.is_restricted(),
+        checkout: worktree_path,
+        git_dir: &registered_git_dir(repo_root, worktree_path)?,
     };
     refuse_what_no_snapshot_saves(&removed, ADD_DEADLINE)
 }
@@ -1065,157 +1216,64 @@ fn snapshot_and_remove_known(
     worktree_path: &Path,
     known: Option<&FolderIdentity>,
 ) -> Result<Option<Snapshot>, NotRemoved> {
+    let mut known = known.copied();
+    remove_once_free(|| snapshot_and_remove_once(repo_root, worktree_path, &mut known))
+}
+
+fn remove_once_free<T>(mut remove: impl FnMut() -> Result<T, NotRemoved>) -> Result<T, NotRemoved> {
+    let mut waits = REMOVE_ATTEMPTS - 1;
+    loop {
+        let refused = match remove() {
+            Err(refused) if refused.may_pass => refused,
+            outcome => return outcome,
+        };
+        loop {
+            if waits == 0 {
+                return Err(refused);
+            }
+            waits -= 1;
+            std::thread::sleep(REMOVE_RETRY_DELAY);
+            if !refused.in_use.as_ref().is_some_and(is_still_in_use) {
+                break;
+            }
+        }
+    }
+}
+
+fn snapshot_and_remove_once(
+    repo_root: &Path,
+    worktree_path: &Path,
+    known: &mut Option<FolderIdentity>,
+) -> Result<Option<Snapshot>, NotRemoved> {
     registered_git_dir(repo_root, worktree_path)?;
-    let hold = work_tree::hold(repo_root, worktree_path)?;
-    let checkout = KnownFolder::at(worktree_path)?.known_as(known, worktree_path)?;
-    let (held_repo, held_path) = (hold.repository(), hold.work_tree());
-    migrate_owner_marker(held_path);
-    if !has_owner_marker(held_path) {
+    let checkout = KnownFolder::at(worktree_path)?.known_as(known.as_ref(), worktree_path)?;
+    *known = Some(checkout.identity);
+    migrate_owner_marker(worktree_path);
+    if !has_owner_marker(worktree_path) {
         return Err(format!(
             "{} was not created by Paneflow - remove it with git worktree remove",
             worktree_path.display()
         )
         .into());
     }
-    let left_out = links_out_of(&hold)?;
-    refuse_a_removal_that_loses_work(&hold, &left_out)?;
-    let snapshot = if holds_nothing_to_save(held_repo, held_path, &left_out)? {
+    let files = files_to_delete(repo_root, worktree_path)?;
+    refuse_a_removal_that_loses_work(repo_root, worktree_path)?;
+    let snapshot = if holds_nothing_to_save(repo_root, worktree_path)? {
         None
     } else {
-        let snapshot = snapshot_worktree(
-            held_repo,
-            held_path,
-            worktree_path,
-            &left_out,
-            hold.is_restricted(),
-        )?;
-        if links_out_of(&hold)? != left_out {
-            if let Some(snapshot) = &snapshot {
-                let _ = delete_snapshot(held_repo, snapshot);
-            }
-            return Err(format!(
-                "the links in {} changed while Paneflow saved it",
-                worktree_path.display()
-            )
-            .into());
-        }
-        snapshot
+        snapshot_worktree(repo_root, worktree_path)?
     };
-    if !left_out.is_empty() {
-        log::warn!(
-            "worktree snapshot of {}: left out what is behind the links {}",
-            worktree_path.display(),
-            left_out.join(", ")
-        );
-    }
-    note_what_is_saved(held_repo, held_path, snapshot.as_ref())?;
-    remove_checkout(&hold, held_repo, &checkout)?;
-    let _ = prune(held_repo);
+    let git_dir = git_dir_to_delete(repo_root, worktree_path, Removal::Forced)?;
+    delete_checkout(&checkout, &git_dir, &files, repo_root)?;
+    let _ = prune(repo_root);
     remove_empty_repo_dir(repo_root, worktree_path);
     Ok(snapshot)
 }
 
-fn note_what_is_saved(
-    repo_root: &Path,
-    worktree_path: &Path,
-    snapshot: Option<&Snapshot>,
-) -> Result<(), String> {
-    let checkout = Checkout {
-        path: worktree_path,
-        git_dir: registered_git_dir(repo_root, worktree_path)?,
-    };
-    let note = checkout.git_dir.join(SAVED_BEFORE_REMOVAL_FILE);
-    let saved = match snapshot {
-        Some(snapshot) => Some(snapshot.commit.clone()),
-        None => checkout.first_commit_or_later()?,
-    };
-    let Some(saved) = saved else {
-        return forget_note(&note);
-    };
-    std::fs::write(&note, saved)
-        .map_err(|error| format!("cannot write {}: {error}", note.display()))
-}
-
-fn forget_note(note: &Path) -> Result<(), String> {
-    match std::fs::remove_file(note) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("cannot delete {}: {error}", note.display()))
-        }
-        _ => Ok(()),
-    }
-}
-
-pub fn forget_what_was_saved(repo_root: &Path, worktree_path: &Path) -> Result<(), String> {
-    if !pointers::may_exist(worktree_path) {
-        return Ok(());
-    }
-    let hold = work_tree::hold(repo_root, worktree_path)?;
-    let git_dir = registered_git_dir(hold.repository(), hold.work_tree())?;
-    forget_note(&git_dir.join(SAVED_BEFORE_REMOVAL_FILE))
-}
-
 pub fn is_still_in_use(place: &paneflow_home::held::InUse) -> bool {
-    pointers::refuse_a_way_to_a_share(place.path()).is_ok()
-        && pointers::look(place.path(), |_| place.open_again())
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::ResourceBusy)
-}
-
-struct SavedBefore {
-    files: Files,
-    snapshot: Option<Snapshot>,
-}
-
-impl SavedBefore {
-    fn of(
-        repo_root: &Path,
-        checkout: &Checkout<'_>,
-        recorded_path: &Path,
-        head: &str,
-    ) -> Result<Option<Self>, String> {
-        let note = checkout.git_dir.join(SAVED_BEFORE_REMOVAL_FILE);
-        let Some(saved) = pointers::read(&note)? else {
-            return Ok(None);
-        };
-        let saved = saved.trim();
-        let snapshot = if saved == head {
-            None
-        } else {
-            let known = list_snapshots(repo_root)?.into_iter().find(|snapshot| {
-                snapshot.commit == saved && snapshot.head == head && snapshot.path == recorded_path
-            });
-            if known.is_none() {
-                return Ok(None);
-            }
-            known
-        };
-        Ok(Some(Self {
-            files: files_of(checkout, saved)?,
-            snapshot,
-        }))
-    }
-
-    fn with(&self, present: &Files) -> Files {
-        let mut whole = present.clone();
-        for (path, listed) in &self.files {
-            let is_a_folder_now = || {
-                let inside = [path.as_slice(), b"/"].concat();
-                present
-                    .range(inside.clone()..)
-                    .next()
-                    .is_some_and(|(found, _)| found.starts_with(&inside))
-            };
-            let is_inside_a_file_now = || {
-                path.iter()
-                    .enumerate()
-                    .filter(|(_, byte)| **byte == b'/')
-                    .any(|(end, _)| present.contains_key(&path[..end]))
-            };
-            if !present.contains_key(path) && !is_a_folder_now() && !is_inside_a_file_now() {
-                whole.insert(path.clone(), listed.clone());
-            }
-        }
-        whole
-    }
+    place
+        .open_again()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::ResourceBusy)
 }
 
 fn files_of(checkout: &Checkout<'_>, commit: &str) -> Result<Files, String> {
@@ -1245,12 +1303,12 @@ struct KnownFolder {
 impl KnownFolder {
     fn at(path: &Path) -> Result<Self, String> {
         let unreadable = |error| pointers::cannot_read(path, &error);
-        let found = pointers::look(path, Path::symlink_metadata).map_err(unreadable)?;
+        let found = path.symlink_metadata().map_err(unreadable)?;
         if !found.is_dir() {
             return Err(format!("{} leads to another folder", path.display()));
         }
         let identity = FolderIdentity::of(path).map_err(unreadable)?;
-        let real = pointers::canonical(path).map_err(unreadable)?;
+        let real = std::fs::canonicalize(path).map_err(unreadable)?;
         Ok(Self { real, identity })
     }
 
@@ -1262,33 +1320,45 @@ impl KnownFolder {
     }
 }
 
-fn remove_held_checkout(
-    hold: &WorkTreeHold,
+fn remove_checkout(
     repo_root: &Path,
     worktree_path: &Path,
     removal: Removal,
+    files: &KnownFiles,
 ) -> Result<(), String> {
     let checkout = KnownFolder::at(worktree_path)?;
-    let git_dir = git_dir_to_delete(hold, repo_root, removal)?;
-    delete_checkout(&checkout, &git_dir).map_err(|kept| kept.why)
+    remove_once_free(|| {
+        let git_dir = git_dir_to_delete(repo_root, worktree_path, removal)?;
+        delete_checkout(&checkout, &git_dir, files, repo_root)
+    })
+    .map_err(|kept| kept.why)
+}
+
+fn files_to_delete(repo_root: &Path, worktree_path: &Path) -> Result<KnownFiles, String> {
+    let checkout = KnownFolder::at(worktree_path)?;
+    let git_dir = real_git_dir(repo_root, worktree_path)?;
+    deletion::files_of(&checkout.real, &git_dir).map_err(|error| {
+        format!(
+            "Paneflow cannot list the files of {}: {error}",
+            worktree_path.display()
+        )
+    })
+}
+
+fn real_git_dir(repo_root: &Path, worktree_path: &Path) -> Result<PathBuf, String> {
+    let registered = registered_git_dir(repo_root, worktree_path)?;
+    let folder = registered.parent().unwrap_or(&registered);
+    let folder =
+        std::fs::canonicalize(folder).map_err(|error| pointers::cannot_read(folder, &error))?;
+    Ok(folder.join(registered.file_name().unwrap_or_default()))
 }
 
 fn git_dir_to_delete(
-    hold: &WorkTreeHold,
     repo_root: &Path,
+    worktree_path: &Path,
     removal: Removal,
 ) -> Result<PathBuf, String> {
-    let worktree_path = hold.work_tree();
-    let registered = registered_git_dir(repo_root, worktree_path)?;
-    let name = registered.file_name().unwrap_or_default();
-    let git_dir = if hold.is_restricted() {
-        hold.named_worktree(name)?
-    } else {
-        let folder = registered.parent().unwrap_or(&registered);
-        pointers::canonical(folder)
-            .map_err(|error| pointers::cannot_read(folder, &error))?
-            .join(name)
-    };
+    let git_dir = real_git_dir(repo_root, worktree_path)?;
     let shown = worktree_path.display();
     if pointers::is_there(&git_dir.join("locked"))? {
         return Err(format!(
@@ -1306,87 +1376,393 @@ fn git_dir_to_delete(
     Ok(git_dir)
 }
 
-fn delete_checkout(checkout: &KnownFolder, git_dir: &Path) -> Result<(), NotRemoved> {
-    let failed = |error: std::io::Error| {
-        let shown = crate::repo::strip_verbatim_prefix(checkout.real.clone());
-        NotRemoved {
-            why: format!("{} could not be deleted: {error}", shown.display()),
-            in_use: paneflow_home::held::InUse::told_by(&error),
-        }
-    };
-    let last = Some(OsStr::new(".git"));
-    crate::deletion::delete_known_folder(&checkout.real, last, &checkout.identity)
-        .map_err(failed)?;
-    #[cfg(test)]
-    crate::hardening::act_as_a_live_pane(crate::hardening::Moment::BetweenDeletions);
-    crate::deletion::delete_folder(git_dir, None).map_err(failed)
-}
-
-fn own_a_new_checkout(hold: &WorkTreeHold, repo_root: &Path, label: &str) -> Result<(), String> {
-    let (held_repo, held_path) = (hold.repository(), hold.work_tree());
-    name_its_git_directory(hold)?;
-    keep_sparse_checkout(hold, held_repo, held_path);
-    write_owner_marker(held_path, repo_root, label)
-}
-
-fn name_its_git_directory(hold: &WorkTreeHold) -> Result<(), String> {
-    if !hold.is_restricted() {
-        return Ok(());
-    }
-    let worktree_path = hold.work_tree();
-    let pointer = worktree_path.join(".git");
-    let named = worktree_git_dir(worktree_path)
-        .ok_or_else(|| format!("{} names no git directory", pointer.display()))?;
-    if pointers::is_there(&named)? {
-        return Ok(());
-    }
-    let registered = hold.named_worktree(named.file_name().unwrap_or_default())?;
-    if !is_the_git_dir_of(&registered, worktree_path) {
-        return Err(format!(
-            "{} is not the git directory of {}",
-            registered.display(),
-            worktree_path.display()
-        ));
-    }
-    let named = printed(&crate::repo::canonicalize_or(&registered));
-    std::fs::remove_file(&pointer)
-        .and_then(|()| {
-            let contents = [b"gitdir: ", named.as_slice(), b"\n"].concat();
-            let mut file = std::fs::File::create_new(&pointer)?;
-            std::io::Write::write_all(&mut file, &contents)
-        })
-        .map_err(|error| format!("cannot write {}: {error}", pointer.display()))
-}
-
-fn keep_sparse_checkout(hold: &WorkTreeHold, repo_root: &Path, worktree_path: &Path) {
-    if !hold.is_restricted() {
-        return;
-    }
-    if let Err(error) = registered_git_dir(repo_root, worktree_path)
-        .and_then(|git_dir| give_the_sparse_checkout_of(repo_root, &git_dir))
-    {
-        log::warn!(
-            "git: {} does not keep the sparse checkout of {}: {error}",
-            worktree_path.display(),
-            repo_root.display()
-        );
-    }
-}
-
-fn remove_checkout(
-    hold: &WorkTreeHold,
-    repo_root: &Path,
+fn delete_checkout(
     checkout: &KnownFolder,
+    git_dir: &Path,
+    files: &KnownFiles,
+    repo_root: &Path,
 ) -> Result<(), NotRemoved> {
-    let git_dir = git_dir_to_delete(hold, repo_root, Removal::Forced)?;
-    retry_while_held(REMOVE_ATTEMPTS, REMOVE_RETRY_DELAY, || {
-        let deleted = delete_checkout(checkout, &git_dir);
-        #[cfg(test)]
-        if deleted.is_err() {
-            crate::hardening::act_as_a_live_pane(crate::hardening::Moment::AfterARefusedDeletion);
+    let shown = crate::repo::strip_verbatim_prefix(checkout.real.clone());
+    let failed = |error: std::io::Error| NotRemoved {
+        why: format!("{} could not be deleted: {error}", shown.display()),
+        in_use: paneflow_home::held::InUse::told_by(&error),
+        may_pass: cfg!(windows),
+        is_gone: false,
+    };
+    let record = FolderIdentity::of(git_dir).map_err(failed)?;
+    let git_dir = GitDirectory::at(git_dir, record).map_err(failed)?;
+    #[cfg(test)]
+    crate::moments::reach(crate::moments::Moment::BeforeTheFolderMoves);
+    let set_aside = SetAside::take(&checkout.real, &checkout.identity, &record, files);
+    #[cfg(test)]
+    if set_aside.is_err() {
+        crate::moments::reach(crate::moments::Moment::AfterARefusedDeletion);
+    }
+    let set_aside = set_aside.map_err(failed)?;
+    #[cfg(test)]
+    crate::moments::reach(crate::moments::Moment::BetweenDeletions);
+    let gone = |why: String| NotRemoved {
+        why,
+        in_use: None,
+        may_pass: false,
+        is_gone: true,
+    };
+    let left_in = |path: PathBuf| crate::repo::strip_verbatim_prefix(path);
+    match set_aside.delete_what_is_saved(Some(&git_dir), files) {
+        Ok(()) => Ok(()),
+        Err(Kept::Whole(why)) => {
+            let name = checkout.real.file_name().unwrap_or_default();
+            match set_aside.put_back(name) {
+                Ok(()) => {
+                    let is_about_work = is_about_unsaved_work(&why);
+                    let kept = failed(why);
+                    Err(NotRemoved {
+                        may_pass: is_about_work || kept.in_use.is_some(),
+                        ..kept
+                    })
+                }
+                Err(error) => Err(gone(format!(
+                    "{} was not deleted: {why}. Paneflow could not put it back: {error}. All of it is in {}",
+                    shown.display(),
+                    left_in(set_aside.checkout_path()).display()
+                ))),
+            }
         }
-        deleted
-    })
+        Err(Kept::InPart(error)) => {
+            let place = left_in(set_aside.path());
+            let is_looked_at = set_aside_parents(repo_root)
+                .iter()
+                .any(|parent| same_directory(parent, set_aside.was_in()));
+            let next = if is_about_unsaved_work(&error) || !is_looked_at {
+                "Save what you need from it, then delete it"
+            } else {
+                "Paneflow tries again later"
+            };
+            Err(gone(format!(
+                "{} is removed, but Paneflow could not delete all of it: {error}. What is left is in {}. {next}",
+                shown.display(),
+                place.display()
+            )))
+        }
+    }
+}
+
+fn set_aside_parents(repo_root: &Path) -> [PathBuf; 2] {
+    [
+        worktrees_parent(repo_root),
+        legacy_worktrees_parent(repo_root),
+    ]
+}
+
+pub(crate) fn finish_earlier_removals(repo_root: &Path) -> Vec<String> {
+    let real = |parents: &[PathBuf]| -> BTreeSet<PathBuf> {
+        parents
+            .iter()
+            .filter_map(|parent| std::fs::canonicalize(parent).ok())
+            .collect()
+    };
+    let managed = real(&set_aside_parents(repo_root));
+    let mut parents = managed.clone();
+    parents.extend(real(&parents_of_missing_worktrees(repo_root)));
+    let mut kept = Vec::new();
+    for real in parents {
+        let left = match SetAside::left_in(&real) {
+            Ok(left) => left,
+            Err(error) => {
+                log::warn!("git: the removed worktrees were not looked at: {error}");
+                continue;
+            }
+        };
+        let found_some = left.cleared_some || !left.set_aside.is_empty();
+        for set_aside in left.set_aside {
+            match finish_removal(repo_root, &set_aside) {
+                Ok(None) => {}
+                Ok(Some(told)) => {
+                    log::warn!("git: {told}");
+                    kept.push(told);
+                }
+                Err(error) => log::warn!("git: a removed worktree is not deleted yet: {error}"),
+            }
+        }
+        if found_some && managed.contains(&real) && folder_is_empty(&real) {
+            let _ = std::fs::remove_dir(&real);
+        }
+    }
+    kept
+}
+
+fn parents_of_missing_worktrees(repo_root: &Path) -> Vec<PathBuf> {
+    let entries = registry_of(repo_root)
+        .and_then(|registry| pointers::folder_entries(&registry))
+        .unwrap_or_default();
+    entries
+        .iter()
+        .filter_map(|git_dir| place_registered_in(git_dir).ok()?)
+        .filter(|place| !pointers::may_exist(place))
+        .filter_map(|place| place.parent().map(Path::to_path_buf))
+        .collect()
+}
+
+fn place_registered_in(git_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let file = git_dir.join("gitdir");
+    let Some(contents) = pointers::read(&file)? else {
+        return Ok(None);
+    };
+    let pointer = git_dir.join(without_line_end(&contents));
+    Ok(pointer.parent().map(Path::to_path_buf))
+}
+
+fn finish_removal(repo_root: &Path, set_aside: &SetAside) -> Result<Option<String>, String> {
+    let shown = |error: std::io::Error| error.to_string();
+    let record = set_aside.git_directory_to_delete().map_err(shown)?;
+    let registered = match &record {
+        Some(record) => registered_as(repo_root, record)?,
+        None => None,
+    };
+    let place = match &registered {
+        Some(git_dir) => place_registered_in(git_dir)?,
+        None => None,
+    };
+    let place_is_taken = place.as_deref().is_some_and(pointers::may_exist);
+    let git_dir = registered
+        .as_deref()
+        .zip(record)
+        .map(|(git_dir, record)| GitDirectory::at(git_dir, record))
+        .transpose()
+        .map_err(shown)?;
+    let uses = uses_of(set_aside, registered.as_deref(), place.as_deref())?;
+    if let (Some(at), Some(git_dir)) = (&registered, &git_dir)
+        && pointers::is_there(&at.join("HEAD"))?
+        && let Some(used) = uses.to_register(set_aside, at, place.as_deref())
+    {
+        register(git_dir, &used)?;
+    }
+    let left_in = crate::repo::strip_verbatim_prefix(set_aside.checkout_path());
+    if let Some(reached) = uses.reached_by {
+        return Ok(Some(told_in_use(&left_in, reached)));
+    }
+    let in_use_at = uses.copy;
+    let files = set_aside.saved_files().map_err(shown)?;
+    let deleted = match &git_dir {
+        Some(_) if in_use_at.is_some() => set_aside.delete_what_is_saved(None, &files),
+        Some(git_dir) if place_is_taken => git_dir
+            .refuse_unsaved_files(&files)
+            .map_err(Kept::Whole)
+            .and_then(|()| set_aside.delete_what_is_saved(None, &files)),
+        git_dir => set_aside.delete_what_is_saved(git_dir.as_ref(), &files),
+    };
+    let why = match deleted {
+        Ok(()) => return Ok(None),
+        Err(Kept::Whole(why) | Kept::InPart(why)) if !is_about_unsaved_work(&why) => {
+            return Err(shown(why));
+        }
+        Err(Kept::Whole(why) | Kept::InPart(why)) => why,
+    };
+    let answers = match &registered {
+        Some(git_dir) => pointers::is_there(&git_dir.join("HEAD"))?,
+        None => false,
+    };
+    if let Some(used) = in_use_at {
+        let used = crate::repo::strip_verbatim_prefix(used);
+        return Ok(Some(format!(
+            "the worktree {} is in use, but the folder its interrupted removal left in {} was not deleted, because {why}. Save what you need from that folder, then delete it",
+            used.display(),
+            left_in.display()
+        )));
+    }
+    if !answers && let Some(git_dir) = git_dir.as_ref().filter(|_| !place_is_taken) {
+        git_dir.delete_if_saved(&files).map_err(shown)?;
+    }
+    if answers {
+        let own_place = place.filter(|place| {
+            let parent = place.parent();
+            !place_is_taken
+                && parent.is_some_and(|parent| same_directory(parent, set_aside.was_in()))
+        });
+        let put_back = own_place
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| (name, set_aside.put_back(name)));
+        match put_back {
+            Some((name, Ok(()))) => {
+                let place = crate::repo::strip_verbatim_prefix(set_aside.was_in().join(name));
+                return Ok(Some(format!(
+                    "the worktree {} is back in its place: its removal was interrupted, and {why}. If you use a copy of it elsewhere, run 'git worktree repair <path>' with the path of the copy before you delete this one",
+                    place.display()
+                )));
+            }
+            Some((name, Err(error))) => log::warn!(
+                "git: {} could not be put back in its place: {error}",
+                name.display()
+            ),
+            None => {
+                if let Some(Err(error)) = git_dir.map(|git_dir| register(&git_dir, &left_in)) {
+                    log::warn!("git: {} is not registered: {error}", left_in.display());
+                }
+            }
+        }
+        return Ok(Some(format!(
+            "a worktree whose removal was interrupted is still in {}, because {why}. Save what you need from it, then delete it. If you use a copy of it elsewhere, run 'git worktree repair <path>' with the path of the copy first",
+            left_in.display()
+        )));
+    }
+    Ok(Some(format!(
+        "a worktree whose removal was interrupted is still in {}, because {why}. Save what you need from it, then delete it",
+        left_in.display()
+    )))
+}
+
+fn register(git_dir: &GitDirectory, worktree: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    crate::moments::reach(crate::moments::Moment::BeforeAWorktreeIsRegistered);
+    git_dir
+        .register_at(&crate::repo::strip_verbatim_prefix(worktree.to_path_buf()))
+        .map_err(|error| error.to_string())
+}
+
+enum Reached {
+    WhereItIs,
+    Through(PathBuf),
+}
+
+struct Uses {
+    reached_by: Option<Reached>,
+    copy: Option<PathBuf>,
+}
+
+impl Uses {
+    fn to_register(
+        &self,
+        set_aside: &SetAside,
+        git_dir: &Path,
+        registered_at: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let is_used = |place: &Path| names_the_git_dir(place, git_dir);
+        if let Some(copy) = &self.copy {
+            let stays = registered_at.is_some_and(|place| {
+                same_directory(place, copy) || (is_used(place) && !is_where_it_is(set_aside, place))
+            });
+            return (!stays).then(|| copy.clone());
+        }
+        let reached = self.reached_by.as_ref()?;
+        if registered_at.is_some_and(is_used) {
+            return None;
+        }
+        let through = match reached {
+            Reached::Through(link) => Some(link).filter(|link| is_used(link)),
+            Reached::WhereItIs => None,
+        };
+        Some(
+            through
+                .cloned()
+                .unwrap_or_else(|| set_aside.checkout_path()),
+        )
+    }
+}
+
+fn told_in_use(left_in: &Path, reached: Reached) -> String {
+    let left_in = left_in.display();
+    match reached {
+        Reached::WhereItIs => format!(
+            "a worktree whose removal was interrupted is registered in {left_in}, so it was not deleted. To keep it, run 'git worktree move {left_in} <path>'. Otherwise save what you need from it, then delete it. If you use a copy of it elsewhere, run 'git worktree repair <path>' with the path of the copy first"
+        ),
+        Reached::Through(link) => format!(
+            "a worktree whose removal was interrupted is in {left_in} and still in use through {}, so it was not deleted. Paneflow looks at it again once that link is gone",
+            crate::repo::strip_verbatim_prefix(link.components().collect()).display()
+        ),
+    }
+}
+
+fn names_the_git_dir(folder: &Path, git_dir: &Path) -> bool {
+    worktree_git_dir(folder).is_some_and(|named| same_directory(&named, git_dir))
+}
+
+fn is_where_it_is(set_aside: &SetAside, place: &Path) -> bool {
+    let itself = set_aside.checkout_path();
+    place.file_name() == itself.file_name()
+        && place
+            .parent()
+            .is_some_and(|parent| same_directory(parent, &set_aside.path()))
+}
+
+fn uses_of(
+    set_aside: &SetAside,
+    git_dir: Option<&Path>,
+    registered_at: Option<&Path>,
+) -> Result<Uses, String> {
+    let link_in = |place: &Path| {
+        [place.to_path_buf(), place.join(".git")]
+            .into_iter()
+            .find(|path| set_aside.is_reached_by(path))
+    };
+    let mut link = None;
+    let mut copy = None;
+    if let Some(place) = registered_at.filter(|place| !is_where_it_is(set_aside, place)) {
+        let pointer = place.join(".git");
+        link = link_in(place);
+        if link.is_none()
+            && let Some(git_dir) = git_dir
+            && pointers::is_there(&pointer)?
+            && !pointer.is_dir()
+            && worktree_git_dir(place).is_none_or(|named| same_directory(&named, git_dir))
+        {
+            copy = Some(place.to_path_buf());
+        }
+    }
+    let private = set_aside.path();
+    for place in pointers::folder_entries(set_aside.was_in())? {
+        if place.file_name() == private.file_name() {
+            continue;
+        }
+        if let Some(found) = link_in(&place) {
+            link.get_or_insert(found);
+        } else if copy.is_none()
+            && git_dir.is_some_and(|git_dir| names_the_git_dir(&place, git_dir))
+        {
+            copy = Some(place);
+        }
+    }
+    let is_registered_here = registered_at.is_some_and(|place| is_where_it_is(set_aside, place));
+    let reached_by = link
+        .map(Reached::Through)
+        .or(is_registered_here.then_some(Reached::WhereItIs));
+    Ok(Uses { reached_by, copy })
+}
+
+fn has_lost_its_head(repo_root: &Path, place: &Path) -> bool {
+    let entries = registry_of(repo_root)
+        .and_then(|registry| pointers::folder_entries(&registry))
+        .unwrap_or_default();
+    let is_registered_at_the_place = |git_dir: &PathBuf| {
+        let parent = place.parent();
+        place_registered_in(git_dir).is_ok_and(|registered| {
+            registered.is_some_and(|registered| {
+                registered.file_name() == place.file_name()
+                    && registered
+                        .parent()
+                        .zip(parent)
+                        .is_some_and(|(one, other)| same_directory(one, other))
+            })
+        })
+    };
+    entries
+        .into_iter()
+        .filter(is_registered_at_the_place)
+        .any(|git_dir| pointers::is_there(&git_dir.join("HEAD")) == Ok(false))
+}
+
+fn registered_as(repo_root: &Path, record: &FolderIdentity) -> Result<Option<PathBuf>, String> {
+    let registry = registry_of(repo_root)?;
+    if !pointers::is_there(&registry)? {
+        return Ok(None);
+    }
+    let registry = std::fs::canonicalize(&registry)
+        .map_err(|error| pointers::cannot_read(&registry, &error))?;
+    let is_the_one =
+        |git_dir: &PathBuf| FolderIdentity::of(git_dir).is_ok_and(|found| found == *record);
+    Ok(pointers::folder_entries(&registry)?
+        .into_iter()
+        .find(is_the_one))
 }
 
 fn remove_empty_repo_dir(repo_root: &Path, worktree_path: &Path) {
@@ -1395,10 +1771,13 @@ fn remove_empty_repo_dir(repo_root: &Path, worktree_path: &Path) {
     };
     let managed =
         parent == worktrees_parent(repo_root) || parent == legacy_worktrees_parent(repo_root);
-    let empty = std::fs::read_dir(parent).is_ok_and(|mut entries| entries.next().is_none());
-    if managed && empty {
+    if managed && folder_is_empty(parent) {
         let _ = std::fs::remove_dir(parent);
     }
+}
+
+fn folder_is_empty(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 pub fn trim_to_limit(
@@ -1425,7 +1804,7 @@ pub fn trim_to_limit(
         if bound.contains(&wt.path) {
             continue;
         }
-        match snapshot_and_remove(&wt.repo_root, &wt.path) {
+        match snapshot_and_remove_known(&wt.repo_root, &wt.path, None) {
             Ok(snapshot) => {
                 log::info!(
                     "worktree trimmed past keep limit: {}{}",
@@ -1437,7 +1816,13 @@ pub fn trim_to_limit(
                 removed.push(wt.path);
                 excess -= 1;
             }
-            Err(e) => kept.push(kept_worktree_message(&wt.path, &e)),
+            Err(left) if left.is_gone => {
+                log::warn!("{}", left.why);
+                kept.push(left.why);
+                removed.push(wt.path);
+                excess -= 1;
+            }
+            Err(e) => kept.push(kept_worktree_message(&wt.path, &e.why)),
         }
     }
     (removed, kept)
@@ -1593,6 +1978,71 @@ pub fn branch_exists(repo_root: &Path, branch: &str) -> Result<bool, String> {
     Ok(reference_at(repo_root, &format!("refs/heads/{branch}"))?.is_some())
 }
 
+pub(crate) fn delete_untouched_branch(
+    repo_root: &Path,
+    branch: &str,
+    commit: &str,
+) -> Result<(), String> {
+    let reference = format!("refs/heads/{branch}");
+    match reference_at(repo_root, &reference)? {
+        None => return Ok(()),
+        Some(now) if now != commit => {
+            return Err("it no longer points to the commit Paneflow gave it".to_string());
+        }
+        Some(_) => {}
+    }
+    let used = list_worktrees(repo_root)?
+        .into_iter()
+        .find(|entry| entry.branch.as_deref() == Some(branch));
+    if let Some(entry) = used {
+        return Err(format!("it is checked out at {}", entry.path.display()));
+    }
+    if is_used_by_an_operation(repo_root, branch)? {
+        return Err("a rebase or a bisect uses it".to_string());
+    }
+    let delete = ["update-ref", "-d", &reference, commit];
+    run_git(repo_root, &delete, GIT_DEADLINE)?;
+    if let Err(error) = forget_the_tracking_of(repo_root, branch) {
+        log::warn!("git: cannot remove what the branch {branch} tracked: {error}");
+    }
+    Ok(())
+}
+
+fn is_used_by_an_operation(repo_root: &Path, branch: &str) -> Result<bool, String> {
+    let registry = registry_of(repo_root)?;
+    let main = registry.parent().unwrap_or(&registry).to_path_buf();
+    let reference = format!("refs/heads/{branch}");
+    for git_dir in pointers::folder_entries(&registry)?.iter().chain([&main]) {
+        for (file, named) in [
+            ("BISECT_START", branch),
+            ("rebase-apply/head-name", &reference),
+            ("rebase-merge/head-name", &reference),
+            ("rebase-merge/update-refs", &reference),
+        ] {
+            let content = pointers::read(&git_dir.join(file))?.unwrap_or_default();
+            if content.lines().any(|line| line == named) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn forget_the_tracking_of(repo_root: &Path, branch: &str) -> Result<(), String> {
+    let section = format!("branch.{branch}");
+    let list = ["config", "--local", "--list", "--name-only"];
+    let settings = probe_git(repo_root, &list, GIT_DEADLINE)?;
+    let is_of_the_branch = |name: &str| {
+        name.strip_prefix(&section)
+            .is_some_and(|rest| rest.starts_with('.') && !rest[1..].contains('.'))
+    };
+    if settings.lines().any(is_of_the_branch) {
+        let remove = ["config", "--local", "--remove-section", &section];
+        run_git(repo_root, &remove, GIT_DEADLINE)?;
+    }
+    Ok(())
+}
+
 pub fn list_branches(repo_root: &Path) -> Result<Vec<String>, String> {
     let stdout = probe_git(
         repo_root,
@@ -1653,6 +2103,7 @@ pub struct PreparedCheckout {
 }
 
 pub fn prepare_branch_checkout(repo_root: &Path, branch: &str) -> Result<PreparedCheckout, String> {
+    let kept = finish_earlier_removals(repo_root);
     let entries = list_worktrees(repo_root)?;
     match plan_branch_checkout(&entries, repo_root, branch)? {
         BranchCheckout::Existing(path) => {
@@ -1668,14 +2119,13 @@ pub fn prepare_branch_checkout(repo_root: &Path, branch: &str) -> Result<Prepare
             Ok(PreparedCheckout {
                 path,
                 created: false,
-                include_failures: Vec::new(),
+                include_failures: kept,
             })
         }
         BranchCheckout::Create(path) => {
             pointers::refuse_what_exists(&path, NOT_A_REGISTERED_WORKTREE)?;
-            let hold = work_tree::hold_for_a_new_worktree(repo_root, &path)?;
-            add_held_worktree(&hold, repo_root, branch, false, None)?;
-            let include_failures = copy_included_files(&hold).failures;
+            add_worktree_at(repo_root, &path, branch, false, None)?;
+            let include_failures = [kept, copy_include_files(repo_root, &path).failures].concat();
             Ok(PreparedCheckout {
                 path,
                 created: true,
@@ -1711,14 +2161,14 @@ pub fn create_branch_checkout(
     if branch_exists(repo_root, branch)? {
         return prepare_branch_checkout(repo_root, branch);
     }
+    let kept = finish_earlier_removals(repo_root);
     let entries = list_worktrees(repo_root)?;
     let path = match plan_branch_checkout(&entries, repo_root, branch)? {
         BranchCheckout::Existing(path) | BranchCheckout::Create(path) => path,
     };
     pointers::refuse_what_exists(&path, NOT_A_REGISTERED_WORKTREE)?;
-    let hold = work_tree::hold_for_a_new_worktree(repo_root, &path)?;
-    add_held_worktree(&hold, repo_root, branch, true, base)?;
-    let include_failures = copy_included_files(&hold).failures;
+    add_worktree_at(repo_root, &path, branch, true, base)?;
+    let include_failures = [kept, copy_include_files(repo_root, &path).failures].concat();
     Ok(PreparedCheckout {
         path,
         created: true,
@@ -1765,6 +2215,7 @@ pub fn create_detached_checkout(
 ) -> Result<PreparedCheckout, String> {
     let sha = resolve_base_commit(repo_root, base)?;
     let label = detached_checkout_label(base, &sha);
+    let kept = finish_earlier_removals(repo_root);
     let entries = list_worktrees(repo_root)?;
     let path = match plan_branch_checkout(&entries, repo_root, &label)? {
         BranchCheckout::Existing(path) | BranchCheckout::Create(path) => path,
@@ -1773,9 +2224,8 @@ pub fn create_detached_checkout(
         &path,
         "exists; remove it first or start from another commit",
     )?;
-    let hold = work_tree::hold_for_a_new_worktree(repo_root, &path)?;
-    add_detached_worktree(&hold, repo_root, &sha, &label)?;
-    let include_failures = copy_included_files(&hold).failures;
+    add_detached_worktree(repo_root, &path, &sha, &label)?;
+    let include_failures = [kept, copy_include_files(repo_root, &path).failures].concat();
     Ok(PreparedCheckout {
         path,
         created: true,
@@ -1784,65 +2234,50 @@ pub fn create_detached_checkout(
 }
 
 fn add_detached_worktree(
-    hold: &WorkTreeHold,
     repo_root: &Path,
+    path: &Path,
     sha: &str,
     label: &str,
 ) -> Result<(), String> {
-    if hold.is_beside_a_pane() {
-        let owner = owner_marker(repo_root, label);
-        return crate::beside::add(hold, &CheckedOut::Detached(sha), &owner).map(drop);
-    }
-    let (held_repo, held_path) = (hold.repository(), hold.work_tree());
-    refuse_files_of_withheld_filters(held_repo, FilteredFiles::WrittenByANewCheckoutOf(sha))?;
-    if let Some(parent) = held_path.parent() {
+    add_and_mark(repo_root, path, &["--detach"], &[sha], label)
+}
+
+fn add_and_mark(
+    repo_root: &Path,
+    path: &Path,
+    options: &[&str],
+    checked_out: &[&str],
+    label: &str,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    let path_s = held_path.to_string_lossy();
-    run_git(
-        held_repo,
-        &["worktree", "add", "--detach", &path_s, sha],
-        ADD_DEADLINE,
-    )
-    .map_err(|error| said_when_made(held_path, error))?;
-    if let Err(e) = own_a_new_checkout(hold, repo_root, label) {
-        let _ = remove_held_checkout(hold, held_repo, held_path, Removal::OnlyIfClean);
-        return Err(e);
-    }
-    Ok(())
+    let path_s = path.to_string_lossy();
+    let add = [&["worktree", "add"], options, &[&path_s], checked_out].concat();
+    run_git(repo_root, &add, ADD_DEADLINE).map_err(|error| said_when_made(path, error))?;
+    write_owner_marker(path, repo_root, label).inspect_err(|_| {
+        let _ = files_to_delete(repo_root, path)
+            .and_then(|files| remove_checkout(repo_root, path, Removal::OnlyIfClean, &files));
+    })
 }
 
 pub fn switch_checkout(repo_root: &Path, branch: &str, base: Option<&str>) -> Result<(), String> {
     let branch = branch.trim();
     if branch.is_empty() {
         let commit = resolve_base_commit(repo_root, base)?;
-        return switch(repo_root, &commit, &["--detach", &commit]);
+        return switch(repo_root, &["--detach", &commit]);
     }
     validate_branch_name(repo_root, branch)?;
     if branch_exists(repo_root, branch)? {
-        return switch(repo_root, branch, &[branch]);
+        return switch(repo_root, &[branch]);
     }
     let commit = resolve_base_commit(repo_root, base)?;
-    switch(repo_root, &commit, &["-c", branch, &commit])
+    switch(repo_root, &["-c", branch, &commit])
 }
 
-fn hold_for_a_switch(checkout: &Path, target: &str) -> Result<[WorkTreeHold; 2], String> {
-    let named = work_tree::hold(checkout, checkout)?;
-    let root = crate::repo::canonicalize_or(named.work_tree())
-        .ancestors()
-        .find(|dir| dir.join(".git").symlink_metadata().is_ok())
-        .map_or_else(|| named.work_tree().to_path_buf(), Path::to_path_buf);
-    let hold = work_tree::hold(named.work_tree(), &root)?;
-    hold.refuse_links_in_the_way_of(named.work_tree(), target)?;
-    Ok([named, hold])
-}
-
-fn switch(checkout: &Path, target: &str, args: &[&str]) -> Result<(), String> {
-    refuse_files_of_withheld_filters(checkout, FilteredFiles::WrittenBySwitchingTo(target))?;
-    let holds = hold_for_a_switch(checkout, target)?;
+fn switch(checkout: &Path, args: &[&str]) -> Result<(), String> {
     let args = [&["switch", "--quiet"], args].concat();
-    let checkout = holds[0].work_tree();
     let before = checked_out_in(checkout);
     let switched = run_git(checkout, &args, ADD_DEADLINE);
     switched.map(|_| ()).map_err(|error| {
@@ -1857,10 +2292,7 @@ pub fn switch_branch(
     deadline: Duration,
     output_cap: u64,
 ) -> Result<paneflow_process::BoundedOutput, String> {
-    refuse_files_of_withheld_filters(checkout, FilteredFiles::WrittenBySwitchingTo(branch))?;
-    let holds = hold_for_a_switch(checkout, branch)?;
     let mut command = git(GitProfile::UserAction, ["switch", "--quiet", "--", branch]);
-    let checkout = holds[0].work_tree();
     command.current_dir(checkout);
     let before = checked_out_in(checkout);
     let mut output =
@@ -1883,15 +2315,7 @@ pub fn create_branch_here(
     branch: &str,
 ) -> Result<(), String> {
     validate_new_branch_name(repo_root, branch)?;
-    let holds = hold_for_a_switch(worktree_path, "HEAD")?;
-    let args = ["switch", "--quiet", "-c", branch];
-    let checkout = holds[0].work_tree();
-    let before = checked_out_in(checkout);
-    let switched = run_git(checkout, &args, ADD_DEADLINE);
-    switched.map(|_| ()).map_err(|error| {
-        let told = said_when_switched(checkout, before);
-        told.map_or_else(|| error.clone(), |told| format!("{error}. {told}"))
-    })
+    switch(worktree_path, &["-c", branch])
 }
 
 fn said_when_made(worktree: &Path, error: String) -> String {
@@ -1925,56 +2349,25 @@ pub fn add_worktree(
     create_branch: bool,
     base: Option<&str>,
 ) -> Result<(), String> {
-    let hold = work_tree::hold_for_a_new_worktree(repo_root, path)?;
-    add_held_worktree(&hold, repo_root, branch, create_branch, base).map(drop)
+    finish_earlier_removals(repo_root);
+    add_worktree_at(repo_root, path, branch, create_branch, base).map(drop)
 }
 
-pub(crate) fn add_held_worktree(
-    hold: &WorkTreeHold,
+pub(crate) fn add_worktree_at(
     repo_root: &Path,
+    path: &Path,
     branch: &str,
     create_branch: bool,
     base: Option<&str>,
 ) -> Result<Option<String>, String> {
+    if !create_branch {
+        add_and_mark(repo_root, path, &[], &[branch], branch)?;
+        return Ok(None);
+    }
     let base = base.map(str::trim).filter(|b| !b.is_empty());
-    if hold.is_beside_a_pane() {
-        let checked_out = if create_branch {
-            CheckedOut::NewBranch { name: branch, base }
-        } else {
-            CheckedOut::Branch(branch)
-        };
-        return crate::beside::add(hold, &checked_out, &owner_marker(repo_root, branch)).map(Some);
-    }
-    let checked_out = if create_branch {
-        base.unwrap_or("HEAD")
-    } else {
-        branch
-    };
-    let (held_repo, held_path) = (hold.repository(), hold.work_tree());
-    refuse_files_of_withheld_filters(
-        held_repo,
-        FilteredFiles::WrittenByANewCheckoutOf(checked_out),
-    )?;
-    if let Some(parent) = held_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    }
-    let path_s = held_path.to_string_lossy();
-    let mut args: Vec<&str> = vec!["worktree", "add", &path_s];
-    if create_branch {
-        args.push("-b");
-    }
-    args.push(branch);
-    if create_branch && let Some(base) = base {
-        args.push(base);
-    }
-    run_git(held_repo, &args, ADD_DEADLINE).map_err(|error| said_when_made(held_path, error))?;
-    if let Err(e) = own_a_new_checkout(hold, repo_root, branch) {
-        let _ = remove_held_checkout(hold, held_repo, held_path, Removal::OnlyIfClean);
-        return Err(e);
-    }
-    let commit = || resolve_base_commit(held_repo, Some(&format!("refs/heads/{branch}"))).ok();
-    Ok(create_branch.then(commit).flatten())
+    let from: Vec<&str> = base.into_iter().collect();
+    add_and_mark(repo_root, path, &["-b", branch], &from, branch)?;
+    Ok(resolve_base_commit(repo_root, Some(&format!("refs/heads/{branch}"))).ok())
 }
 
 pub fn is_clean(worktree_path: &Path) -> Result<bool, String> {
@@ -2006,35 +2399,34 @@ pub(crate) fn is_clean_with_cap(worktree_path: &Path, output_cap: u64) -> Result
 }
 
 pub fn remove_worktree(repo_root: &Path, path: &Path) -> Result<(), String> {
-    let hold = work_tree::hold(repo_root, path)?;
-    let left_out = links_out_of(&hold)?;
-    refuse_a_removal_that_loses_work(&hold, &left_out)?;
-    if !holds_nothing_to_save(hold.repository(), hold.work_tree(), &left_out)? {
+    let files = files_to_delete(repo_root, path)?;
+    refuse_a_removal_that_loses_work(repo_root, path)?;
+    if !holds_nothing_to_save(repo_root, path)? {
+        let checkout = Checkout {
+            path,
+            git_dir: registered_git_dir(repo_root, path)?,
+        };
+        checkout.head_to_save()?;
         return Err(format!(
             "{} contains work that only a snapshot would keep",
             path.display()
         ));
     }
-    remove_held_checkout(
-        &hold,
-        hold.repository(),
-        hold.work_tree(),
-        Removal::OnlyIfClean,
-    )?;
+    remove_checkout(repo_root, path, Removal::OnlyIfClean, &files)?;
     remove_empty_repo_dir(repo_root, path);
     Ok(())
 }
 
 const PRUNE_EXPIRY: &str = "90.days.ago";
 
-pub fn prune(repo_root: &Path) -> Result<(), String> {
-    let hold = work_tree::hold_git_directory(repo_root)?;
+pub fn prune(repo_root: &Path) -> Result<Vec<String>, String> {
+    let kept = finish_earlier_removals(repo_root);
     run_git(
-        hold.repository(),
+        repo_root,
         &["worktree", "prune", "--expire", PRUNE_EXPIRY],
         GIT_DEADLINE,
     )
-    .map(|_| ())
+    .map(|_| kept)
 }
 
 pub(crate) const INCLUDE_FILE: &str = ".worktreeinclude";
@@ -2078,14 +2470,6 @@ pub(crate) fn included_by_default(files: impl Iterator<Item = String>) -> Vec<St
         .filter(|name| name.starts_with(".env"))
         .chain(DEFAULT_INCLUDES.iter().map(|name| (*name).to_string()))
         .collect()
-}
-
-pub(crate) fn copy_included_files(hold: &WorkTreeHold) -> IncludeCopy {
-    if hold.is_beside_a_pane() {
-        crate::beside::copy_include_files(hold)
-    } else {
-        copy_include_files(hold.repository(), hold.work_tree())
-    }
 }
 
 pub(crate) fn ensure_real_dirs(root: &Path, rel_dir: &Path) -> std::io::Result<()> {
@@ -2221,10 +2605,6 @@ pub fn copy_include_files(src_root: &Path, dst_root: &Path) -> IncludeCopy {
             Some(parent) => ensure_real_dirs(dst_root, parent),
             None => Ok(()),
         }
-        .and_then(|()| match src.parent() {
-            Some(parent) => refuse_a_way_out(parent).map_err(std::io::Error::other),
-            None => Ok(()),
-        })
         .and_then(|()| copy_tree(&src, &dst));
         match copied {
             Ok(()) => outcome.copied.push(rel),
@@ -2247,7 +2627,7 @@ pub struct WorktreeUsers {
 
 pub fn names_of(worktree: &Path) -> Vec<PathBuf> {
     std::iter::once(worktree.to_path_buf())
-        .chain(pointers::canonical(worktree).ok())
+        .chain(std::fs::canonicalize(worktree).ok())
         .collect()
 }
 
@@ -2346,7 +2726,9 @@ fn teardown_with(
             continue;
         }
         if !pointers::may_exist(&wt.path) {
-            let _ = prune(&wt.repo_root);
+            outcome
+                .messages
+                .extend(prune(&wt.repo_root).unwrap_or_default());
             outcome.removed.push(wt.path);
             continue;
         }
@@ -2359,6 +2741,11 @@ fn teardown_with(
                         .map(|s| format!(" (snapshot {})", s.reference))
                         .unwrap_or_default()
                 );
+                outcome.removed.push(wt.path);
+            }
+            Err(left) if left.is_gone => {
+                log::warn!("{}", left.why);
+                outcome.messages.push(left.why);
                 outcome.removed.push(wt.path);
             }
             Err(kept) => {
@@ -2407,7 +2794,6 @@ pub fn close_teardown(
 }
 
 pub(crate) const HOW_TO_CLEAR_IT: &str = "To clear it, save what you need from that folder and delete the folder. If 'git worktree list' still shows it, run 'git worktree unlock <path>' with that path if it is locked, then 'git worktree prune'";
-const SAVED_BEFORE_REMOVAL_FILE: &str = "paneflow-saved";
 pub(crate) const OWNER_MARKER_FILE: &str = "paneflow-owner";
 pub(crate) const NOT_A_REGISTERED_WORKTREE: &str =
     "exists but is not a registered worktree; remove it first";
@@ -2422,40 +2808,32 @@ pub struct Record {
 }
 
 pub fn worktree_git_dir(worktree_path: &Path) -> Option<PathBuf> {
-    let named = named_in_the_git_file_of(worktree_path)?;
-    place_named_in(&worktree_path.join(".git"), worktree_path, named).ok()
-}
-
-pub(crate) fn named_in_the_git_file_of(worktree_path: &Path) -> Option<String> {
     let contents = pointers::read(&worktree_path.join(".git")).ok()??;
     let named = contents.lines().next()?.strip_prefix("gitdir:")?.trim();
-    (!named.is_empty()).then(|| named.to_string())
+    (!named.is_empty()).then(|| worktree_path.join(named))
 }
 
 pub(crate) fn is_the_git_dir_of(git_dir: &Path, worktree_path: &Path) -> bool {
-    let file = git_dir.join("gitdir");
-    let Ok(Some(contents)) = pointers::read(&file) else {
-        return false;
-    };
-    place_named_in(&file, git_dir, without_line_end(&contents)).is_ok_and(|pointer| {
-        pointer
-            .parent()
-            .is_some_and(|named| same_directory(named, worktree_path))
-    })
+    place_registered_in(git_dir)
+        .is_ok_and(|place| place.is_some_and(|named| same_directory(&named, worktree_path)))
 }
 
 fn same_directory(left: &Path, right: &Path) -> bool {
-    match (pointers::canonical(left), pointers::canonical(right)) {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
 }
 
-pub fn registered_git_dir(repo_root: &Path, worktree_path: &Path) -> Result<PathBuf, String> {
-    let registry = repo_git_dir(repo_root)
+fn registry_of(repo_root: &Path) -> Result<PathBuf, String> {
+    repo_git_dir(repo_root)
         .and_then(|git_dir| crate::repo::resolve_main_git_dir(&git_dir))
-        .ok_or_else(|| format!("{} is not a git repository", repo_root.display()))?
-        .join("worktrees");
+        .map(|git_dir| git_dir.join("worktrees"))
+        .ok_or_else(|| format!("{} is not a git repository", repo_root.display()))
+}
+
+pub fn registered_git_dir(repo_root: &Path, worktree_path: &Path) -> Result<PathBuf, String> {
+    let registry = registry_of(repo_root)?;
     let registered = pointers::folder_entries(&registry)
         .unwrap_or_default()
         .into_iter()
@@ -2486,7 +2864,7 @@ pub fn legacy_owner_marker_path(worktree_path: &Path) -> PathBuf {
 }
 
 pub fn has_owner_marker(worktree_path: &Path) -> bool {
-    owner_marker_path(worktree_path).is_some_and(|marker| pointers::is_file(&marker))
+    owner_marker_path(worktree_path).is_some_and(|marker| marker.is_file())
         || matches!(
             pointers::read(&legacy_owner_marker_path(worktree_path)),
             Ok(Some(_))
@@ -2501,22 +2879,13 @@ pub fn migrate_owner_marker(worktree_path: &Path) -> bool {
     {
         return false;
     }
-    let hold = match work_tree::hold_for(worktree_path, worktree_path, Duration::ZERO) {
-        Ok(hold) => hold,
-        Err(error) => {
-            log::warn!("owner marker: {error}");
-            return false;
-        }
-    };
-    let worktree_path = hold.work_tree();
-    let legacy = legacy_owner_marker_path(worktree_path);
     let Some(git_dir) =
         worktree_git_dir(worktree_path).filter(|git_dir| is_the_git_dir_of(git_dir, worktree_path))
     else {
         return false;
     };
     let marker = git_dir.join(OWNER_MARKER_FILE);
-    if !pointers::is_file(&marker) {
+    if !marker.is_file() {
         let Ok(Some(contents)) = pointers::read(&legacy) else {
             return false;
         };
@@ -2561,8 +2930,7 @@ pub fn branch_slug(branch: &str) -> String {
 
 pub fn repo_git_dir(repo_root: &Path) -> Option<PathBuf> {
     let dot_git = repo_root.join(".git");
-    pointers::refuse_a_way_to_a_share(&dot_git).ok()?;
-    if pointers::is_dir(&dot_git) {
+    if dot_git.is_dir() {
         return Some(dot_git);
     }
     worktree_git_dir(repo_root)
@@ -2572,7 +2940,8 @@ pub fn path_starts_with(path: &Path, prefix: &Path) -> bool {
     if path.starts_with(prefix) {
         return true;
     }
-    let (Ok(path), Ok(prefix)) = (pointers::canonical(path), pointers::canonical(prefix)) else {
+    let (Ok(path), Ok(prefix)) = (std::fs::canonicalize(path), std::fs::canonicalize(prefix))
+    else {
         return false;
     };
     path.starts_with(prefix)
@@ -2586,7 +2955,7 @@ pub fn is_owned_worktree(repo_root: &Path, worktree_path: &Path) -> bool {
         return false;
     };
     path_starts_with(&git_dir, &admin_dir)
-        && owner_marker_path(worktree_path).is_some_and(|marker| pointers::is_file(&marker))
+        && owner_marker_path(worktree_path).is_some_and(|marker| marker.is_file())
 }
 
 pub fn record(
@@ -2665,7 +3034,7 @@ pub mod test_support {
 mod tests {
     use super::*;
     use crate::fixture;
-    use crate::hardening::{Moment, while_a_live_pane};
+    use crate::moments::{Moment, while_another_program};
 
     fn current_branch(checkout: &Path) -> Option<String> {
         probe_git(
@@ -3206,7 +3575,7 @@ mod tests {
                 held.take();
             }
         };
-        let removed = while_a_live_pane(release_once_refused, || {
+        let removed = while_another_program(release_once_refused, || {
             snapshot_and_remove(&repo_root, &path)
         });
 
@@ -3225,6 +3594,762 @@ mod tests {
     }
 
     #[test]
+    fn a_file_created_while_a_removal_waits_is_saved_before_it_is_deleted() {
+        let work = WorkInProgress::on_its_branch();
+        let folder =
+            folder_the_disk_lists_so_that_it(Leaves::AfterGitignore, &work.path, "*held-*/\n");
+        let held = std::cell::RefCell::new(Some(KeptFromDeletion::inside(&folder)));
+        let later = work.path.join("later.txt");
+        let write_then_release = move |moment| {
+            if moment == Moment::AfterARefusedDeletion && held.borrow_mut().take().is_some() {
+                std::fs::write(&later, "later\n").unwrap();
+            }
+        };
+
+        let removed = while_another_program(write_then_release, || {
+            snapshot_and_remove(&work.repo_root, &work.path)
+        });
+
+        if removed.is_err() {
+            assert!(work.path.join("later.txt").exists(), "{removed:?}");
+        }
+        let saved = removed.or_else(|_| snapshot_and_remove(&work.repo_root, &work.path));
+        let saved = saved.unwrap().expect("the work is saved");
+        assert!(!work.path.exists());
+        let file = format!("{}:later.txt", saved.commit);
+        let saved = crate::fixture::run(&work.repo_root, &["show", &file]);
+        assert_eq!(saved, "later\n");
+    }
+
+    #[test]
+    fn a_worktree_in_use_keeps_every_file_until_its_removal() {
+        for name in ["!held", "zheld"] {
+            let work = WorkInProgress::on_its_branch();
+            let folder = work.path.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("file"), "held\n").unwrap();
+            std::fs::write(work.path.join(".gitignore"), "*held/\n").unwrap();
+            let held = KeptFromDeletion::inside(&folder);
+
+            snapshot_and_remove(&work.repo_root, &work.path).expect_err("a file is held");
+
+            drop(held);
+            work.is_whole("a refused removal");
+            assert!(folder.join("file").is_file());
+            let beside = std::fs::read_dir(work.path.parent().unwrap()).unwrap();
+            assert_eq!(beside.count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_removal_cut_short_by_a_crash_gives_the_work_back_and_leaves_nothing() {
+        for (step, restores_first) in STEPS.into_iter().flat_map(|at| [(at, true), (at, false)]) {
+            let work = WorkInProgress::on_its_branch();
+            cut_by(move |moment| assert!(moment != step, "the crash"), &work);
+            assert!(!work.path.exists());
+            let parent = work.path.parent().unwrap().to_path_buf();
+            assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+            let saved = list_snapshots(&work.repo_root).unwrap();
+            assert_eq!(saved.len(), 1);
+
+            if !restores_first {
+                assert_eq!(prune(&work.repo_root), Ok(Vec::new()));
+                assert!(!parent.exists());
+                assert_eq!(list_worktrees(&work.repo_root).unwrap().len(), 1);
+            }
+            let restored = restore_snapshot(&work.repo_root, &saved[0]);
+
+            assert_eq!(restored, Ok(work.path.clone()));
+            work.is_whole("restored after a crash");
+            assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        }
+    }
+
+    const STEPS: [Moment; 3] = [
+        Moment::BetweenDeletions,
+        Moment::BeforeTheGitDirectoryGoes,
+        Moment::BeforeTheFilesGo,
+    ];
+
+    fn removed_folder(work: &WorkInProgress) -> PathBuf {
+        let private = work.path.with_file_name(".paneflow-removed-0");
+        private.join("worktree")
+    }
+
+    fn cut_at(step: Moment, work: &WorkInProgress) -> PathBuf {
+        cut_by(move |moment| assert!(moment != step, "the crash"), work);
+        removed_folder(work)
+    }
+
+    #[test]
+    fn work_added_after_a_crash_is_kept_and_told_whatever_the_step() {
+        for step in STEPS {
+            let work = WorkInProgress::on_its_branch();
+            let left = cut_at(step, &work);
+            std::fs::write(left.join("later.txt"), "later\n").unwrap();
+
+            for time in 0..2 {
+                let told = prune(&work.repo_root).unwrap();
+
+                let when = format!("{step:?}, time {time}: {told:?}");
+                let is_back = step == Moment::BetweenDeletions;
+                let place = if is_back { &work.path } else { &left };
+                let later = std::fs::read_to_string(place.join("later.txt"));
+                assert_eq!(later.unwrap(), "later\n", "{when}");
+                if is_back {
+                    work.is_whole(&when);
+                    assert_eq!(told.len(), 1 - time, "{when}");
+                } else {
+                    assert_eq!(told.len(), 1, "{when}");
+                }
+                let place = place.to_string_lossy();
+                assert!(told.iter().all(|told| told.contains(&*place)), "{when}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_changed_after_a_crash_is_kept_even_with_its_size_and_its_date() {
+        let work = WorkInProgress::on_its_branch();
+        let left = cut_at(Moment::BetweenDeletions, &work);
+        let notes = std::fs::File::options()
+            .write(true)
+            .open(left.join("notes.txt"))
+            .unwrap();
+        let written = notes.metadata().unwrap().modified().unwrap();
+        std::io::Write::write_all(&mut &notes, b"UNTRACKED\n").unwrap();
+        notes.set_modified(written).unwrap();
+        drop(notes);
+
+        assert_eq!(prune(&work.repo_root).unwrap().len(), 1);
+
+        let notes = std::fs::read_to_string(work.path.join("notes.txt"));
+        assert_eq!(notes.unwrap(), "UNTRACKED\n");
+    }
+
+    #[test]
+    fn a_commit_made_on_a_detached_head_after_a_crash_is_kept() {
+        let work = WorkInProgress::on_its_branch();
+        crate::fixture::run(&work.path, &["switch", "-q", "--detach"]);
+        let left = cut_at(Moment::BetweenDeletions, &work);
+        crate::fixture::commit_all(&left, "after the crash");
+        let commit = crate::fixture::run(&left, &["rev-parse", "HEAD"]);
+
+        let told = prune(&work.repo_root).unwrap();
+
+        assert_eq!(told.len(), 1, "{told:?}");
+        let kept = crate::fixture::run(&work.path, &["rev-parse", "HEAD"]);
+        assert_eq!(kept, commit);
+        assert_eq!(list_worktrees(&work.repo_root).unwrap()[1].path, work.path);
+    }
+
+    #[test]
+    fn a_changed_worktree_whose_place_is_taken_stays_registered_where_it_is() {
+        let work = WorkInProgress::on_its_branch();
+        let left = cut_at(Moment::BetweenDeletions, &work);
+        std::fs::write(left.join("later.txt"), "later\n").unwrap();
+        std::fs::create_dir(&work.path).unwrap();
+        std::fs::write(work.path.join("mine"), "mine\n").unwrap();
+
+        for _ in 0..2 {
+            let told = prune(&work.repo_root).unwrap();
+
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(told[0].contains(&*left.to_string_lossy()), "{told:?}");
+            crate::fixture::run(&work.repo_root, &["worktree", "prune", "--expire", "now"]);
+            crate::fixture::run(&left, &["status", "--porcelain"]);
+            assert!(left.join("later.txt").is_file());
+            assert!(work.path.join("mine").is_file());
+        }
+    }
+
+    fn copy_worktree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for file in std::fs::read_dir(from).unwrap().flatten() {
+            std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_worktree_put_back_in_use_keeps_its_registration_wherever_it_is() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum PutBack {
+            InItsPlace,
+            BesideIt,
+            Elsewhere,
+            AfterItsFolderWasRegistered,
+        }
+        for put_back in [
+            PutBack::InItsPlace,
+            PutBack::BesideIt,
+            PutBack::Elsewhere,
+            PutBack::AfterItsFolderWasRegistered,
+        ] {
+            for is_changed in [false, true] {
+                let work = WorkInProgress::on_its_branch();
+                crate::fixture::run(&work.path, &["switch", "-q", "--detach"]);
+                let left = cut_at(Moment::BetweenDeletions, &work);
+                if is_changed {
+                    std::fs::write(left.join("later.txt"), "later\n").unwrap();
+                }
+                let live = match put_back {
+                    PutBack::InItsPlace | PutBack::AfterItsFolderWasRegistered => work.path.clone(),
+                    PutBack::BesideIt => work.path.with_file_name("beside"),
+                    PutBack::Elsewhere => work._tmp.path().join("elsewhere"),
+                };
+                if put_back == PutBack::AfterItsFolderWasRegistered {
+                    let left = left.to_str().unwrap();
+                    crate::fixture::run(&work.repo_root, &["worktree", "repair", left]);
+                }
+                copy_worktree(&left, &live);
+                if put_back == PutBack::Elsewhere {
+                    let live = live.to_str().unwrap();
+                    crate::fixture::run(&work.repo_root, &["worktree", "repair", live]);
+                }
+                crate::fixture::commit_all(&live, "after it was put back");
+                let commit = crate::fixture::run(&live, &["rev-parse", "HEAD"]);
+
+                let told = prune(&work.repo_root).unwrap();
+
+                let when = format!("{put_back:?}, changed: {is_changed}, {told:?}");
+                let was_rewritten = put_back == PutBack::AfterItsFolderWasRegistered;
+                let is_kept = is_changed || was_rewritten;
+                assert_eq!(told.len(), usize::from(is_kept), "{when}");
+                assert_eq!(left.exists(), is_kept, "{when}");
+                if is_kept {
+                    std::fs::remove_dir_all(left.parent().unwrap()).unwrap();
+                }
+                crate::fixture::run(&work.repo_root, &["worktree", "prune", "--expire", "now"]);
+                let kept = crate::fixture::run(&live, &["rev-parse", "HEAD"]);
+                assert_eq!(kept, commit, "{when}");
+                assert!(registered_git_dir(&work.repo_root, &live).is_ok(), "{when}");
+            }
+        }
+    }
+
+    fn link_to(target: &Path, at: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, at).unwrap();
+        #[cfg(windows)]
+        if target.is_dir() {
+            std::os::windows::fs::symlink_dir(target, at).unwrap();
+        } else {
+            std::os::windows::fs::symlink_file(target, at).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    fn junction_to(target: &Path, at: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([at, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[cfg(unix)]
+    fn junction_to(target: &Path, at: &Path) {
+        link_to(target, at);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Reached {
+        FromItsPlace,
+        FromItsPlaceByAJunction,
+        FromBesideIt,
+        ThroughSeveralLinks,
+        ThroughItsPrivateFolder,
+        ThroughItsGitFile,
+        FromElsewhere,
+        WhereItIs,
+    }
+
+    const EVERY_WAY: [Reached; 8] = [
+        Reached::FromItsPlace,
+        Reached::FromItsPlaceByAJunction,
+        Reached::FromBesideIt,
+        Reached::ThroughSeveralLinks,
+        Reached::ThroughItsPrivateFolder,
+        Reached::ThroughItsGitFile,
+        Reached::FromElsewhere,
+        Reached::WhereItIs,
+    ];
+
+    impl Reached {
+        fn reach(self, work: &WorkInProgress, left: &Path) -> (PathBuf, Option<PathBuf>) {
+            let beside = work.path.with_file_name("beside");
+            let elsewhere = work._tmp.path().join("elsewhere");
+            let place = work.path.clone();
+            match self {
+                Self::FromItsPlace => link_to(left, &place),
+                Self::FromItsPlaceByAJunction => junction_to(left, &place),
+                Self::FromBesideIt => {
+                    link_to(left, &beside);
+                    return (beside.clone(), Some(beside));
+                }
+                Self::ThroughSeveralLinks => {
+                    link_to(left, &elsewhere);
+                    let between = work._tmp.path().join("between");
+                    link_to(&elsewhere, &between);
+                    link_to(&between, &place);
+                }
+                Self::ThroughItsPrivateFolder => {
+                    link_to(left.parent().unwrap(), &beside);
+                    return (beside.join("worktree"), Some(beside));
+                }
+                Self::ThroughItsGitFile => {
+                    copy_worktree(left, &place);
+                    std::fs::remove_file(place.join(".git")).unwrap();
+                    link_to(&left.join(".git"), &place.join(".git"));
+                    return (place.clone(), Some(place.join(".git")));
+                }
+                Self::FromElsewhere => {
+                    link_to(left, &elsewhere);
+                    let link = elsewhere.to_str().unwrap();
+                    crate::fixture::run(&work.repo_root, &["worktree", "repair", link]);
+                    return (elsewhere, None);
+                }
+                Self::WhereItIs => {
+                    let left = left.to_str().unwrap();
+                    crate::fixture::run(&work.repo_root, &["worktree", "repair", left]);
+                    return (left.into(), None);
+                }
+            }
+            (place.clone(), Some(place))
+        }
+    }
+
+    #[test]
+    fn a_removed_folder_in_use_through_a_link_is_never_deleted() {
+        for way in EVERY_WAY {
+            for is_committed in [false, true] {
+                let work = WorkInProgress::on_its_branch();
+                crate::fixture::run(&work.path, &["switch", "-q", "--detach"]);
+                let left = cut_at(Moment::BetweenDeletions, &work);
+                let (used, link) = way.reach(&work, &left);
+                if is_committed {
+                    crate::fixture::commit_all(&used, "after it was put back");
+                }
+                let commit = crate::fixture::run(&used, &["rev-parse", "HEAD"]);
+                let status = crate::fixture::run(&used, &["status", "--porcelain"]);
+
+                for _ in 0..2 {
+                    let told = prune(&work.repo_root).unwrap();
+
+                    let when = format!("{way:?}, committed: {is_committed}, {told:?}");
+                    assert_eq!(told.len(), 1, "{when}");
+                    if let Some(link) = &link {
+                        assert!(told[0].contains(&*link.to_string_lossy()), "{when}");
+                    }
+                    let expired = ["worktree", "prune", "--expire", "now"];
+                    crate::fixture::run(&work.repo_root, &expired);
+                    let read = |args: &[&str]| crate::fixture::run(&used, args);
+                    assert_eq!(read(&["rev-parse", "HEAD"]), commit, "{when}");
+                    assert_eq!(read(&["status", "--porcelain"]), status, "{when}");
+                    assert!(left.join("notes.txt").is_file(), "{when}");
+                }
+
+                if way == Reached::FromItsPlace {
+                    std::fs::remove_dir(&work.path)
+                        .or_else(|_| std::fs::remove_file(&work.path))
+                        .unwrap();
+                    prune(&work.repo_root).unwrap();
+                    assert!(!left.exists());
+                    if is_committed {
+                        let kept = crate::fixture::run(&work.path, &["rev-parse", "HEAD"]);
+                        assert_eq!(kept, commit);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_removed_folder_without_its_git_directory_is_kept_while_a_link_leads_to_it() {
+        for step in [Moment::BeforeTheGitDirectoryGoes, Moment::BeforeTheFilesGo] {
+            let work = WorkInProgress::on_its_branch();
+            let left = cut_at(step, &work);
+            let link = work.path.with_file_name("beside");
+            link_to(&left, &link);
+
+            let told = prune(&work.repo_root).unwrap();
+
+            assert_eq!(told.len(), 1, "{step:?}: {told:?}");
+            assert!(link.join("notes.txt").is_file(), "{step:?}: {told:?}");
+        }
+    }
+
+    #[test]
+    fn a_neighbor_that_names_another_worktree_at_the_last_moment_takes_nothing_from_it() {
+        let work = WorkInProgress::on_its_branch();
+        let other = create_branch_checkout(&work.repo_root, "feat/other", None)
+            .unwrap()
+            .path;
+        let left = cut_at(Moment::BetweenDeletions, &work);
+        let beside = work.path.with_file_name("beside");
+        copy_worktree(&left, &beside);
+        let named = std::fs::read(other.join(".git")).unwrap();
+        let pointer = beside.join(".git");
+        let point_elsewhere = move |moment| {
+            if moment == Moment::BeforeAWorktreeIsRegistered {
+                std::fs::write(&pointer, &named).unwrap();
+            }
+        };
+
+        while_another_program(point_elsewhere, || prune(&work.repo_root)).unwrap();
+
+        let git_dir = worktree_git_dir(&other).unwrap();
+        assert!(is_the_git_dir_of(&git_dir, &other));
+    }
+
+    #[test]
+    fn a_snapshot_is_restored_after_a_crash_at_any_step_even_beside_later_work() {
+        for step in [Moment::BeforeTheGitDirectoryGoes, Moment::BeforeTheFilesGo] {
+            for is_deleted_first in [false, true] {
+                let work = WorkInProgress::on_its_branch();
+                let left = cut_at(step, &work);
+                std::fs::write(left.join("later.txt"), "later\n").unwrap();
+                if is_deleted_first {
+                    std::fs::remove_dir_all(left.parent().unwrap()).unwrap();
+                }
+                let saved = list_snapshots(&work.repo_root).unwrap();
+
+                let restored = restore_snapshot(&work.repo_root, &saved[0]);
+
+                let when = format!("{step:?}, deleted first: {is_deleted_first}");
+                assert_eq!(restored, Ok(work.path.clone()), "{when}");
+                work.is_whole(&when);
+                assert_eq!(left.join("later.txt").exists(), !is_deleted_first, "{when}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_written_at_any_step_of_a_removal_is_saved_or_left_and_told() {
+        let steps = [Moment::BeforeTheFolderMoves].into_iter().chain(STEPS);
+        for step in steps {
+            let work = WorkInProgress::on_its_branch();
+            let (path, left) = (work.path.clone(), removed_folder(&work));
+            let is_written = std::rc::Rc::new(std::cell::Cell::new(false));
+            let written = std::rc::Rc::clone(&is_written);
+            let write = move |moment| {
+                if moment == step && !written.replace(true) {
+                    let place = if left.exists() { &left } else { &path };
+                    std::fs::write(place.join("later.txt"), "later\n").unwrap();
+                }
+            };
+
+            let removed =
+                while_another_program(write, || snapshot_and_remove(&work.repo_root, &work.path));
+
+            assert!(is_written.get(), "{step:?}");
+            let when = format!("{step:?}: {removed:?}");
+            match removed {
+                Ok(saved) => {
+                    let file = format!("{}:later.txt", saved.expect(&when).commit);
+                    let saved = crate::fixture::run(&work.repo_root, &["show", &file]);
+                    assert_eq!(saved, "later\n", "{when}");
+                    assert!(!work.path.exists(), "{when}");
+                }
+                Err(told) => {
+                    let left = removed_folder(&work);
+                    assert!(left.join("later.txt").is_file(), "{when}");
+                    assert!(told.contains("later.txt"), "{when}");
+                    assert!(told.contains(".paneflow-removed-0"), "{when}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_branch_is_checked_out_again_right_after_a_crash() {
+        for is_changed in [false, true] {
+            let work = WorkInProgress::on_its_branch();
+            let left = cut_at(Moment::BetweenDeletions, &work);
+            if is_changed {
+                std::fs::write(left.join("later.txt"), "later\n").unwrap();
+            }
+
+            let again = create_branch_checkout(&work.repo_root, "feat/slow", None).unwrap();
+
+            assert_eq!(again.path, work.path);
+            assert_eq!(again.created, !is_changed);
+            assert_eq!(again.include_failures.len(), usize::from(is_changed));
+            assert_eq!(work.path.join("later.txt").is_file(), is_changed);
+        }
+    }
+
+    #[test]
+    fn files_that_share_their_contents_are_all_deleted() {
+        let work = WorkInProgress::on_its_branch();
+        std::fs::write(work.path.join("one"), "shared\n").unwrap();
+        for other in ["two", "three"] {
+            std::fs::hard_link(work.path.join("one"), work.path.join(other)).unwrap();
+        }
+
+        work.remove();
+
+        assert!(!work.path.exists() && !removed_folder(&work).exists());
+    }
+
+    #[test]
+    fn a_private_folder_left_before_anything_moved_is_cleared() {
+        let work = WorkInProgress::on_its_branch();
+        let parent = work.path.parent().unwrap();
+        for (at, files) in [
+            &[][..],
+            &["paneflow-saved"],
+            &[
+                "paneflow-saved",
+                "paneflow-git-directory",
+                "paneflow-renamed",
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let folder = parent.join(format!(".paneflow-removed-{at}"));
+            std::fs::create_dir(&folder).unwrap();
+            for file in files {
+                std::fs::write(folder.join(file), "cut").unwrap();
+            }
+        }
+
+        assert_eq!(prune(&work.repo_root), Ok(Vec::new()));
+
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+        work.is_whole("beside cleared folders");
+    }
+
+    #[test]
+    fn a_crash_is_finished_for_a_worktree_moved_out_of_the_managed_folder() {
+        let work = WorkInProgress::on_its_branch();
+        let elsewhere = work._tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let moved = elsewhere.join("moved");
+        let (from, to) = (work.path.to_str().unwrap(), moved.to_str().unwrap());
+        crate::fixture::run(&work.repo_root, &["worktree", "move", from, to]);
+        let crash = |moment| assert!(moment != Moment::BetweenDeletions, "the crash");
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            while_another_program(crash, || snapshot_and_remove(&work.repo_root, &moved))
+        }));
+        while_another_program(|_| (), || ());
+        crashed.expect_err("the removal is cut");
+
+        assert_eq!(prune(&work.repo_root), Ok(Vec::new()));
+
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert_eq!(list_worktrees(&work.repo_root).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_paneflow_did_not_rename_is_never_deleted_whatever_its_name() {
+        let work = WorkInProgress::on_its_branch();
+        let legacy = legacy_worktrees_parent(&work.repo_root);
+        std::fs::create_dir_all(&legacy).unwrap();
+        let parents = [work.path.parent().unwrap().to_path_buf(), legacy];
+        let mut mine = Vec::new();
+        for parent in &parents {
+            for name in [".paneflow-removed-0", ".paneflow-removed-0-feat-slow"] {
+                std::fs::create_dir_all(parent.join(name).join("worktree")).unwrap();
+                mine.push(parent.join(name).join("worktree/mine"));
+                std::fs::write(mine.last().unwrap(), "mine\n").unwrap();
+            }
+        }
+        let crash = |moment| assert!(moment != Moment::BetweenDeletions, "the crash");
+        cut_by(crash, &work);
+        let genuine = parents[0].join(".paneflow-removed-1");
+        let copy = parents[0].join(".paneflow-removed-2");
+        if genuine.exists() {
+            std::fs::create_dir_all(copy.join("worktree")).unwrap();
+            for file in std::fs::read_dir(&genuine).unwrap().flatten() {
+                if file.path().is_file() {
+                    std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+                }
+            }
+            mine.push(copy.join("worktree/mine"));
+            std::fs::write(mine.last().unwrap(), "mine\n").unwrap();
+        }
+
+        prune(&work.repo_root).unwrap();
+
+        for file in &mine {
+            assert!(file.is_file(), "{}", file.display());
+        }
+        assert!(copy.exists() && !genuine.exists());
+    }
+
+    fn cut_by(crash: impl Fn(Moment) + 'static, work: &WorkInProgress) {
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            while_another_program(crash, || snapshot_and_remove(&work.repo_root, &work.path))
+        }));
+        while_another_program(|_| (), || ());
+        crashed.expect_err("the removal is cut");
+    }
+
+    struct Undeletable {
+        #[cfg(windows)]
+        _file: std::fs::File,
+        #[cfg(unix)]
+        folder: PathBuf,
+    }
+
+    impl Undeletable {
+        fn left_in(parent: &Path) -> Self {
+            let left = std::fs::read_dir(parent).unwrap().flatten();
+            let left = left.map(|entry| entry.path()).find(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with(".paneflow-removed-")
+            });
+            let left = left.expect("the removed worktree");
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                let inside = left.join("worktree");
+                let checkout = if inside.is_dir() { inside } else { left };
+                let mut opening = std::fs::OpenOptions::new();
+                opening.read(true).share_mode(0);
+                Self {
+                    _file: opening.open(checkout.join("notes.txt")).unwrap(),
+                }
+            }
+            #[cfg(unix)]
+            {
+                set_mode(&left, 0o500);
+                Self { folder: left }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Undeletable {
+        fn drop(&mut self) {
+            set_mode(&self.folder, 0o700);
+        }
+    }
+
+    fn remove_leaving_a_part(
+        work: &WorkInProgress,
+    ) -> (
+        std::rc::Rc<std::cell::RefCell<Option<Undeletable>>>,
+        Teardown,
+    ) {
+        let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let holds = std::rc::Rc::clone(&held);
+        let parent = work.path.parent().unwrap().to_path_buf();
+        let hold = move |moment| {
+            if moment == Moment::BetweenDeletions {
+                *holds.borrow_mut() = Some(Undeletable::left_in(&parent));
+            }
+        };
+        let outcome = while_another_program(hold, || {
+            teardown_all(vec![ManagedWorktree {
+                path: work.path.clone(),
+                repo_root: work.repo_root.clone(),
+                branch: "feat/slow".into(),
+                teardown: TeardownPolicy::Auto,
+            }])
+        });
+        (held, outcome)
+    }
+
+    #[test]
+    fn a_removal_that_leaves_a_part_says_where_and_the_next_one_ends_it() {
+        let work = WorkInProgress::on_its_branch();
+        let (held, outcome) = remove_leaving_a_part(&work);
+
+        assert!(!work.path.exists());
+        assert_eq!(outcome.removed, std::slice::from_ref(&work.path));
+        assert!(outcome.kept.is_empty(), "{outcome:?}");
+        let [message] = outcome.messages.as_slice() else {
+            panic!("one message: {:?}", outcome.messages);
+        };
+        assert!(message.contains(".paneflow-removed-"), "{message}");
+
+        held.borrow_mut().take();
+        let saved = list_snapshots(&work.repo_root).unwrap();
+        assert_eq!(
+            restore_snapshot(&work.repo_root, &saved[0]),
+            Ok(work.path.clone())
+        );
+        work.is_whole("restored");
+        let beside = std::fs::read_dir(work.path.parent().unwrap()).unwrap();
+        assert_eq!(beside.count(), 1);
+    }
+
+    #[test]
+    fn a_part_left_by_a_removal_never_costs_a_later_worktree_its_git_directory() {
+        let work = WorkInProgress::on_its_branch();
+        let (held, _) = remove_leaving_a_part(&work);
+        let again = create_branch_checkout(&work.repo_root, "feat/slow", None);
+        assert_eq!(again.unwrap().path, work.path);
+        let git_dir = registered_git_dir(&work.repo_root, &work.path).unwrap();
+        let elsewhere = work._tmp.path().join("elsewhere");
+        std::fs::rename(&work.path, &elsewhere).unwrap();
+
+        prune(&work.repo_root).unwrap();
+        held.borrow_mut().take();
+        prune(&work.repo_root).unwrap();
+
+        assert!(git_dir.join("index").is_file());
+        crate::fixture::run(&elsewhere, &["status", "--porcelain"]);
+    }
+
+    #[test]
+    fn a_removed_worktree_the_user_takes_back_keeps_its_git_directory() {
+        let work = WorkInProgress::on_its_branch();
+        let git_dir = registered_git_dir(&work.repo_root, &work.path).unwrap();
+        cut_by(
+            |moment| assert!(moment != Moment::BetweenDeletions, "the crash"),
+            &work,
+        );
+        let left = work.path.with_file_name(".paneflow-removed-0");
+        std::fs::rename(left.join("worktree"), &work.path).unwrap();
+
+        prune(&work.repo_root).unwrap();
+
+        assert!(git_dir.join("index").is_file());
+        work.is_whole("taken back by the user");
+        assert!(!left.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_file_shared_with_a_store_stays_read_only_there() {
+        let work = WorkInProgress::on_its_branch();
+        let stored = work._tmp.path().join("stored");
+        std::fs::write(&stored, "stored\n").unwrap();
+        std::fs::hard_link(&stored, work.path.join("linked")).unwrap();
+        let mut permissions = stored.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&stored, permissions).unwrap();
+
+        work.remove();
+
+        assert!(!work.path.exists());
+        let mut permissions = stored.metadata().unwrap().permissions();
+        assert!(permissions.readonly());
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&stored, permissions).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_with_the_longest_name_a_disk_takes_is_removed() {
+        let work = WorkInProgress::on_its_branch();
+        let long = work.path.with_file_name("x".repeat(250));
+        let (from, to) = (work.path.to_str().unwrap(), long.to_str().unwrap());
+        crate::fixture::run(&work.repo_root, &["worktree", "move", from, to]);
+
+        let removed = snapshot_and_remove(&work.repo_root, &long);
+
+        assert!(removed.is_ok_and(|saved| saved.is_some()));
+        assert!(!long.exists());
+    }
+
+    #[test]
     fn what_took_the_place_of_a_checkout_just_before_its_deletion_is_kept() {
         for is_a_link in [true, false] {
             let tmp = tempfile::tempdir().expect("tempdir");
@@ -3236,6 +4361,8 @@ mod tests {
                 .path;
             let git_dir = registered_git_dir(&repo_root, &path).expect("its git directory");
             let checkout = KnownFolder::at(&path).expect("the checkout");
+            let files = deletion::files_of(&checkout.real, &git_dir.canonicalize().unwrap());
+            let files = files.expect("its files");
             let aside = tmp.path().join("aside");
             std::fs::rename(&path, &aside).expect("move it aside");
             let other = tmp.path().join("other");
@@ -3247,7 +4374,7 @@ mod tests {
                 paneflow_home::links::link_directory(&other, &path).expect("a link");
             }
 
-            let refused = delete_checkout(&checkout, &git_dir);
+            let refused = delete_checkout(&checkout, &git_dir, &files, &repo_root);
 
             assert!(refused.is_err(), "{refused:?}");
             assert!(real.join("keep.txt").is_file());
@@ -3851,6 +4978,9 @@ mod tests {
             }
             #[cfg(unix)]
             {
+                let is_checked_out = |folder: &&Path| folder.join(".git").exists();
+                let checkout = folder.ancestors().filter(is_checked_out).last();
+                let folder = checkout.and_then(Path::parent).expect("a worktree");
                 set_mode(folder, 0o500);
                 Self {
                     folder: folder.to_path_buf(),
@@ -3872,27 +5002,68 @@ mod tests {
         std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum Leaves {
+        BeforeGitignore,
+        AfterGitignore,
+    }
+
+    fn folder_the_disk_lists_so_that_it(leaves: Leaves, parent: &Path, gitignore: &str) -> PathBuf {
+        let rules = parent.join(".gitignore");
+        for at in 0..256 {
+            let name = format!("{}held-{at}", if at % 2 == 0 { "!" } else { "" });
+            let folder = parent.join(&name);
+            let _ = std::fs::remove_file(&rules);
+            if at % 4 < 2 {
+                std::fs::create_dir(&folder).unwrap();
+            }
+            std::fs::write(&rules, gitignore).unwrap();
+            if at % 4 >= 2 {
+                std::fs::create_dir(&folder).unwrap();
+            }
+            let listed: Vec<_> = std::fs::read_dir(parent)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            let place = |path: &Path| listed.iter().position(|listed| listed == path);
+            let is_reached_from_the_end_after_the_rules = place(&folder) < place(&rules);
+            if is_reached_from_the_end_after_the_rules == matches!(leaves, Leaves::AfterGitignore) {
+                std::fs::write(folder.join("file"), "held\n").unwrap();
+                return folder;
+            }
+            std::fs::remove_dir(&folder).unwrap();
+        }
+        panic!("the disk lists no folder where the test needs it");
+    }
+
     #[test]
     fn repeated_removals_save_the_same_work_once_and_the_last_snapshot_holds_all_of_it() {
+        save_the_same_work_once(Leaves::AfterGitignore);
+    }
+
+    #[test]
+    fn repeated_removals_that_reach_the_gitignore_last_save_the_same_work_once() {
+        save_the_same_work_once(Leaves::BeforeGitignore);
+    }
+
+    fn save_the_same_work_once(leaves: Leaves) {
         let work = WorkInProgress::on_its_branch();
-        std::fs::create_dir(work.path.join("held")).unwrap();
-        std::fs::write(work.path.join(".gitignore"), "held/\n").unwrap();
-        std::fs::write(work.path.join("held/file"), "held\n").unwrap();
+        let folder = folder_the_disk_lists_so_that_it(leaves, &work.path, "*held-*/\n");
         for at in 0..20 {
             std::fs::write(work.path.join(format!("draft-{at}")), "draft\n").unwrap();
         }
         let refused = || {
-            let held = KeptFromDeletion::inside(&work.path.join("held"));
+            let held = KeptFromDeletion::inside(&folder);
             snapshot_and_remove(&work.repo_root, &work.path).expect_err("a file is held");
             drop(held);
             list_snapshots(&work.repo_root).expect("list")
         };
 
         let first = refused();
-        assert_eq!(first.len(), 1);
+        assert_eq!(first.len(), 1, "{leaves:?}");
         for _ in 0..2 {
             std::thread::sleep(Duration::from_millis(1_100));
-            assert_eq!(refused(), first);
+            assert_eq!(refused(), first, "{leaves:?}");
         }
         std::fs::write(work.path.join("later.txt"), "later\n").unwrap();
         std::thread::sleep(Duration::from_millis(1_100));
@@ -3921,7 +5092,6 @@ mod tests {
         snapshot_and_remove(&work.repo_root, &work.path).expect_err("a file is held");
         drop(held);
 
-        forget_what_was_saved(&work.repo_root, &work.path).unwrap();
         let _ = std::fs::remove_file(work.path.join("notes.txt"));
         std::fs::write(work.path.join("later.txt"), "later\n").unwrap();
         let snapshot = work.remove();
@@ -3953,19 +5123,60 @@ mod tests {
 
     #[test]
     fn a_clean_worktree_removed_in_two_times_leaves_no_snapshot_of_missing_files() {
-        let work = WorkInProgress::on_its_branch();
-        std::fs::create_dir(work.path.join("held")).unwrap();
-        std::fs::write(work.path.join(".gitignore"), "held/\n").unwrap();
-        std::fs::write(work.path.join("held/file"), "held\n").unwrap();
+        for leaves in [Leaves::BeforeGitignore, Leaves::AfterGitignore] {
+            let work = WorkInProgress::on_its_branch();
+            let folder = folder_the_disk_lists_so_that_it(leaves, &work.path, "*held-*/\n");
+            commit_all_and_remove_in_two_times(&work, &folder, leaves);
+        }
+    }
+
+    #[test]
+    fn a_clean_worktree_with_a_folder_that_ignores_itself_leaves_no_snapshot() {
+        for leaves in [Leaves::BeforeGitignore, Leaves::AfterGitignore] {
+            let work = WorkInProgress::on_its_branch();
+            let environment = work.path.join("environment");
+            std::fs::create_dir(&environment).unwrap();
+            let folder = folder_the_disk_lists_so_that_it(leaves, &environment, "*\n");
+            commit_all_and_remove_in_two_times(&work, &folder, leaves);
+        }
+    }
+
+    fn commit_all_and_remove_in_two_times(work: &WorkInProgress, folder: &Path, leaves: Leaves) {
         crate::fixture::run(&work.path, &["add", "-A"]);
         crate::fixture::run(&work.path, &["commit", "-q", "--no-verify", "-m", "all"]);
-        let held = KeptFromDeletion::inside(&work.path.join("held"));
+        let held = KeptFromDeletion::inside(folder);
         snapshot_and_remove(&work.repo_root, &work.path).expect_err("a file is held");
         drop(held);
 
-        assert_eq!(snapshot_and_remove(&work.repo_root, &work.path), Ok(None));
+        let removed = snapshot_and_remove(&work.repo_root, &work.path);
+        assert_eq!(removed, Ok(None), "{leaves:?}");
         assert!(!work.path.exists());
         assert_eq!(list_snapshots(&work.repo_root), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn work_done_between_two_removals_is_saved_where_a_folder_asks_git_to_see_it() {
+        for leaves in [Leaves::BeforeGitignore, Leaves::AfterGitignore] {
+            let work = WorkInProgress::on_its_branch();
+            let excluded = work.repo_root.join(".git/info/exclude");
+            std::fs::create_dir_all(excluded.parent().unwrap()).unwrap();
+            std::fs::write(excluded, "*.log\n").unwrap();
+            let results = work.path.join("results");
+            std::fs::create_dir(&results).unwrap();
+            let folder =
+                folder_the_disk_lists_so_that_it(leaves, &results, "*held-*/\n!kept.log\n");
+            std::fs::write(results.join("kept.log"), "first\n").unwrap();
+            let held = KeptFromDeletion::inside(&folder);
+            snapshot_and_remove(&work.repo_root, &work.path).expect_err("a file is held");
+            drop(held);
+            std::fs::write(results.join("kept.log"), "second\n").unwrap();
+
+            let last = work.remove();
+
+            let saved = format!("{}:results/kept.log", last.commit);
+            let saved = crate::fixture::run(&work.repo_root, &["show", &saved]);
+            assert_eq!(saved, "second\n", "{leaves:?}");
+        }
     }
 
     struct WorkInProgress {
@@ -4114,7 +5325,7 @@ mod tests {
                 .expect("untracked file");
         }
 
-        let snapshot = snapshot_worktree(&repo_root, &path, &path, &[], false)
+        let snapshot = snapshot_worktree(&repo_root, &path)
             .expect("stderr warnings past 64 KiB must not fail the snapshot")
             .expect("the untracked files are saved");
 

@@ -56,6 +56,14 @@ pub(super) const SIDEBAR_ROW_SPACING: f32 = 2.0;
 pub(super) const SIDEBAR_HEADER_ICON_WIDTH: f32 = crate::app::constants::SIDEBAR_HEADER_ICON_SIZE;
 pub(super) const SIDEBAR_TITLE_TOOLTIP_MIN_CHARS: usize = 13;
 
+pub(super) fn with_tab_style<T>(
+    style: Option<paneflow_config::schema::InterfaceStyle>,
+    build: impl FnOnce() -> T,
+) -> T {
+    use crate::ui_primitives::interface_style::{scoped, shape};
+    scoped(style.map_or_else(shape, Into::into), build)
+}
+
 pub(super) fn sidebar_row_radius() -> gpui::Pixels {
     use crate::ui_primitives::interface_style::{Shape, shape};
     match shape() {
@@ -109,12 +117,56 @@ pub(super) fn sidebar_selected_fill(ui: crate::theme::ColorPalette) -> gpui::Hsl
     rgb.into()
 }
 
-pub(super) fn sidebar_focused_tab(ui: crate::theme::ColorPalette) -> gpui::Div {
+pub(super) fn sidebar_tab_radius() -> gpui::Pixels {
+    crate::ui_primitives::interface_style::pick(gpui::Pixels::MAX, crate::ui_primitives::ROW_RADIUS)
+}
+
+pub(super) fn activity_tab_radius() -> gpui::Pixels {
+    crate::ui_primitives::interface_style::pick(
+        SIDEBAR_ROW_CAPSULE_RADIUS,
+        crate::ui_primitives::ROW_RADIUS,
+    )
+}
+
+pub(super) fn with_tab_contour<T>(build: impl FnOnce() -> T) -> T {
+    use crate::ui_primitives::interface_style::{Shape, classic, scoped};
+    scoped(
+        if classic() {
+            Shape::Rounded
+        } else {
+            Shape::Capsule
+        },
+        build,
+    )
+}
+
+pub(in crate::app) fn sidebar_tab_surface(
+    ui: crate::theme::ColorPalette,
+    glass: bool,
+) -> AnyElement {
+    sidebar_focus_surface(ui, sidebar_tab_radius(), sidebar_selected_fill(ui), glass)
+}
+
+pub(super) fn sidebar_focus_surface(
+    ui: crate::theme::ColorPalette,
+    radius: gpui::Pixels,
+    fill: gpui::Hsla,
+    glass: bool,
+) -> AnyElement {
     div()
         .absolute()
         .inset_0()
-        .rounded(SIDEBAR_TAB_CORNER_RADIUS)
-        .bg(sidebar_selected_fill(ui))
+        .child(with_tab_contour(|| {
+            crate::ui_primitives::squircle::squircle_fill(radius, fill)
+        }))
+        .when(glass, |surface| {
+            surface.child(if crate::ui_primitives::interface_style::classic() {
+                crate::pane_group::glass_squircle_edge(radius, ui.appearance)
+            } else {
+                crate::pane_group::glass_card_edge(radius, ui.appearance)
+            })
+        })
+        .into_any_element()
 }
 
 pub(super) fn with_sidebar_row_shape<T>(build: impl FnOnce() -> T) -> T {
@@ -169,6 +221,15 @@ pub(super) fn sidebar_row_trailing(
         .pl(px(SIDEBAR_TITLE_ROW_GAP * lead))
         .child(revealed)
         .children(lane_slot)
+}
+
+pub(super) fn sidebar_tab_title(
+    title: gpui::Div,
+    branch: Option<AnyElement>,
+    has_icon: bool,
+) -> gpui::Div {
+    sidebar_title_with_trailing(title, branch, SIDEBAR_BRANCH_GAP)
+        .when(has_icon, |line| line.relative().top(px(-1.)))
 }
 
 pub(super) fn sidebar_title_with_trailing(
@@ -503,6 +564,10 @@ pub(super) fn sidebar_heading_button(
 }
 
 pub(super) fn sidebar_row_shell() -> gpui::Div {
+    sidebar_card_shell().overflow_x_hidden()
+}
+
+pub(super) fn sidebar_card_shell() -> gpui::Div {
     div()
         .pl(px(SIDEBAR_ROW_PADDING_LEFT))
         .pr(px(SIDEBAR_ROW_PADDING_RIGHT))
@@ -511,7 +576,6 @@ pub(super) fn sidebar_row_shell() -> gpui::Div {
         .justify_center()
         .flex_none()
         .relative()
-        .overflow_x_hidden()
         .flex()
         .flex_col()
         .gap(px(SIDEBAR_ROW_GAP))
@@ -541,12 +605,9 @@ pub(super) fn render_sidebar_indent_guide(ui: crate::theme::ColorPalette) -> gpu
 }
 
 pub(super) fn sidebar_cursor_ring(ui: crate::theme::ColorPalette) -> impl IntoElement {
-    with_sidebar_row_shape(|| {
-        crate::ui_primitives::squircle::squircle_border(
-            sidebar_row_radius(),
-            px(1.),
-            ui.text_color.opacity(0.35),
-        )
+    let radius = activity_tab_radius();
+    with_tab_contour(|| {
+        crate::ui_primitives::squircle::squircle_border(radius, px(1.), ui.text_color.opacity(0.35))
     })
 }
 
@@ -680,25 +741,34 @@ pub(super) fn render_diffstat_counts(
     stats: &crate::workspace::GitDiffStats,
     ui: crate::theme::ColorPalette,
 ) -> gpui::Div {
+    let counts = [
+        ("+", stats.insertions, ui.added_color),
+        ("−", stats.deletions, ui.deleted_color),
+    ];
     div()
         .flex_none()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(5.))
-        .text_size(crate::ui_primitives::BODY)
+        .gap(px(6.))
+        .text_size(crate::ui_primitives::LABEL_SM)
         .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
         .font_features(tabular_numerals())
-        .child(
-            div()
-                .text_color(ui.added_color)
-                .child(format!("+{}", stats.insertions)),
-        )
-        .child(
-            div()
-                .text_color(ui.deleted_color)
-                .child(format!("\u{2212}{}", stats.deletions)),
-        )
+        .children(counts.into_iter().filter(|&(_, count, _)| count > 0).map(
+            |(sign, count, color)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .text_color(color)
+                    .child(
+                        div()
+                            .text_size(crate::ui_primitives::BODY)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(sign),
+                    )
+                    .child(count.to_string())
+            },
+        ))
 }
 
 impl PaneFlowApp {
@@ -728,6 +798,34 @@ mod tests {
         AvailableSpace, InteractiveElement, ParentElement, Styled, TestAppContext, div, point, px,
         size,
     };
+
+    #[gpui::test]
+    fn zero_counts_take_no_room_in_the_sidebar(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let mut width = |insertions, deletions| {
+            let stats = crate::workspace::GitDiffStats {
+                insertions,
+                deletions,
+                ..Default::default()
+            };
+            cx.draw(
+                point(px(0.), px(0.)),
+                size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                |_, _| {
+                    div().flex().child(
+                        render_diffstat_counts(&stats, crate::theme::active_palette())
+                            .debug_selector(|| "counts".into()),
+                    )
+                },
+            );
+            cx.debug_bounds("counts").unwrap().size.width
+        };
+        assert_eq!(width(0, 0), px(0.));
+        let added = width(484, 0);
+        let deleted = width(0, 78);
+        assert!(added > px(0.) && deleted > px(0.));
+        assert_eq!(width(484, 78), added + px(6.) + deleted);
+    }
 
     #[gpui::test]
     fn row_glyphs_share_the_row_vertical_center(cx: &mut TestAppContext) {
@@ -1143,35 +1241,45 @@ mod tests {
 
     impl gpui::Render for FocusedTab {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let ui = crate::theme::active_palette();
             div()
                 .relative()
                 .w(px(200.))
                 .h(px(32.))
-                .child(sidebar_focused_tab(crate::theme::active_palette()))
+                .child(sidebar_tab_surface(ui, false))
         }
     }
 
     #[gpui::test]
-    fn focused_tab_paints_one_fill_with_eight_pixel_corners(cx: &mut TestAppContext) {
+    fn focused_tab_paints_one_full_radius_fill_in_rounded(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::ui_primitives::interface_style::set_interface_style(
+                paneflow_config::schema::InterfaceStyle::Rounded,
+                cx,
+            )
+        });
         let (_view, cx) = cx.add_window_view(|_, _| FocusedTab);
         cx.simulate_resize(size(px(240.), px(64.)));
-        let (quads, scale) = cx.update(|window, cx| {
+        cx.update(|window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
-            (window.painted_quads(), window.scale_factor())
+            let scale = window.scale_factor();
+            let bounds = gpui::Bounds::new(gpui::point(px(0.), px(0.)), size(px(200.), px(32.)))
+                .scale(scale);
+            let quads = window.painted_quads();
+            let fill =
+                gpui::Background::from(sidebar_selected_fill(crate::theme::active_palette()));
+            let mut fills = quads.iter().filter(|q| {
+                q.bounds == bounds
+                    && q.background == fill
+                    && q.content_mask.bounds.contains(&bounds.origin)
+            });
+            assert_eq!(
+                fills.next().expect("tab fill").corner_radii.top_left.0,
+                16. * scale
+            );
+            assert!(fills.next().is_none());
         });
-        let fills: Vec<_> = quads
-            .iter()
-            .filter(|quad| {
-                quad.corner_radii.top_left.0 > 0.
-                    && quad.content_mask.bounds.top() == quad.bounds.top()
-            })
-            .collect();
-        assert_eq!(fills.len(), 1);
-        assert_eq!(
-            fills[0].corner_radii,
-            gpui::Corners::all(gpui::ScaledPixels(8. * scale))
-        );
     }
 
     #[test]
@@ -1196,6 +1304,30 @@ mod tests {
             sidebar_selected_fill(light).to_rgb(),
             gpui::white().to_rgb()
         );
+    }
+
+    #[test]
+    fn tab_overrides_only_change_the_target_rows() {
+        use crate::ui_primitives::interface_style::{Shape, scoped, shape};
+        use paneflow_config::schema::InterfaceStyle::{Classic, Rounded};
+        for global in [Shape::Classic, Shape::Rounded] {
+            scoped(global, || {
+                let radii = || (sidebar_tab_radius(), activity_tab_radius());
+                assert_eq!(with_tab_style(None, radii), radii());
+                assert_eq!(
+                    with_tab_style(Some(Rounded), radii),
+                    (gpui::Pixels::MAX, px(16.))
+                );
+                assert_eq!(
+                    with_tab_style(Some(Classic), radii),
+                    (
+                        crate::ui_primitives::ROW_RADIUS,
+                        crate::ui_primitives::ROW_RADIUS
+                    )
+                );
+                assert_eq!(shape(), global);
+            });
+        }
     }
 
     #[test]

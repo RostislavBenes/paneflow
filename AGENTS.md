@@ -41,10 +41,9 @@ Install nextest with `cargo install cargo-nextest --locked` if needed. If
 | CI scripts change | `bash scripts/test-ci-scripts.sh` on Linux or macOS. On Windows it takes minutes: leave it to CI |
 | Build inputs or CI path filters change | `bash scripts/check-ci-filter-coverage.sh` |
 | `.github/` changes | `bash scripts/check-workflows.sh` and `uvx zizmor@1.32.0 --config .github/zizmor.yml --min-severity high .github` (set `GH_TOKEN` for online audits) |
-| `crates/paneflow-host/src/sandbox.rs` or its `sandbox/` directory changes | `bash scripts/sandbox-matrix.sh` |
-| `crates/paneflow-peer/` or `crates/paneflow-host/src/peer.rs` changes | `bash scripts/sandbox-matrix.sh --suite identity` |
+| `crates/paneflow-peer/` or `crates/paneflow-host/src/peer.rs` changes | `bash scripts/identity-matrix.sh` |
 
-Both sandbox runs need Linux, `/dev/kvm`, and Podman.
+The identity run needs Linux, `/dev/kvm`, and Podman.
 Commit any required `Cargo.lock` update. CI commands that resolve the lockfile
 use `--locked` or `--frozen`.
 
@@ -121,8 +120,9 @@ looks the same in every window. A server restart ends running processes.
   crate's manifest header before editing or updating it.
 - Reuse the profiles in `Cargo.toml`. A profile per run duplicates the build
   tree. Build the main checkout in the default target directory.
-- When Arthur requests local `main`, work directly in the main checkout.
-- On the Windows machine, take one of the permanent worktrees `C:\dev\pf-1`
+- Work directly on local `main` in the main checkout unless Arthur explicitly
+  requests a separate branch.
+- For a requested branch on Windows, take one of the permanent worktrees `C:\dev\pf-1`
   to `pf-5` instead of creating one: they are already compiled, and
   each has its own target directory configured. `git worktree list --porcelain`
   shows which are locked, so in use.
@@ -143,6 +143,9 @@ looks the same in every window. A server restart ends running processes.
   its pinned dependencies before implementing the behavior. Preserve the
   behavior demonstrated by the source. For visual changes, compare the painted
   layers in the requested state, including local style overrides, with the reference.
+  Check sidebar hover and selection separately in each view and interface
+  style. Rounded uses 16 px corners for Activity cards and fully rounded
+  ends for Projects and Agents tabs.
 - For scope and design, trust the code and the owner's latest message. Briefs,
   PRDs, and plans record past intent: do not cite their scope cuts as limits.
 - Use branches like `feat/description` and atomic commits like

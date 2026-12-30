@@ -67,7 +67,6 @@ impl LaneError {
 
 pub struct TeamSplit<'a> {
     pub leader: &'a Principal,
-    pub leader_sandbox: Option<crate::host::InheritedSandbox>,
     pub anchor: u64,
     pub side_by_side: bool,
     pub command: String,
@@ -153,10 +152,14 @@ pub enum PluginNotice {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum LostRemote<'a> {
+    Session(&'a paneflow_config::schema::SessionId),
+    Surface(u64),
+}
+
 pub trait WorkerLane: Send + Sync {
     fn plugin_notice(&self, _notice: PluginNotice) {}
-
-    fn save_layout(&self) -> Result<(), String>;
 
     fn layout_status(&self) -> Value;
 
@@ -174,6 +177,14 @@ pub trait WorkerLane: Send + Sync {
         _availability: Option<paneflow_api::methods::availability::Availability>,
     ) {
     }
+
+    fn is_detached(&self, _session: &paneflow_config::schema::SessionId) -> bool {
+        false
+    }
+
+    fn remote_is_lost(&self, _shown: LostRemote<'_>) {}
+
+    fn remote_starts_again(&self, _session: &paneflow_config::schema::SessionId) {}
 
     fn handle_binding(
         &self,
@@ -204,6 +215,12 @@ pub trait WorkerLane: Send + Sync {
         &self,
         session: &paneflow_config::schema::SessionId,
     ) -> Option<crate::drawn::DrawnProgram>;
+
+    fn shell_to_reopen(
+        &self,
+        session: &paneflow_config::schema::SessionId,
+        ran: &crate::manifest::SessionLaunch,
+    ) -> Option<crate::manifest::SessionLaunch>;
 
     fn target_places(&self) -> paneflow_api::targets::LayoutPlaces;
 

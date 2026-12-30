@@ -184,17 +184,6 @@ impl PaneFlowApp {
         }
 
         self.sync_files_sidebar_session(cx);
-        if self.agent_sessions.sessions_sidebar_open {
-            let keep_sidebar_focus = self.agent_sessions.sessions_focus.is_focused(window);
-            match self.workspaces[idx].active_tab().first_pane() {
-                Some(pane) => self.open_sessions_sidebar_for_pane(
-                    &pane,
-                    keep_sidebar_focus.then_some(window),
-                    cx,
-                ),
-                None => self.close_sessions_sidebar(cx),
-            }
-        }
         self.refresh_owned_sessions(cx);
         if changed {
             self.probe_workspace_git_now(idx, cx);
@@ -215,9 +204,6 @@ impl PaneFlowApp {
         let changed = self.select_workspace_through_model(idx, cx);
         self.dismiss_transient_surfaces();
         self.sync_files_sidebar_session(cx);
-        if self.agent_sessions.sessions_sidebar_open {
-            self.close_sessions_sidebar(cx);
-        }
         if changed {
             self.probe_workspace_git_now(idx, cx);
         }
@@ -293,6 +279,34 @@ impl PaneFlowApp {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn start_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(home) = dirs::home_dir() else {
+            self.show_toast("Could not find your home folder", cx);
+            return;
+        };
+        self.commit_rename(cx);
+        self.dismiss_transient_surfaces();
+        self.remote_hosts.local();
+        let title = (1..)
+            .map(|n| format!("Session {n}"))
+            .find(|name| !self.workspaces.iter().any(|ws| ws.title == *name))
+            .expect("a free session name");
+        let id = next_workspace_id_in(self.active_space.as_ref());
+        let terminal = cx.new(|cx| TerminalView::with_cwd(id, Some(home), None, cx));
+        let pane = self.create_pane(terminal, id, cx);
+        let session = Workspace::with_layout_and_id(
+            id,
+            title,
+            Default::default(),
+            crate::layout::LayoutTree::Leaf(pane),
+        );
+        let idx = self.add_workspace(session, cx);
+        if !self.layout.sync.is_live() && self.workspaces.get(idx).is_some_and(|ws| ws.id == id) {
+            self.select_workspace(idx, window, cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn open_workspace_folders(
@@ -668,7 +682,7 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn copy_workspace_path(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(ws) = self.workspaces.get(idx) else {
+        let Some(ws) = self.workspaces.get(idx).filter(|ws| !ws.cwd.is_empty()) else {
             return;
         };
 
@@ -679,7 +693,7 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn reveal_workspace_in_file_manager(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(ws) = self.workspaces.get(idx) else {
+        let Some(ws) = self.workspaces.get(idx).filter(|ws| !ws.cwd.is_empty()) else {
             return;
         };
 
@@ -705,7 +719,7 @@ impl PaneFlowApp {
         label: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(ws) = self.workspaces.get(idx) else {
+        let Some(ws) = self.workspaces.get(idx).filter(|ws| !ws.cwd.is_empty()) else {
             return;
         };
         let cwd = ws.cwd.clone();

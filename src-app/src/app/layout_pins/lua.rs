@@ -1558,14 +1558,16 @@ fn pin_remote_shortcuts_follow_the_active_server_across_switch_reload_and_reconn
     pump(cx, "East's floating pane shortcut", &|app, _| {
         app.shortcut_for_action("toggle_floating_pane") == Some(float_label.as_str())
     });
+    let floating = || {
+        let view = remote(0, "workspace.view", json!({"workspace_id": workspace[0]}));
+        view["tabs"][0]["floating"].as_array().map(Vec::len)
+    };
     press(cx, &[keys[0], float]);
+    pump(cx, "East's float chord lifting a pane", &|_, _| {
+        floating() == Some(1)
+    });
     settle(cx, [2, 1]);
-    let view = remote(0, "workspace.view", json!({"workspace_id": workspace[0]}));
-    assert_eq!(
-        view["tabs"][0]["floating"].as_array().map(Vec::len),
-        Some(1),
-        "East's float chord lifted a pane into a floating window: {view}"
-    );
+    assert_eq!(floating(), Some(1), "East's float chord ran once");
 
     let locals = |cx: &mut VisualTestContext| {
         cx.update(|_, cx| {
@@ -1660,6 +1662,27 @@ fn pin_remote_shortcuts_follow_the_active_server_across_switch_reload_and_reconn
         item("Close Workspace", Some(local_closer))
     );
     select(cx, 1);
+    let target = |app: &PaneFlowApp, cx: &gpui::App| {
+        let target = app.remote_hosts.shortcut_target(cx);
+        target.map(|target| target.surface)
+    };
+    let first_tab = cx.update(|_, cx| target(app.read(cx), cx));
+    let new_tab = cx.debug_bounds("sidebar-new-tab").expect("the tab button");
+    cx.simulate_click(new_tab.center(), gpui::Modifiers::none());
+    pump(cx, "a second tab on West", &|_, _| {
+        remote(1, "workspace.view", json!({"workspace_id": workspace[1]}))["tabs"]
+            .as_array()
+            .is_some_and(|tabs| tabs.len() == 2)
+    });
+    pump(cx, "the focus of West's second tab", &|app, cx| {
+        let shown = target(app, cx);
+        shown.is_some() && shown != first_tab
+    });
+    assert_eq!(
+        cx.update(|_, cx| app.read(cx).workspaces[0].tabs().len()),
+        1,
+        "the tab button leaves the local workspace alone"
+    );
     press(cx, &[closers[1]]);
     pump(cx, "West closing its workspace", &|app, _| {
         !app.remote_hosts.active()

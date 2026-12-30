@@ -313,7 +313,7 @@ pub(crate) fn try_call(
         |_, _| {},
     )
     .unwrap_or_else(|error| panic!("the server answers: {error}"));
-    let answered = link.call(method, params, patience);
+    let answered = link.call_once_placed(method, params, patience);
     link.close();
     answered.map_err(|error| error.to_string())
 }
@@ -609,6 +609,29 @@ impl RemoteStream for AnswerCutWire {
     fn break_off(&self) {
         self.peer.break_off();
     }
+}
+
+#[derive(Default)]
+pub(crate) struct OldServer {
+    answered: Mutex<usize>,
+}
+
+impl RemoteStream for OldServer {
+    fn recv(&self, buffer: &mut [u8], _: Duration) -> io::Result<usize> {
+        const ANSWER: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700}}\n";
+        let mut answered = self.answered.lock().unwrap();
+        let left = &ANSWER[*answered..];
+        let count = left.len().min(buffer.len());
+        buffer[..count].copy_from_slice(&left[..count]);
+        *answered += count;
+        Ok(count)
+    }
+
+    fn send_all(&self, _: &[u8], _: Duration) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn break_off(&self) {}
 }
 
 #[derive(Default)]

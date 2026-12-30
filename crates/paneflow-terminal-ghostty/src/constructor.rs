@@ -144,6 +144,7 @@ impl DisplayTerminal {
             output_search: None,
             client_hands: crate::client_pointer::ClientHands::default(),
             search: None,
+            history_room: None,
             terminal,
             snapshot_cache: crate::snapshot::SnapshotCache::new(),
             callbacks,

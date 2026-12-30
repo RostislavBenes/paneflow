@@ -1,27 +1,36 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use paneflow_api::history::CLOSE_EMPTY_WORKSPACE_REVISION;
-use paneflow_api::methods::surface_type::{Described, Placement};
+use paneflow_api::methods::surface_type::Described;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
-use super::{ERR_NOT_FOUND, FarBlock, FarError, FarVariant, Machine, lock};
+use super::records::{MAX_RECORD_BYTES, leave};
+use super::renewal::OwnWorkspace;
+use super::settle::SavedPlace;
+use super::{
+    BlockPlace, ERR_NOT_FOUND, FarBlock, FarError, FarRequest, FarVariant, Machine, Opening, lock,
+};
 use crate::host::SessionHost;
 use crate::protocol::ERR_SURFACE_GONE;
-
-const MAX_RECORD_BYTES: u64 = 8 * 1024;
+use crate::worker_lane::LostRemote;
 
 #[derive(Deserialize, Serialize)]
 struct Record {
     host: String,
     machine: String,
     surface: u64,
-    workspace: u64,
+    workspace: OwnWorkspace,
     variant: String,
+    #[serde(default)]
+    options: Map<String, Value>,
+    #[serde(default)]
+    label: Option<String>,
     closing: bool,
+    #[serde(default)]
+    left_there: bool,
 }
 
 fn directory(home: &Path) -> PathBuf {
@@ -61,32 +70,86 @@ fn records(home: &Path) -> impl Iterator<Item = (u64, PathBuf, Record)> {
         })
 }
 
+pub(super) fn places(home: &Path, places: &mut Vec<SavedPlace>) -> io::Result<()> {
+    for path in super::records::saved_in(&directory(home))? {
+        let Some(record) = super::records::unless_removed(read(&path))? else {
+            continue;
+        };
+        if record.left_there {
+            continue;
+        }
+        places.push(SavedPlace {
+            host: record.host,
+            workspace: record.workspace,
+            surface: record.surface,
+            closing: record.closing,
+        });
+    }
+    Ok(())
+}
+
 impl Record {
     fn describe(&self, machine: &Machine) -> Result<Described, FarError> {
+        if !machine.still_has(&self.workspace)? {
+            return Err(FarError::not_found(
+                "the other server no longer has the saved surface",
+            ));
+        }
         let value = machine.call("surface.describe", json!({"surface_id": self.surface}))?;
         let described: Described =
             serde_json::from_value(value).map_err(|_| machine.unexpected("surface.describe"))?;
         let shown = &described.surface;
         if shown.surface_id != self.surface
-            || shown.workspace_id != self.workspace
             || shown.variant != self.variant
-            || shown.placement != Placement::Detached
             || shown.session.is_some()
         {
-            return Err(FarError::invalid(
+            return Err(FarError::not_found(
                 "the surface on the other server no longer matches the saved surface",
             ));
         }
         Ok(described)
     }
 
-    fn close_empty_workspace(&self, machine: &Machine) -> Result<(), FarError> {
-        if machine.revision < CLOSE_EMPTY_WORKSPACE_REVISION {
+    fn create_again(&mut self, machine: &Machine) -> Result<(), FarError> {
+        let request = FarRequest {
+            variant: self.variant.clone(),
+            options: self.options.clone(),
+            label: self.label.clone(),
+        };
+        let (surface, workspace) =
+            match machine.create_again(&request, Some(self.workspace.clone()))? {
+                super::Placement::Block { surface, workspace } => (surface, workspace),
+                super::Placement::Terminal(remote) => {
+                    machine.stop_terminal(&remote, false);
+                    return Err(FarError::new(
+                        ERR_SURFACE_GONE,
+                        machine.unexpected("surface.create").message,
+                    ));
+                }
+            };
+        log::info!(
+            "paneflow-host: {} no longer has the surface {}, and has a new one in its place",
+            machine.label,
+            self.surface
+        );
+        (self.surface, self.workspace) = (surface, workspace);
+        self.machine = machine.host_id().unwrap_or_default();
+        Ok(())
+    }
+}
+
+impl Machine {
+    pub(super) fn close_empty_workspace(&self, own: &OwnWorkspace) -> Result<(), FarError> {
+        if self.revision < CLOSE_EMPTY_WORKSPACE_REVISION {
             return Ok(());
         }
-        let mut held = lock(&machine.workspace);
-        let op = json!({"op": "close_empty_workspace", "workspace": self.workspace});
-        match machine.call("layout.apply", json!({"ops": [op]})) {
+        let mut held = lock(&self.workspace);
+        if !self.still_has(own)? {
+            held.take_if(|known| known == own);
+            return Ok(());
+        }
+        let op = json!({"op": "close_empty_workspace", "workspace": own.id});
+        match self.call("layout.apply", json!({"ops": [op]})) {
             Ok(_) => Ok(()),
             Err(error)
                 if error.code == ERR_NOT_FOUND
@@ -95,9 +158,7 @@ impl Record {
                         .as_ref()
                         .is_some_and(|data| data["reason"] == "not_found") =>
             {
-                if *held == Some(self.workspace) {
-                    *held = None;
-                }
+                held.take_if(|known| known == own);
                 Ok(())
             }
             Err(error) => Err(error),
@@ -106,28 +167,113 @@ impl Record {
 }
 
 impl FarBlock {
-    pub fn save_binding(&self, local_surface: u64, variant: &str) -> io::Result<()> {
-        let host = self
-            .host
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-            .ok_or_else(|| io::Error::other("the local server stopped"))?;
-        let machine = self
-            .machine
-            .host_id
-            .clone()
-            .ok_or_else(|| io::Error::other("the other server did not give its identity"))?;
-        let saved = Record {
-            host: self.machine.record.clone(),
-            machine,
-            surface: self.surface,
-            workspace: self.workspace,
-            variant: variant.to_owned(),
-            closing: false,
+    pub(super) fn show(
+        machine: &Arc<Machine>,
+        request: FarRequest,
+        (surface, workspace): (u64, OwnWorkspace),
+        saved: OnceLock<u64>,
+    ) -> Arc<Self> {
+        let block = Arc::new(Self {
+            machine: Mutex::new(Arc::clone(machine)),
+            request,
+            place: Mutex::new(BlockPlace {
+                surface,
+                workspace,
+                lost: false,
+            }),
+            saved,
+        });
+        block.is_held_by_its_machine();
+        block
+    }
+
+    pub(super) fn surface(&self) -> u64 {
+        lock(&self.place).surface
+    }
+
+    pub(super) fn place(&self) -> Option<(u64, OwnWorkspace)> {
+        let place = lock(&self.place);
+        (!place.lost).then(|| (place.surface, place.workspace.clone()))
+    }
+
+    pub(super) fn lose(&self) {
+        if std::mem::replace(&mut lock(&self.place).lost, true) {
+            return;
+        }
+        if let Some(local) = self.saved.get() {
+            self.machine().tell_it_is_lost(LostRemote::Surface(*local));
+        }
+    }
+
+    pub(super) fn moves_to(&self, surface: u64, workspace: OwnWorkspace) {
+        let lost = {
+            let mut place = lock(&self.place);
+            place.workspace = workspace.clone();
+            std::mem::replace(&mut place.surface, surface)
         };
-        write(&path(host.home(), local_surface), &saved)?;
+        self.machine().runs.forget(lost);
+        self.machine().learn_run(surface);
+        log::info!(
+            "paneflow-host: {} no longer has the surface {lost}, and has a new one in its place",
+            self.machine().label
+        );
+        if !self.keeps_its_record() {
+            self.machine().close_block(surface, &workspace, None);
+        }
+    }
+
+    fn keeps_its_record(&self) -> bool {
+        let Some(host) = self.machine().host.upgrade() else {
+            return true;
+        };
+        let _records = lock(&host.machines().block_records);
+        let Some(local) = self.saved.get() else {
+            return true;
+        };
+        let is_closing = match read(&path(host.home(), *local)) {
+            Ok(saved) => saved.closing || saved.left_there,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        };
+        if is_closing {
+            return false;
+        }
+        if let Err(error) = self.write_binding(host.home(), *local) {
+            log::warn!("paneflow-host: cannot record the new remote surface {local}: {error}");
+        }
+        true
+    }
+
+    pub fn save_binding(&self, local_surface: u64) -> io::Result<()> {
+        let host = self
+            .machine()
+            .host
+            .upgrade()
+            .ok_or_else(|| io::Error::other("the local server stopped"))?;
+        let _records = lock(&host.machines().block_records);
+        self.write_binding(host.home(), local_surface)?;
         let _ = self.saved.set(local_surface);
         Ok(())
+    }
+
+    fn write_binding(&self, home: &Path, local_surface: u64) -> io::Result<()> {
+        let machine = self
+            .machine()
+            .host_id()
+            .ok_or_else(|| io::Error::other("the other server did not give its identity"))?;
+        let place = lock(&self.place);
+        let saved = Record {
+            host: self.machine().record.clone(),
+            machine,
+            surface: place.surface,
+            workspace: place.workspace.clone(),
+            variant: self.request.variant.clone(),
+            options: self.request.options.clone(),
+            label: self.request.label.clone(),
+            closing: false,
+            left_there: false,
+        };
+        drop(place);
+        write(&path(home, local_surface), &saved)
     }
 }
 
@@ -141,6 +287,7 @@ impl SessionHost {
 
     pub fn queue_saved_block_close(&self, surface: u64, expected_host: &str) -> io::Result<()> {
         let path = path(self.home(), surface);
+        let records = lock(&self.machines().block_records);
         let mut saved = match read(&path) {
             Ok(saved) if saved.host == expected_host => saved,
             Ok(_) => {
@@ -151,23 +298,29 @@ impl SessionHost {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
+        if saved.left_there {
+            return std::fs::remove_file(&path);
+        }
         if !saved.closing {
             saved.closing = true;
             write(&path, &saved)?;
         }
+        drop(records);
         self.resume_remote_closures();
         Ok(())
     }
 
-    fn machine_for_block(&self, saved: &Record) -> Result<std::sync::Arc<Machine>, FarError> {
-        let host = self.control_shared().known_host(self.home(), &saved.host)?;
-        let machine = self.machines().reach(&host, self.home())?;
-        if machine.host_id.as_deref() != Some(saved.machine.as_str()) {
-            return Err(FarError::invalid(
-                "the saved name now points to a different machine",
-            ));
+    pub(super) fn leave_blocks_on(&self, server: &str) -> io::Result<()> {
+        let _records = lock(&self.machines().block_records);
+        let mut left = Ok(());
+        for path in super::records::saved_in(&directory(self.home()))? {
+            left = left.and(leave(&path, read(&path), write, |record| {
+                let is_left = record.host == server;
+                record.left_there |= is_left;
+                is_left.then_some(record.closing)
+            }));
         }
-        Ok(machine)
+        left
     }
 
     pub fn restore_remote_surface(
@@ -175,8 +328,9 @@ impl SessionHost {
         local_surface: u64,
         expected_host: &str,
         expected_variant: &str,
-    ) -> Result<(FarBlock, FarVariant), FarError> {
-        let saved = read(&path(self.home(), local_surface)).map_err(|error| {
+    ) -> Result<(Arc<FarBlock>, FarVariant), FarError> {
+        let path = path(self.home(), local_surface);
+        let mut saved = read(&path).map_err(|error| {
             FarError::invalid(format!("the saved remote surface cannot be read: {error}"))
         })?;
         if saved.closing || saved.host != expected_host || saved.variant != expected_variant {
@@ -184,33 +338,59 @@ impl SessionHost {
                 "the saved remote surface no longer matches the workspace",
             ));
         }
-        let machine = self.machine_for_block(&saved)?;
-        let described = saved.describe(&machine).map_err(|error| {
-            if error.code == ERR_NOT_FOUND {
-                FarError::new(
-                    ERR_SURFACE_GONE,
-                    format!("this surface was closed on {}", machine.label),
-                )
-            } else {
-                error
+        if saved.left_there {
+            return Err(FarError::not_found("its server was taken off the list"));
+        }
+        let host = self.listed_server(&saved.host)?;
+        let machine = self.machines().reach(&host, self.home())?;
+        machine.settle()?;
+        let opening = Opening::on(&machine);
+        let found = if machine.host_id().as_deref() == Some(saved.machine.as_str()) {
+            saved.describe(&machine)
+        } else {
+            Err(FarError::not_found("this is another machine"))
+        };
+        let described = match found {
+            Err(error) if error.says_it_is_gone() => {
+                saved.create_again(&machine)?;
+                let records = lock(&self.machines().block_records);
+                let kept = read(&path).and_then(|now| {
+                    if now.closing || now.left_there {
+                        return Err(io::Error::other("it is already closing"));
+                    }
+                    write(&path, &saved)
+                });
+                drop(records);
+                if let Err(error) = kept {
+                    machine.close_block(saved.surface, &saved.workspace, None);
+                    return Err(FarError::invalid(format!(
+                        "the new remote surface cannot be saved: {error}"
+                    )));
+                }
+                saved.describe(&machine)?
             }
-        })?;
+            found => found?,
+        };
         if !described.surface.live {
             return Err(FarError::unreachable(
                 "the other server has not started the saved surface",
             ));
         }
-        machine.live_blocks.fetch_add(1, Ordering::AcqRel);
         if let Some(run) = described.run {
             machine.runs.learned(saved.surface, run);
         }
-        let block = FarBlock {
-            machine,
-            surface: saved.surface,
-            workspace: saved.workspace,
-            host: OnceLock::from(self.weak_self()),
-            saved: OnceLock::from(local_surface),
+        let request = FarRequest {
+            variant: saved.variant.clone(),
+            options: saved.options,
+            label: saved.label,
         };
+        let block = FarBlock::show(
+            &machine,
+            request,
+            (saved.surface, saved.workspace),
+            OnceLock::from(local_surface),
+        );
+        drop(opening);
         let variant = FarVariant {
             variant: saved.variant,
             ui: described.surface.ui,
@@ -227,7 +407,17 @@ impl SessionHost {
             if self.is_shutting_down() {
                 break;
             }
-            let Ok(machine) = self.machine_for_block(&saved) else {
+            let machine = match self.known_server(&saved.host) {
+                Ok(host) => self
+                    .machines()
+                    .reach_owner(&host, self.home(), &saved.machine),
+                Err(error) if error.code == paneflow_wire::ErrorCode::NotFound => {
+                    pending |= std::fs::remove_file(path).is_err();
+                    continue;
+                }
+                Err(_) => None,
+            };
+            let Some(machine) = machine else {
                 pending = true;
                 continue;
             };
@@ -239,7 +429,7 @@ impl SessionHost {
                 pending = true;
                 continue;
             }
-            if saved.close_empty_workspace(&machine).is_err() {
+            if machine.close_empty_workspace(&saved.workspace).is_err() {
                 pending = true;
                 continue;
             }

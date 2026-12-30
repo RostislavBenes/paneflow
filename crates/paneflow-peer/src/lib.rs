@@ -25,6 +25,7 @@ mod membership;
 mod parentage;
 #[cfg(windows)]
 mod process_list;
+mod start_bound;
 mod start_time;
 mod tcp;
 #[cfg(windows)]
@@ -39,12 +40,16 @@ pub use membership::{Membership, PaneLeader, classify};
 pub use parentage::{Lifetime, ParentLink};
 #[cfg(windows)]
 pub use process_list::{WindowsProcessEntry, windows_processes};
+pub use start_bound::StartBound;
 #[cfg(unix)]
 pub use start_time::process_session;
 pub use start_time::{parent_process, process_start_time};
 pub use tcp::{HiddenProcess, TcpPeers, is_address_of_this_machine, read_tcp_peers};
 #[cfg(windows)]
-pub use windows::{PaneJob, pane_job_name, process_runs_as_this_user, wait_until_started};
+pub use windows::{
+    PaneJob, console_host, has_started, pane_job_name, process_runs_as_this_user, server_job_name,
+    uses_a_console, wait_until_started,
+};
 
 #[cfg(target_os = "linux")]
 type Anchor = std::os::fd::OwnedFd;

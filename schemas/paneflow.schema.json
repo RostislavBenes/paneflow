@@ -205,10 +205,10 @@
     },
     "unfocused_pane_opacity": {
       "type": ["number", "null"],
-      "description": "Opacity of panes that do not hold focus, when a workspace has more than one pane. 1.0 disables the dim. Default 1.0.",
+      "description": "Fraction of each cell color retained in unfocused terminal panes. The remaining fraction comes from the terminal background. Set to 1.0 to disable dimming.",
       "minimum": 0.15,
       "maximum": 1.0,
-      "default": 1.0
+      "default": 0.65
     },
     "adaptive_color_palette": {
       "type": ["boolean", "null"],
@@ -219,11 +219,6 @@
       "type": ["boolean", "null"],
       "description": "Minimize non-essential interface motion: hover transitions settle instantly and decorative animations render a static frame. Default false.",
       "default": false
-    },
-    "comfortable_density": {
-      "type": ["boolean", "null"],
-      "description": "Separate the panes of a workspace into rounded cards with a gutter between them. false joins them edge to edge with a 1 px divider. Default true.",
-      "default": true
     },
     "sidebar_show": {
       "type": ["object", "null"],
@@ -442,6 +437,18 @@
       "enum": ["classic", "rounded", null],
       "default": "classic"
     },
+    "sidebar_tab_style": {
+      "type": ["string", "null"],
+      "description": "Tab shape in Projects and Agents. Null follows the interface style.",
+      "enum": ["classic", "rounded", null],
+      "default": null
+    },
+    "activity_tab_style": {
+      "type": ["string", "null"],
+      "description": "Tab shape in the Activity view. Null follows the interface style.",
+      "enum": ["classic", "rounded", null],
+      "default": null
+    },
     "glass_panes": {
       "type": ["boolean", "null"],
       "description": "Add a glass rim to rounded pane cards with either background style. Hot-reloads.",
@@ -529,6 +536,65 @@
       "description": "Custom keybindings overriding the defaults. Format: { 'ctrl+t': 'new_tab' }. The full list of action names is defined in src-app/src/app/actions.rs.",
       "additionalProperties": { "type": "string" },
       "default": {}
+    },
+    "server": {
+      "type": "object",
+      "description": "How the Paneflow server of this home can be reached besides its local endpoint. listen, allow_anonymous, allowed_origins and tailnet are read when the server starts.",
+      "additionalProperties": false,
+      "properties": {
+        "listen": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "More addresses to listen on: a loopback TCP address such as tcp://127.0.0.1:7000, which needs allow_anonymous, or a network added by a plugin, such as lab://studio.",
+          "default": []
+        },
+        "allow_anonymous": {
+          "type": "boolean",
+          "description": "Let any program of this computer use the loopback addresses in listen. Default false.",
+          "default": false
+        },
+        "allowed_origins": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Origins whose web pages may use the loopback addresses, such as https://*.example.com.",
+          "default": []
+        },
+        "tailnet": {
+          "type": "object",
+          "description": "Listen on the address of this computer's own Tailscale service.",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Default false.",
+              "default": false
+            },
+            "port": {
+              "type": ["integer", "null"],
+              "description": "The port to listen on, required when enabled is true.",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          }
+        },
+        "pairing": {
+          "type": "object",
+          "description": "How paired devices reach this server.",
+          "additionalProperties": false,
+          "properties": {
+            "listen": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Addresses on which paired devices connect directly, such as 192.168.1.20:7443.",
+              "default": []
+            },
+            "relay": {
+              "type": ["string", "null"],
+              "description": "Address of the relay for devices on other networks, such as https://relay.example.com/. Set it with paneflow pair relay ADDRESS, which also checks it. http:// is accepted only for a relay on this computer."
+            }
+          }
+        }
+      }
     },
     "terminal": {
       "type": ["object", "null"],

@@ -2,18 +2,20 @@ use super::*;
 
 use std::sync::Weak;
 
+use paneflow_api::methods::events::{SURFACE_EVENT, TERMINAL_EXITED};
 use paneflow_api::methods::host::{ClientKeysParams, KeyInCall, MAX_KEYS_PER_CALL};
 use paneflow_host::client::ServerClock;
 use paneflow_host::data_stream::{
     self, CLOSE_STREAM_ENDED as CLOSE_STREAM_DONE, DataStream, InbandScanner, Piece, StreamRead,
 };
-use paneflow_wire::link::{Link, Watch};
+use paneflow_wire::link::{Link, News, Watch};
 
 use crate::terminal::host_link::HostStream;
 
 const FOLLOW_READ_SLICE: Duration = Duration::from_millis(250);
 const EXIT_SETTLE_BUDGET: Duration = Duration::from_secs(10);
 const FOLLOW_RECONNECT_SLICE: Duration = Duration::from_millis(50);
+const VERDICT_STOP_CHECK: Duration = Duration::from_millis(250);
 const ACCESS_QUESTION_INTERVAL: Duration = Duration::from_secs(5);
 const CONTROL_REQUEST_SLOTS: usize = 64;
 const TYPED_KEY_SLOTS: usize = 512;
@@ -2805,7 +2807,54 @@ fn finish_after_close(
     mailbox: &RuntimeMailbox,
 ) {
     let end = settled_end(attachment, link).unwrap_or_else(HostLinkEnd::missing);
-    finish_host_link(link, mailbox, end);
+    finish_and_follow_the_verdict(attachment, link, mailbox, end);
+}
+
+fn finish_and_follow_the_verdict(
+    attachment: &HostAttachment,
+    link: &HostLinkShared,
+    mailbox: &RuntimeMailbox,
+    mut end: HostLinkEnd,
+) {
+    finish_host_link(link, mailbox, end.clone());
+    while end.kind == HostLinkEndKind::Unverified && !link.stopped() {
+        let Ok(control) = attachment.route.link() else {
+            std::thread::sleep(VERDICT_STOP_CHECK);
+            continue;
+        };
+        let (told, news) = std::sync::mpsc::channel();
+        let _watch = control.watch_with(
+            SURFACE_EVENT,
+            "session",
+            serde_json::json!(attachment.session.as_str()),
+            move |news| {
+                let may_settle = match news {
+                    News::Event(event) => event["type"] == TERMINAL_EXITED,
+                    News::Connected => true,
+                    News::Lost => false,
+                };
+                if may_settle {
+                    let _ = told.send(());
+                }
+            },
+        );
+        let mut asks = true;
+        while end.kind == HostLinkEndKind::Unverified && !link.stopped() && !control.is_closed() {
+            let later = asks
+                .then(|| attachment.route.client(&attachment.hello).ok())
+                .flatten()
+                .and_then(|mut client| end_from_host(&mut client, attachment))
+                .filter(|later| *later != end && later.kind != HostLinkEndKind::AttachRefused);
+            if let Some(later) = later {
+                end = later;
+                finish_host_link(link, mailbox, end.clone());
+            }
+            asks = news.recv_timeout(VERDICT_STOP_CHECK).is_ok();
+        }
+        if control.is_closed() {
+            std::thread::sleep(VERDICT_STOP_CHECK);
+        }
+    }
 }
 
 fn end_resumable_stream(attachment: &HostAttachment, token: data_stream::Token, count: u64) {
@@ -2945,7 +2994,7 @@ fn reopen_host_stream(
                 continue;
             };
             if inspected.is_none() {
-                finish_host_link(link, mailbox, end);
+                finish_and_follow_the_verdict(attachment, link, mailbox, end);
                 return None;
             }
             Some(end)
@@ -3251,8 +3300,6 @@ mod tests {
                 title: None,
                 appearance: None,
                 cell: None,
-                sandbox: false,
-                sandbox_unix_scope: false,
                 profile: TerminalSurfaceProfile::Normal,
                 resume: None,
             })
@@ -6940,8 +6987,6 @@ paneflow.bind('y','broken')
                 title: None,
                 appearance: None,
                 cell: None,
-                sandbox: false,
-                sandbox_unix_scope: false,
                 profile: TerminalSurfaceProfile::Normal,
                 resume: None,
             })
@@ -6973,7 +7018,7 @@ paneflow.bind('y','broken')
             "the pane still works: {screen:?}"
         );
         assert!(
-            !screen.contains("997") && !screen.contains("rgb:"),
+            !screen.contains("[?997;") && !screen.contains("rgb:"),
             "no report leaks into the pane: {screen:?}"
         );
         while let Ok(event) = events_rx.try_recv() {
@@ -7021,8 +7066,6 @@ paneflow.bind('y','broken')
                 title: None,
                 appearance: None,
                 cell: None,
-                sandbox: false,
-                sandbox_unix_scope: false,
                 profile: TerminalSurfaceProfile::Normal,
                 resume: None,
             })
@@ -7126,8 +7169,6 @@ paneflow.bind('y','broken')
                 title: None,
                 appearance: None,
                 cell: None,
-                sandbox: false,
-                sandbox_unix_scope: false,
                 profile: TerminalSurfaceProfile::Normal,
                 resume: None,
             })
@@ -7231,8 +7272,6 @@ paneflow.bind('y','broken')
                 title: None,
                 appearance: None,
                 cell: None,
-                sandbox: false,
-                sandbox_unix_scope: false,
                 profile: TerminalSurfaceProfile::Normal,
                 resume: None,
             })
@@ -7522,8 +7561,6 @@ paneflow.bind('y','broken')
                 title: None,
                 appearance: None,
                 cell: None,
-                sandbox: false,
-                sandbox_unix_scope: false,
                 profile: TerminalSurfaceProfile::Normal,
                 resume: None,
             })
@@ -7613,7 +7650,7 @@ paneflow.bind('y','broken')
             .create(&CreateSession {
                 session: None,
                 workspace: None,
-                cwd: Some(std::env::temp_dir().display().to_string()),
+                cwd: Some(home.path().display().to_string()),
                 shell: Some(shell.to_string()),
                 args,
                 env: Default::default(),
@@ -7623,8 +7660,6 @@ paneflow.bind('y','broken')
                 title: None,
                 appearance: None,
                 cell: None,
-                sandbox: false,
-                sandbox_unix_scope: false,
                 profile: TerminalSurfaceProfile::Normal,
                 resume: None,
             })
@@ -7691,7 +7726,8 @@ paneflow.bind('y','broken')
         {
             assert!(
                 Instant::now() < printed,
-                "the session never printed the eviction file"
+                "the session never printed the eviction file: {:?}",
+                host.text(&session).map(|text| text.text)
             );
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -7792,8 +7828,6 @@ paneflow.bind('y','broken')
                 title: None,
                 appearance: None,
                 cell: None,
-                sandbox: false,
-                sandbox_unix_scope: false,
                 profile: TerminalSurfaceProfile::Normal,
                 resume: None,
             })
@@ -7889,8 +7923,6 @@ paneflow.bind('y','broken')
                 title: None,
                 appearance: None,
                 cell: None,
-                sandbox: false,
-                sandbox_unix_scope: false,
                 profile: TerminalSurfaceProfile::Normal,
                 resume: None,
             })
@@ -7967,9 +7999,9 @@ paneflow.bind('y','broken')
             .chunks(PRINTED_WHOLE_BY_COPY)
             .map(|part| {
                 let index = FILES.fetch_add(1, Ordering::Relaxed);
-                let file = folder.join(format!("{name}-{index}.txt"));
-                std::fs::write(&file, part).expect("the printed file");
-                format!("copy /b \"{}\" con >nul", file.display())
+                let file = format!("{name}-{index}.txt");
+                std::fs::write(folder.join(&file), part).expect("the printed file");
+                format!("copy /b {file} con >nul")
             })
             .collect();
         format!("({})", copies.join("&& "))
@@ -8142,6 +8174,18 @@ paneflow.bind('y','broken')
             print_file(self.home.path(), "flood", &(filler(bytes) + last + "\r\n"))
         }
 
+        #[cfg(windows)]
+        fn floods_until_interrupted(&self) -> String {
+            let print = self.prints(128 * 1024, "FLOOD");
+            format!("for /L %i in (1,1,2000000000) do @{print}")
+        }
+
+        #[cfg(unix)]
+        fn floods_until_interrupted(&self) -> String {
+            const SINGLE_PROGRAM_A_SIGNAL_NEVER_MISSES: &str = "yes";
+            format!("{SINGLE_PROGRAM_A_SIGNAL_NEVER_MISSES} {}", "e".repeat(70))
+        }
+
         fn writes(&self, parts: &[&str]) -> String {
             print_file(self.home.path(), "output", &parts.concat())
         }
@@ -8151,7 +8195,7 @@ paneflow.bind('y','broken')
             self.types(&[&filler(bytes), &end]);
             eventually_or_else(
                 || self.saying("the program never ended its flood"),
-                || self.just_printed(&end),
+                || self.text().contains(&end),
             );
             end
         }
@@ -8552,11 +8596,7 @@ paneflow.bind('y','broken')
         let pane = state.ghostty_session();
 
         let held = pane.hold_runtime_for_test();
-        let print = shell.prints(128 * 1024, "FLOOD");
-        #[cfg(windows)]
-        shell.runs(&format!("for /L %i in (1,1,2000000000) do @{print}"));
-        #[cfg(unix)]
-        shell.runs(&format!("while :; do {print}; done"));
+        shell.runs(&shell.floods_until_interrupted());
         let journal = shell.host.data_source(shell.session(), None).unwrap().2;
         eventually_or_else(
             || shell.saying("the program never flooded its pane"),
@@ -8897,10 +8937,16 @@ paneflow.bind('y','broken')
             pane.screen_text()
                 .is_some_and(|screen| screen.contains("READ_AFTERWARDS"))
         });
-        cx.run_until_parked();
+        let last = "nothing left to read";
+        shell.types(&[&notifies(last)]);
+        eventually("the window never heard the last notification", || {
+            cx.run_until_parked();
+            notified.borrow().iter().any(|body| body == last)
+        });
 
         pane.shutdown();
-        let notified = notified.borrow().clone();
+        let mut notified = notified.borrow().clone();
+        assert_eq!(notified.pop().as_deref(), Some(last), "{notified:?}");
         (notified, copied(cx))
     }
 

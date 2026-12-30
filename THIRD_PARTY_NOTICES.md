@@ -64,7 +64,9 @@ SOFTWARE.
 ## Lucide (interface icons)
 
 The interface glyphs under `src-app/assets/icons/` are Lucide icons
-(https://lucide.dev), taken from `lucide-static` 1.90.0. Their child elements
+(https://lucide.dev). The file `new-session.svg` uses the outline of the
+Copy Plus glyph (U+E3FD) from the Lucide font. The other Lucide icons
+come from `lucide-static` 1.90.0. Their child elements
 are unchanged; only the wrapping `<svg>` element was normalized to the shape
 the GPUI asset loader expects. Each file keeps the name the code refers to it
 by, so a file name can differ from the Lucide icon it holds. They are every
@@ -77,7 +79,8 @@ SVG file directly under `icons/` and under `caption/`, `dock/`, `menu/`,
 are Paneflow's own drawings in the Lucide style. `shells/cmd.svg` and
 `shells/wsl.svg` are Paneflow's own drawings too. The color tiles under
 `settings/nav/` are Paneflow's own drawings around Lucide glyphs, except the
-four circles of `spaces.svg`. Lucide derives some of its
+four circles of `spaces.svg` and the window controls and panes in
+`interface.svg` and `interface-light.svg`. Lucide derives some of its
 icons from Feather (https://feathericons.com), and those also carry the
 Feather MIT notice that follows the ISC license.
 
@@ -312,14 +315,6 @@ left out the published tests, benches and dev-dependencies. It is dual licensed
 under MIT or Apache-2.0; both texts are in
 [vendor/cosmic-text/LICENSE-MIT](vendor/cosmic-text/LICENSE-MIT) and
 [vendor/cosmic-text/LICENSE-APACHE](vendor/cosmic-text/LICENSE-APACHE).
-
-## zbus
-
-`vendor/zbus/` is zbus 5.19.0 by Zeeshan Ali Khan, as published on crates.io
-from https://github.com/z-galaxy/zbus. Paneflow changed `src/message/` to
-ignore the header fields and flags that zbus does not know, and left out the
-README and the published tests, benches, examples and dev-dependencies. It is
-MIT licensed; the full text is in [vendor/zbus/LICENSE](vendor/zbus/LICENSE).
 
 ## Pierre highlights lexers, the wasm2c runtime and SIMDe
 

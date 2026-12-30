@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use super::*;
 
 #[derive(Debug)]
@@ -64,7 +66,7 @@ pub(in crate::terminal) struct ProgramFolder {
 #[derive(Debug)]
 pub(in crate::terminal) struct ProgramCopy {
     pub(in crate::terminal) text: String,
-    pub(in crate::terminal) skipped_since: Option<Instant>,
+    pub(in crate::terminal) copied_within: Option<RangeInclusive<Instant>>,
 }
 
 #[derive(Debug, Default)]
@@ -73,10 +75,17 @@ struct ClipboardSlot {
     queued: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct ProgramNotification {
     pub(crate) title: String,
     pub(crate) body: String,
+    pub(crate) receipt: Option<ShownReceipt>,
+}
+
+impl ProgramNotification {
+    fn says_the_same_as(&self, other: &Self) -> bool {
+        self.title == other.title && self.body == other.body
+    }
 }
 
 #[derive(Debug, Default)]
@@ -99,7 +108,7 @@ impl NotificationSlot {
             || self
                 .accepted
                 .iter()
-                .any(|(_, accepted)| accepted == notification)
+                .any(|(_, accepted)| accepted.says_the_same_as(notification))
         {
             return false;
         }
@@ -290,6 +299,7 @@ pub(super) fn sanitized_notification(title: String, body: String) -> ProgramNoti
     ProgramNotification {
         title: crate::agents::notifications::sanitize_notification_message(&title),
         body: crate::agents::notifications::sanitize_notification_message(&body),
+        receipt: None,
     }
 }
 
@@ -299,7 +309,7 @@ pub(super) fn queue_notification(inner: &SessionInner, notification: ProgramNoti
         .notifications
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !slot.admit(&notification, Instant::now()) {
+    if notification.receipt.is_none() && !slot.admit(&notification, Instant::now()) {
         return;
     }
     if slot.pending.len() == MAX_NOTIFICATION_EVENTS {
@@ -316,7 +326,11 @@ pub(super) fn queue_notification(inner: &SessionInner, notification: ProgramNoti
         .unbounded_send(GhosttyUiEvent::Notification(inner.ui_events.clone()));
 }
 
-pub(super) fn queue_clipboard(inner: &SessionInner, text: String, skipped_since: Option<Instant>) {
+pub(super) fn queue_clipboard(
+    inner: &SessionInner,
+    text: String,
+    copied_within: Option<RangeInclusive<Instant>>,
+) {
     if !inner.clipboard_gate.allows_store() {
         return;
     }
@@ -330,7 +344,7 @@ pub(super) fn queue_clipboard(inner: &SessionInner, text: String, skipped_since:
     }
     slot.pending.push_back(ProgramCopy {
         text,
-        skipped_since,
+        copied_within,
     });
     if !slot.queued {
         slot.queued = true;
@@ -360,7 +374,7 @@ pub(super) fn deliver_missed_requests(
     if let Some(asked) = missed.last_copy.filter(|asked| asked.number > already_seen)
         && let Some(skipped_since) = asked_for_at.checked_sub(Duration::from_millis(asked.age_ms))
     {
-        queue_clipboard(inner, asked.text, Some(skipped_since));
+        queue_clipboard(inner, asked.text, Some(skipped_since..=skipped_since));
     }
 }
 
@@ -704,6 +718,7 @@ mod tests {
         let notification = |body: &str| ProgramNotification {
             title: "build".into(),
             body: body.into(),
+            receipt: None,
         };
 
         assert!(slot.admit(&notification("one"), start));

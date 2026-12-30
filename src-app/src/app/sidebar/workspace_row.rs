@@ -3,8 +3,6 @@ use super::*;
 use crate::ui_primitives::AccessibleControlExt as _;
 use crate::ui_primitives::AnimatedHoverExt;
 
-const RESTRICTED_FOLDER_TOOLTIP: &str = "Restricted: Paneflow ignores this folder's Git hooks, filters, and agent settings, because a sandboxed pane could write it. Close that pane, then trust the folder in Settings › Worktrees.";
-
 impl PaneFlowApp {
     pub(super) fn render_workspace_row(
         &self,
@@ -16,33 +14,22 @@ impl PaneFlowApp {
     ) -> impl IntoElement {
         let ws = &self.workspaces[i];
 
-        let title = ws.title.clone();
+        let title = ws.sidebar_title().to_owned();
 
         let idx = i;
         let ws_id = ws.id;
-        let ws_title: SharedString = ws.title.clone().into();
+        let ws_title: SharedString = title.clone().into();
         let group_name = SharedString::from(format!("ws-row-{ws_id}"));
         let has_tabs = !ws.is_empty_shell();
         let is_expanded = ws.sidebar_open();
         let pick = SidebarPick::Workspace(ws_id);
         let shape = self.sidebar_pick_shape(pick);
         let picked = shape.picked;
-        let restricted = crate::sandbox_panes::is_restricted(&ws.cwd);
-        let row_name: SharedString = format!(
-            "{}{}{}",
-            ws.title,
-            if restricted {
-                ", restricted folder"
-            } else {
-                ""
-            },
-            if picked >= 0.5 { ", selected" } else { "" }
-        )
-        .into();
+        let row_name: SharedString =
+            format!("{}{}", title, if picked >= 0.5 { ", selected" } else { "" }).into();
 
         let title_tooltip =
             (title.chars().count() > SIDEBAR_TITLE_TOOLTIP_MIN_CHARS).then(|| ws_title.clone());
-        let drag_preview_width = self.sidebar_width() - 2. * SIDEBAR_ROW_MARGIN_X;
         let compact = sidebar_is_compact(self.sidebar_width());
         let row_shell = if compact {
             sidebar_compact_divider(ui, first)
@@ -66,18 +53,16 @@ impl PaneFlowApp {
             })
             .group(group_name.clone())
             .when(!compact, |shell| {
-                shell.on_drag(
-                    WorkspaceDrag {
-                        id: ws_id,
-                        title: ws_title.clone(),
-                    },
-                    move |drag, _offset, _window, cx| {
-                        cx.new(|_| WorkspaceDragPreview {
-                            title: drag.title.clone(),
-                            width: drag_preview_width,
-                        })
-                    },
-                )
+                shell
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &gpui::MouseDownEvent, _, _| {
+                            this.sidebar_tab_drag.drops.press(ws_id, e.position);
+                        }),
+                    )
+                    .on_drag(WorkspaceDrag { id: ws_id }, |_, _, _, cx| {
+                        cx.new(|_| gpui::EmptyView)
+                    })
             })
             .on_activate(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 if this.sidebar_selection_click(SidebarRow::Folder(idx), e.modifiers(), window, cx)
@@ -131,22 +116,11 @@ impl PaneFlowApp {
             .child(self.sidebar_filter_label(title, cx));
 
         let row_content_width = sidebar_heading_content_width(self.sidebar_width());
-        let title_main = div()
-            .child(sidebar_title_with_trailing(
-                title_el,
-                self.render_workspace_branch_label(ws, cx),
-                SIDEBAR_BRANCH_GAP,
-            ))
-            .children(restricted.then(|| {
-                div()
-                    .id(SharedString::from(format!("ws-restricted-{ws_id}")))
-                    .debug_selector(move || format!("ws-restricted-{ws_id}"))
-                    .flex_none()
-                    .delayed_tooltip(crate::ui_primitives::text_tooltip(
-                        RESTRICTED_FOLDER_TOOLTIP,
-                    ))
-                    .child(crate::pane_group::sandbox_tab_marker(ui.text_muted_color))
-            }));
+        let title_main = div().child(sidebar_title_with_trailing(
+            title_el,
+            self.render_workspace_branch_label(ws, cx),
+            SIDEBAR_BRANCH_GAP,
+        ));
         let diffstat = self.render_workspace_diffstat(ws);
         let has_diffstat = diffstat.is_some();
         let lane_slot = lane.is_some().then(|| {
@@ -209,7 +183,7 @@ impl PaneFlowApp {
                     .justify_end()
                     .w(px(action_width * action_reveal))
                     .when(has_diffstat, |slot| {
-                        slot.ml(px(SIDEBAR_HEADING_GAP * action_reveal))
+                        slot.ml(px(SIDEBAR_TITLE_ROW_GAP * action_reveal))
                     })
                     .when(action_reveal < 1., |slot| slot.overflow_hidden())
                     .when(action_reveal > 0., |slot| {
@@ -228,7 +202,11 @@ impl PaneFlowApp {
                     .flex_row()
                     .items_center()
                     .max_w_full()
-                    .pl(px(SIDEBAR_HEADING_GAP))
+                    .pl(px(if has_diffstat && lane_slot.is_none() {
+                        SIDEBAR_TITLE_ROW_GAP
+                    } else {
+                        SIDEBAR_HEADING_GAP
+                    }))
                     .children(lane_slot.map(|slot| {
                         div()
                             .flex_none()
@@ -266,7 +244,7 @@ impl PaneFlowApp {
             .flex_none()
             .flex()
             .flex_col()
-            .rounded(SIDEBAR_TAB_CORNER_RADIUS)
+            .rounded(rail_row_radius())
             .child(row)
     }
 
@@ -274,7 +252,10 @@ impl PaneFlowApp {
         if !self.cached_config.sidebar_show.branch_enabled() {
             return None;
         }
-        let (label, _) = workspace_checkout(ws)?;
+        let label = match ws.session_checkout() {
+            Some((_, branch)) => branch.clone(),
+            None => workspace_checkout(ws)?.0,
+        };
         if label.is_empty() {
             return None;
         }

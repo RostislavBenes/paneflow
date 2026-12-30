@@ -420,13 +420,6 @@ impl WorkerLane for ControlLane {
         }
     }
 
-    fn save_layout(&self) -> Result<(), String> {
-        self.worker()
-            .map_err(|error| error.message)?
-            .layout
-            .checkpoint()
-    }
-
     fn layout_status(&self) -> Value {
         self.worker
             .upgrade()
@@ -479,6 +472,27 @@ impl WorkerLane for ControlLane {
             && worker.surfaces.set_remote_outage(surface, availability)
         {
             worker.show_availability();
+        }
+    }
+
+    fn is_detached(&self, session: &paneflow_config::schema::SessionId) -> bool {
+        self.worker.upgrade().is_some_and(|worker| {
+            worker
+                .layout
+                .terminal_address(session.as_str())
+                .is_some_and(|(_, surface)| worker.layout.is_detached(surface))
+        })
+    }
+
+    fn remote_is_lost(&self, shown: paneflow_host::worker_lane::LostRemote<'_>) {
+        if let Some(worker) = self.worker.upgrade() {
+            worker.close_lost_remote(shown);
+        }
+    }
+
+    fn remote_starts_again(&self, session: &paneflow_config::schema::SessionId) {
+        if let Some(worker) = self.worker.upgrade() {
+            worker.start_remote_again(session);
         }
     }
 
@@ -595,6 +609,14 @@ impl WorkerLane for ControlLane {
         session: &paneflow_config::schema::SessionId,
     ) -> Option<paneflow_host::drawn::DrawnProgram> {
         self.worker.upgrade()?.layout.drawing_of(session)
+    }
+
+    fn shell_to_reopen(
+        &self,
+        session: &paneflow_config::schema::SessionId,
+        ran: &paneflow_host::manifest::SessionLaunch,
+    ) -> Option<paneflow_host::manifest::SessionLaunch> {
+        self.worker.upgrade()?.layout.shell_to_reopen(session, ran)
     }
 
     fn surface_types(&self) -> paneflow_api::methods::surface_type::SurfaceTypeList {
@@ -869,7 +891,7 @@ impl WorkerLane for ControlLane {
             worktree: None,
             idempotency_key: None,
         };
-        crate::structural::team_split(&worker, split.leader, split.leader_sandbox, params)
+        crate::structural::team_split(&worker, split.leader, params)
             .map_err(lane_error)?
             .get("surface_id")
             .and_then(Value::as_u64)
@@ -1270,7 +1292,6 @@ mod tests {
                 std::fs::canonicalize(&opened.manifest.cwd).unwrap(),
                 std::fs::canonicalize(cwd.path()).unwrap()
             );
-            assert!(!opened.manifest.launch.sandbox);
         }
         running.stop();
         host.request_shutdown(true).unwrap();

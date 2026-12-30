@@ -9,7 +9,6 @@ use super::new_tab_menu::render_diff_new_tab_menu;
 use super::options_menu::render_diff_options_button;
 use crate::PaneFlowApp;
 use crate::app::menu_icons as icon;
-use crate::diff::{ComparisonPolicy, DiffOptions};
 use crate::layout::CardFrame;
 use crate::pane_group::CardShape;
 use crate::settings::components::with_alpha;
@@ -28,30 +27,12 @@ pub(super) fn dock_card_background(
     }
 }
 
-pub(super) fn dock_card_fill(
-    frame: CardFrame,
-    background: Hsla,
-    border: Option<Hsla>,
-) -> AnyElement {
-    CardShape::from(frame).background(background, border)
-}
-
-pub(super) fn dock_card_border(
-    frame: CardFrame,
-    background: Hsla,
-    ui: crate::theme::ColorPalette,
-) -> AnyElement {
-    CardShape::from(frame).border(background, ui.divider_color, true)
-}
-
 pub(super) fn render_diff_resize_handle(
     width: f32,
     max_width: f32,
-    frame: CardFrame,
     ui: crate::theme::ColorPalette,
     cx: &mut Context<PaneFlowApp>,
 ) -> AnyElement {
-    let overlaps_the_grid = !matches!(frame, CardFrame::Card);
     div()
         .id("diff-dock-resize")
         .absolute()
@@ -68,9 +49,7 @@ pub(super) fn render_diff_resize_handle(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
                 this.diff_dock.resize = Some((f32::from(event.position.x), width, max_width));
-                if overlaps_the_grid {
-                    cx.stop_propagation();
-                }
+                cx.stop_propagation();
                 cx.notify();
             }),
         )
@@ -188,19 +167,6 @@ pub(super) fn render_diff_tab_strip(
                 }),
         )
         .child(render_diff_header_icon_button(
-            "diff-dock-agent-sessions",
-            "Agent sessions",
-            "icons/dock/ai-chat-02.svg",
-            cx.listener(|this, _: &ClickEvent, window, cx| {
-                if let Some(pane) = this.focused_or_first_pane(window, cx) {
-                    pane.update(cx, |_, cx| {
-                        cx.emit(crate::pane_group::PaneEvent::ToggleAgentSessions)
-                    });
-                }
-            }),
-            ui.text_muted_color,
-        ))
-        .child(render_diff_header_icon_button(
             "diff-dock-maximize",
             if maximized {
                 "Restore panel"
@@ -227,7 +193,7 @@ fn new_tab_trigger(open: bool) -> gpui::Stateful<gpui::Div> {
         div()
             .id("diff-dock-tab-new")
             .debug_selector(|| "diff-dock-tab-new".into())
-            .cursor(CursorStyle::PointingHand),
+            .cursor(CursorStyle::Arrow),
         gpui::size(px(DOCK_ACTION_SIZE), px(DOCK_ACTION_SIZE)),
         crate::app::constants::icon_button_background(),
         open,
@@ -488,8 +454,6 @@ pub(super) fn render_diff_file_header(
         .items_center()
         .gap(px(6.))
         .pr(px(8.))
-        .border_b_1()
-        .border_color(ui.divider_color)
         .child(crumbs)
         .children(position.map(|(line, column)| {
             div()
@@ -805,35 +769,6 @@ pub(super) fn render_diff_files_toolbar(
 
     right = right.child(render_layout_segments(chrome.split, ui, cx));
 
-    let options = chrome.options;
-    let hides_whitespace = options.whitespace == ComparisonPolicy::IgnoreWhitespaces;
-    right = right.child(toolbar_toggle(
-        "diff-dock-whitespace",
-        if hides_whitespace {
-            "Show whitespace changes"
-        } else {
-            "Hide whitespace changes"
-        },
-        icon::WHITESPACE,
-        TOOLBAR_CONTROL,
-        hides_whitespace,
-        ui,
-        cx.listener(move |this, _: &ClickEvent, _w, cx| {
-            let whitespace = if hides_whitespace {
-                ComparisonPolicy::Default
-            } else {
-                ComparisonPolicy::IgnoreWhitespaces
-            };
-            this.set_diff_dock_options(
-                DiffOptions {
-                    whitespace,
-                    ..options
-                },
-                cx,
-            );
-        }),
-    ));
-
     if files.is_some() {
         let tree_open = chrome.tree_open;
         right = right.child(toolbar_toggle(
@@ -880,7 +815,7 @@ pub(super) fn render_diff_error_banner(error: &str, ui: crate::theme::ColorPalet
         .px(px(10.))
         .py(px(4.))
         .border_b_1()
-        .border_color(ui.divider_color)
+        .border_color(crate::pane_group::pane_edge_color(&ui))
         .bg(with_alpha(ui.deleted_color, 0.08))
         .child(
             svg()

@@ -196,9 +196,7 @@ impl SessionHost {
                 .manifest
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !manifest.launch.sandbox {
-                manifest.current_cwd = Some(folder.display().to_string());
-            }
+            manifest.current_cwd = Some(folder.display().to_string());
         }
     }
 
@@ -212,6 +210,18 @@ impl SessionHost {
         Some(RestoreTicket {
             session: session.clone(),
             operation,
+        })
+    }
+
+    pub fn awaits_restore_on(&self, server: &str, session: &SessionId) -> bool {
+        self.lock_sessions().get(session).is_some_and(|record| {
+            let is_there =
+                |manifest: &SessionManifest| manifest.launch.host.as_deref() == Some(server);
+            record.awaits_restore.is_some()
+                && record
+                    .manifest
+                    .lock()
+                    .is_ok_and(|manifest| is_there(&manifest))
         })
     }
 
@@ -272,11 +282,10 @@ impl SessionHost {
         far: Option<Arc<crate::far::Far>>,
     ) -> Result<super::SessionSummary, HostError> {
         loop {
-            let restarted = self.restart_staying_in(
+            let restarted = self.restart_session(
                 &ticket.session,
                 Some(generation),
                 resume,
-                None,
                 far.clone(),
                 Some(ticket),
             );
@@ -361,28 +370,31 @@ impl SessionHost {
                 .as_deref()
                 .map(|host| self.restore_remote_terminal(host, session))
                 .transpose()?;
-            let resume =
-                far.is_none()
-                    .then(|| {
-                        self.resume_candidate(&manifest, false)
-                            .filter(|candidate| candidate.settled && candidate.blocked.is_none())
-                            .filter(|candidate| {
-                                manifest.program_resume.get(candidate.record).is_some_and(
-                                    |record| {
-                                        ProcessIdentity {
-                                            pid: record.owner.pid,
-                                            started_at: Some(record.owner.started_at),
-                                        }
-                                        .verify()
-                                            == ProcessVerdict::Gone
-                                    },
-                                )
-                            })
-                            .map(|candidate| ResumeRequest {
-                                record: Some(candidate.record),
-                            })
-                    })
-                    .flatten();
+            let resume = far
+                .is_none()
+                .then(|| {
+                    self.resume_candidate(&manifest)
+                        .filter(|candidate| {
+                            candidate.settled && !self.stops_its_restoration(&manifest, candidate)
+                        })
+                        .filter(|candidate| {
+                            manifest
+                                .program_resume
+                                .get(candidate.record)
+                                .is_some_and(|record| {
+                                    ProcessIdentity {
+                                        pid: record.owner.pid,
+                                        started_at: Some(record.owner.started_at),
+                                    }
+                                    .verify()
+                                        == ProcessVerdict::Gone
+                                })
+                        })
+                        .map(|candidate| ResumeRequest {
+                            record: Some(candidate.record),
+                        })
+                })
+                .flatten();
             let starting = self.restart_when_a_slot_is_free(
                 ticket,
                 manifest.generation,
@@ -409,8 +421,16 @@ impl SessionHost {
         };
         match self.wait_for_restored_session(session, expected, Instant::now() + wait) {
             Ok(()) | Err(HostError::GenerationMismatch { .. }) => Ok(expected),
+            Err(HostError::SessionNotLive(_)) if self.shows_the_end_of_a_far(session) => {
+                Ok(expected)
+            }
             Err(error) => Err(error),
         }
+    }
+
+    fn shows_the_end_of_a_far(&self, session: &SessionId) -> bool {
+        self.far_terminal(session)
+            .is_some_and(|far| far.has_ended_there())
     }
 
     pub fn saved_remote_needs_answer(&self, session: &SessionId) -> bool {
@@ -432,14 +452,17 @@ impl SessionHost {
         host: &str,
         session: &SessionId,
     ) -> Result<Arc<crate::far::Far>, HostError> {
-        let failed = |error: crate::far::FarError| HostError::SpawnFailed {
-            session: session.clone(),
-            reason: error.message,
+        let failed = |error: crate::far::FarError| {
+            let (session, reason) = (session.clone(), error.message.clone());
+            if error.says_it_is_gone() {
+                HostError::RemoteLost { session, reason }
+            } else if error.code == crate::protocol::ERR_INVALID_PARAMS {
+                HostError::SpawnFailed { session, reason }
+            } else {
+                HostError::RemoteUnreachable { session, reason }
+            }
         };
-        let record = self
-            .control_shared()
-            .known_host(self.home(), host)
-            .map_err(|error| failed(error.into()))?;
+        let record = self.listed_server(host).map_err(failed)?;
         let far = crate::far::Far::restore(&self.machines, &record, self.home(), session)
             .map_err(failed)?;
         far.terminal.shown_by(self.weak_self(), session.clone());

@@ -878,17 +878,13 @@ impl Worker {
         };
         let driver = Arc::clone(&registered.driver);
         let type_name = registered.described.name.clone();
-        let started = registered
-            .startable(definition)
-            .and_then(|definition| {
-                let saved = self
-                    .layout
-                    .saved_state(surface, StatePart::Contents)
-                    .map_err(|error| {
-                        ServeError::invalid_params(format!(
-                            "cannot open saved surface state: {error}"
-                        ))
-                    })?;
+        let started = self
+            .layout
+            .saved_state(surface, StatePart::Contents)
+            .map_err(|error| {
+                ServeError::invalid_params(format!("cannot open saved surface state: {error}"))
+            })
+            .and_then(|saved| {
                 let (presence, slot) = take()?;
                 registered.run_in(
                     slot,
@@ -1202,6 +1198,22 @@ impl Worker {
     }
 
     fn close_ended_surface(self: &Arc<Self>, surface: u64) {
+        if self.layout.surface_ids(SurfaceId(surface)).is_some() && self.layout.is_detached(surface)
+        {
+            return;
+        }
+        self.close_surface_from_here(surface);
+    }
+
+    pub(crate) fn close_lost_surface(self: &Arc<Self>, surface: u64) -> bool {
+        let is_shown = self.layout.surface_ids(SurfaceId(surface)).is_some();
+        if is_shown {
+            self.close_surface_from_here(surface);
+        }
+        is_shown
+    }
+
+    fn close_surface_from_here(self: &Arc<Self>, surface: u64) {
         let worker = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("paneflow-serve-surface-end".into())
@@ -1213,9 +1225,6 @@ impl Worker {
                 });
                 if worker.layout.surface_ids(SurfaceId(surface)).is_none() {
                     worker.surfaces.forget(surface);
-                    return;
-                }
-                if worker.layout.is_detached(surface) {
                     return;
                 }
                 if let Err(error) = worker.apply_layout_op(ConnectionId::INTERNAL, close, None) {

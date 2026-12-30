@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use gpui::{App, Context, Entity, Window};
+use paneflow_api::methods::facts::exit_code_text;
 use paneflow_config::schema::{NotificationSound, NotificationsConfig};
 use paneflow_host::pane_facts::ProgramRecord;
 use paneflow_sound::Cue;
@@ -530,7 +531,10 @@ impl PaneFlowApp {
             surface_id,
             ToastKind::Terminal,
             format!("{} - Exited unexpectedly", agent.display_name()),
-            format!("{origin}: exited with code {exit_code}"),
+            format!(
+                "{origin}: exited with code {}",
+                exit_code_text(i64::from(exit_code))
+            ),
             cx,
         );
     }
@@ -561,6 +565,40 @@ impl PaneFlowApp {
             ToastKind::Terminal,
             title,
             toast_text(body).unwrap_or_default(),
+            cx,
+        );
+    }
+
+    pub(crate) fn show_remote_notification(
+        &mut self,
+        (host, surface_id): (&str, u64),
+        terminal: &Entity<TerminalView>,
+        (title, body): (&str, &str),
+        cx: &mut Context<Self>,
+    ) {
+        let is_viewed = self.main_window_active(cx)
+            && self.settings_section.is_none()
+            && self.remote_hosts.shown_host() == Some(host);
+        if is_viewed
+            || self.remote_hosts.shown_tab_is_muted()
+            || !self
+                .cached_config
+                .notifications
+                .terminal_notifications_enabled()
+        {
+            return;
+        }
+        let title = toast_text(title)
+            .or_else(|| toast_text(&crate::pane::Pane::terminal_surface_title(terminal, cx)))
+            .unwrap_or_else(|| UNNAMED_TERMINAL.to_string());
+        self.play_sound(NotificationSound::Ready);
+        desktop::show(
+            Toast {
+                tag: desktop::remote_surface_tag(host, surface_id),
+                title,
+                body: toast_text(body).unwrap_or_default(),
+                urgent: false,
+            },
             cx,
         );
     }

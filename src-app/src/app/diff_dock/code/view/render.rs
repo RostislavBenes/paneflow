@@ -34,7 +34,7 @@ impl CodeView {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(ui.divider_color)
-                    .cursor(CursorStyle::PointingHand)
+                    .cursor(CursorStyle::Arrow)
                     .hover(|style| style.bg(ui.surface_hover_color))
                     .text_size(crate::ui_primitives::BODY)
                     .text_color(ui.text_color)
@@ -63,7 +63,7 @@ impl CodeView {
                 .py_1p5()
                 .text_xs()
                 .border_b_1()
-                .border_color(ui.divider_color)
+                .border_color(crate::pane_group::pane_edge_color(&ui))
         };
         let message = |text: SharedString| div().flex_1().min_w_0().child(text);
         if let Some(reason) = self
@@ -535,7 +535,7 @@ pub(super) fn conflict_button(
         .border_color(ui.divider_color)
         .bg(ui.surface_color)
         .text_color(ui.text_color)
-        .cursor_pointer()
+        .cursor_default()
         .hover(|style| style.bg(ui.chrome_color))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             pointer(&Press, window, cx)

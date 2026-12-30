@@ -341,21 +341,35 @@ impl PaneFlowApp {
                 .flex()
                 .flex_col()
                 .border_l_1()
-                .border_color(ui.divider_color)
+                .border_color(crate::pane_group::pane_edge_color(&ui))
                 .child(header)
                 .child(
                     div()
-                        .id("diff-changes-tree")
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.diff_dock.changes_tree_scroll)
                         .flex()
-                        .flex_col()
-                        .gap(px(1.))
-                        .px(px(4.))
-                        .pb(px(4.))
-                        .children(row_elements),
+                        .child(
+                            div()
+                                .id("diff-changes-tree")
+                                .min_w_0()
+                                .h_full()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.diff_dock.changes_tree_scroll)
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .px(px(4.))
+                                .pb(px(4.))
+                                .children(row_elements),
+                        )
+                        .child(self.diff_dock.changes_tree_bar.render_named(
+                            "changes-tree-scrollbar",
+                            &self.diff_dock.changes_tree_scroll,
+                            crate::widgets::scrollbar::geometry::SCROLLBAR_SIZE,
+                            cx,
+                        )),
                 )
                 .into_any_element(),
         )

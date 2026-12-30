@@ -61,6 +61,7 @@ impl Removal {
 struct Book {
     saved: Saved,
     declared: DeclaredHosts,
+    unread: Option<String>,
 }
 
 pub(super) struct Asker<'a> {
@@ -154,12 +155,21 @@ impl Book {
         for host in &mut saved.hosts {
             host.label = without_controls(&host.label);
         }
-        Ok(Self { saved, declared })
+        Ok(Self {
+            saved,
+            declared,
+            unread: None,
+        })
     }
 
     fn open(home: &Path) -> Result<Self, ApiError> {
-        let declared = if paneflow_home::init_lua_path_in(home).exists() {
-            last_declared(home).unwrap_or_else(|error| DeclaredHosts {
+        let error = match last_declared(home) {
+            Ok(declared) => return Self::read(home, declared),
+            Err(error) => error.to_string(),
+        };
+        let mut book = Self::read(
+            home,
+            DeclaredHosts {
                 hosts: Vec::new(),
                 problems: vec![ConfigProblem {
                     file: Some(paneflow_config::declared::HOSTS_FILE_NAME.to_string()),
@@ -172,11 +182,10 @@ impl Book {
                     key: None,
                     mode: None,
                 }],
-            })
-        } else {
-            DeclaredHosts::default()
-        };
-        Self::read(home, declared)
+            },
+        )?;
+        book.unread = Some(error);
+        Ok(book)
     }
 
     fn save(&mut self, home: &Path) -> Result<(), ApiError> {
@@ -528,17 +537,29 @@ impl ControlShared {
             ));
         }
         let _guard = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
-        Book::open(home)?
+        let book = Book::open(home)?;
+        let listed = book.shown().0.into_iter().find(|host| host.id == id);
+        listed.ok_or_else(|| match book.unread {
+            Some(error) => storage_error(error),
+            None => ApiError::new(
+                ErrorCode::NotFound,
+                format!("no server is saved as {id}: read hosts.list"),
+            ),
+        })
+    }
+
+    pub(crate) fn lists_address(&self, home: &Path, address: &str) -> Result<bool, ApiError> {
+        let _guard = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+        let book = Book::open(home)?;
+        let listed = book
             .shown()
             .0
-            .into_iter()
-            .find(|host| host.id == id)
-            .ok_or_else(|| {
-                ApiError::new(
-                    ErrorCode::NotFound,
-                    format!("no server is saved as {id}: read hosts.list"),
-                )
-            })
+            .iter()
+            .any(|host| host.endpoints.iter().any(|endpoint| endpoint == address));
+        match book.unread {
+            Some(error) if !listed => Err(storage_error(error)),
+            _ => Ok(listed),
+        }
     }
 
     pub(super) fn hosts(
@@ -587,12 +608,20 @@ impl ControlShared {
         let after = book.hash()?;
         if after != before {
             self.announce_hosts(&after);
+            if let Some(host) = asker.host {
+                host.machines().list_changed();
+            }
         }
         result["hash"] = Value::String(after);
         Ok(result)
     }
 
-    pub(crate) fn declare_hosts(&self, home: &Path, declared: DeclaredHosts) -> io::Result<()> {
+    pub(crate) fn declare_hosts(
+        &self,
+        home: &Path,
+        declared: DeclaredHosts,
+        machines: &crate::far::Machines,
+    ) -> io::Result<()> {
         let _guard = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
         let held = last_declared(home).unwrap_or_default();
         let declared = dated(declared, &held);
@@ -612,6 +641,7 @@ impl ControlShared {
             && before != after
         {
             self.announce_hosts(&after);
+            machines.list_changed();
         }
         Ok(())
     }

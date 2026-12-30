@@ -4,6 +4,8 @@ use paneflow_api::methods::terminal::{
 };
 
 use super::*;
+use crate::pane_facts::ProcessRef;
+use crate::pane_folder::PaneFolder;
 use crate::runtime::{DEFAULT_CELL, ScreenModes, ScreenRequest};
 
 const HOME_VARIABLE: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
@@ -46,9 +48,47 @@ impl SessionHost {
         generation: Option<SessionGeneration>,
         request: ScreenRequest,
     ) -> Result<String, HostError> {
-        self.with_live_runtime(session, generation, |runtime| {
+        let replays = request.options == paneflow_terminal_ghostty::FormatterOptions::replay()
+            && request.area.is_none();
+        match self.with_live_runtime(session, generation, |runtime| {
             runtime.format_screen(request)
-        })
+        }) {
+            Err(
+                ended @ (HostError::SessionNotLive(_)
+                | HostError::Runtime(RuntimeError::NotLive | RuntimeError::Gone)),
+            ) if replays => self.last_screen(session, generation).ok_or(ended),
+            formatted => formatted,
+        }
+    }
+
+    fn last_screen(&self, session: &SessionId, asked: Option<SessionGeneration>) -> Option<String> {
+        let (ended, queued) = {
+            let sessions = self.lock_sessions();
+            let record = sessions
+                .get(session)
+                .filter(|record| !record.is_starting())?;
+            let manifest = record
+                .manifest
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            manifest.final_output.as_ref()?;
+            let ended = manifest.generation;
+            let queued = record
+                .queued_final_text
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .filter(|queued| queued.generation == ended)
+                .map(|queued| queued.screen.clone());
+            (ended, queued)
+        };
+        if asked.is_some_and(|asked| asked != ended) {
+            return None;
+        }
+        match queued {
+            Some(screen) => screen.map(|screen| screen.to_string()),
+            None => crate::cold_text::read_screen(&self.home, session, ended),
+        }
     }
 
     pub(crate) fn screen_modes(
@@ -121,21 +161,39 @@ impl SessionHost {
         session: &SessionId,
         generation: Option<SessionGeneration>,
     ) -> Result<CwdResult, HostError> {
+        let (folder, owner) = self.reported_folder(session, generation)?;
+        Ok(CwdResult {
+            cwd: folder.map(PaneFolder::into_shown),
+            owner,
+        })
+    }
+
+    pub(crate) fn folder_here(
+        &self,
+        session: &SessionId,
+    ) -> Result<(Option<String>, Option<ProcessRef>), HostError> {
+        let (folder, owner) = self.reported_folder(session, None)?;
+        let folder = folder.and_then(|folder| folder.here().map(str::to_owned));
+        Ok((folder, owner))
+    }
+
+    fn reported_folder(
+        &self,
+        session: &SessionId,
+        generation: Option<SessionGeneration>,
+    ) -> Result<(Option<PaneFolder>, Option<ProcessRef>), HostError> {
         self.with_live_runtime(session, generation, |_| Ok(()))?;
         let sessions = self.lock_sessions();
         let record = sessions
             .get(session)
             .ok_or_else(|| HostError::SessionNotFound(session.clone()))?;
-        let cwd = record
+        let folder = record
             .manifest
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .current_cwd
-            .clone();
-        Ok(CwdResult {
-            owner: record.cwd_owner.clone().filter(|_| cwd.is_some()),
-            cwd,
-        })
+            .reported_folder();
+        let owner = record.cwd_owner.clone().filter(|_| folder.is_some());
+        Ok((folder, owner))
     }
 
     pub(crate) fn foreground_command(

@@ -7,8 +7,6 @@ use std::time::{Duration, SystemTime};
 
 use paneflow_process::{Launch, NoNetworkShares};
 
-use crate::hardening::{Held, SettingsKept};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitProfile {
     Probe,
@@ -36,6 +34,8 @@ const PROBE_CONFIG: &[&str] = &[
 pub(crate) const REACH_DEEP_FOLDERS: &str = "core.longpaths=true";
 
 const NO_LAZY_FETCH: &str = "GIT_NO_LAZY_FETCH";
+
+const FILTERS_FOUND: &str = "PANEFLOW_FILTERS_FOUND";
 
 pub(crate) const ANSWER_IN_ENGLISH: &[(&str, &str)] = &[("LC_ALL", "C"), ("LANGUAGE", "C")];
 
@@ -76,7 +76,7 @@ fn how_to_trust(refused: &str, asked_in: Option<&Path>) -> String {
     let remedy = command.unwrap_or_else(|| {
         let folder = repository.as_deref().or(asked_in).map_or_else(
             || "its folder".to_owned(),
-            |folder| crate::work_tree::readable(&folder.display().to_string()),
+            |folder| crate::paths::readable(&folder.display().to_string()),
         );
         format!("add {folder} to the {TRUST_SETTING} entries of your global Git configuration file")
     });
@@ -87,7 +87,7 @@ fn repository_around(folder: &Path) -> Option<PathBuf> {
     let folder = crate::repo::canonicalize_or(folder);
     folder
         .ancestors()
-        .find(|folder| crate::pointers::look(&folder.join(".git"), Path::symlink_metadata).is_ok())
+        .find(|folder| folder.join(".git").symlink_metadata().is_ok())
         .map(Path::to_path_buf)
 }
 
@@ -149,7 +149,7 @@ const WORKTREE_READING_SUBCOMMANDS: &[&str] =
 
 const FILTER_QUERY_KEYS: &str = r"^(filter\..*\.(clean|smudge|process|required)|include\.path|includeif\..*\.path|core\.repositoryformatversion|extensions\.worktreeconfig)$";
 
-pub(crate) const REPOSITORY_CONFIG_SCOPES: &[&str] = &["local", "worktree"];
+const REPOSITORY_CONFIG_SCOPES: &[&str] = &["local", "worktree"];
 
 const UNCACHEABLE_INCLUDE_CONDITIONS: &[&str] = &["onbranch:", "hasconfig:"];
 
@@ -157,18 +157,11 @@ const FILTER_CACHE_CAPACITY: usize = 64;
 
 const RACY_CONFIG_WINDOW: Duration = Duration::from_secs(2);
 
-pub(crate) const NEUTRALIZED_FILTER_SETTINGS: &[(&str, &str)] = &[
+const NEUTRALIZED_FILTER_SETTINGS: &[(&str, &str)] = &[
     ("clean", ""),
     ("smudge", ""),
     ("process", ""),
     ("required", "false"),
-];
-
-pub(crate) const REFUSING_FILTER_SETTINGS: &[(&str, &str)] = &[
-    ("clean", ""),
-    ("smudge", ""),
-    ("process", ""),
-    ("required", "true"),
 ];
 
 const FILTER_QUERY_DEADLINE: Duration = time_allowed(Duration::from_secs(5));
@@ -221,16 +214,6 @@ pub fn fetching_missing_objects(mut command: Command) -> Command {
     command
 }
 
-pub(crate) fn may_fetch(command: &Command) -> bool {
-    !command
-        .get_envs()
-        .any(|(key, value)| key == NO_LAZY_FETCH && value.is_some())
-}
-
-pub(crate) fn withhold_lazy_fetch(command: &mut Command) {
-    command.env(NO_LAZY_FETCH, "1");
-}
-
 pub(crate) fn what_git_could_not_read(
     stderr: &[u8],
     is_a_file: impl Fn(&[u8]) -> bool,
@@ -246,7 +229,7 @@ pub(crate) fn what_git_could_not_read(
         .split(|byte| *byte == b'\n')
         .map(<[u8]>::trim_ascii_end)
         .find(|line| line.starts_with(UNREADABLE_FOLDER) || is_about_a_file(line))
-        .map(|line| crate::work_tree::readable(&String::from_utf8_lossy(line)))
+        .map(|line| crate::paths::readable(&String::from_utf8_lossy(line)))
 }
 
 fn subcommand_index<S: AsRef<OsStr>>(args: &[S]) -> Option<usize> {
@@ -281,22 +264,6 @@ pub fn record_spawn(command: &Command) {
     crate::counters::record_spawn(is_probe(command), subcommand);
 }
 
-pub(crate) fn args_of_the_subcommand(command: &Command) -> Vec<String> {
-    let args: Vec<&OsStr> = command.get_args().collect();
-    let after = subcommand_index(&args).map_or(args.len(), |at| at + 1);
-    args[after..]
-        .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect()
-}
-
-pub(crate) fn subcommand_and_operation(command: &Command) -> [Option<String>; 2] {
-    let args: Vec<&OsStr> = command.get_args().collect();
-    let at = subcommand_index(&args);
-    let text = |index: usize| args.get(index)?.to_str().map(str::to_string);
-    [at.and_then(text), at.and_then(|index| text(index + 1))]
-}
-
 fn reads_the_worktree(command: &Command) -> bool {
     let args: Vec<&OsStr> = command.get_args().collect();
     subcommand_index(&args).is_some_and(|index| {
@@ -305,52 +272,40 @@ fn reads_the_worktree(command: &Command) -> bool {
 }
 
 fn neutralize_repository_filters(command: &mut Command) -> Result<(), paneflow_process::ProcError> {
-    if !is_probe(command) || !reads_the_worktree(command) || carries_config_overrides(command) {
+    if !is_probe(command) || !reads_the_worktree(command) {
         return Ok(());
     }
     let cwd = command.get_current_dir().map(Path::to_path_buf);
-    neutralize_filters_configured_in(command, cwd.as_deref())
+    let drivers = filter_drivers_in(cwd.as_deref())?;
+    neutralize_filters(command, &drivers);
+    Ok(())
 }
 
-fn withhold_commands_named_by_the_repository(
-    command: &mut Command,
-) -> Result<Held, paneflow_process::ProcError> {
-    let held = crate::hardening::withhold_repository_commands(command)?;
-    if held.withheld.is_none() {
-        neutralize_repository_filters(command)?;
+pub(crate) fn remember_the_filters_of(command: &mut Command, drivers: &BTreeSet<String>) {
+    let drivers: Vec<&str> = drivers.iter().map(String::as_str).collect();
+    command.env(FILTERS_FOUND, drivers.join("\n"));
+}
+
+fn filters_remembered_by(command: &mut Command) -> Option<BTreeSet<String>> {
+    let found = command
+        .get_envs()
+        .find(|(name, _)| *name == FILTERS_FOUND)
+        .and_then(|(_, drivers)| Some(drivers?.to_str()?.lines().map(str::to_string).collect()))?;
+    command.env_remove(FILTERS_FOUND);
+    Some(found)
+}
+
+fn prepare(command: &mut Command) -> Result<(), paneflow_process::ProcError> {
+    let filters = filters_remembered_by(command);
+    crate::directory_env::apply(command);
+    match filters {
+        Some(filters) => neutralize_filters(command, &filters),
+        None => neutralize_repository_filters(command)?,
     }
     #[cfg(test)]
-    crate::hardening::act_as_a_live_pane(crate::hardening::Moment::BeforeGit);
-    Ok(held)
-}
-
-pub fn keep_panes_out_of_the_settings_of(command: &mut Command) -> Result<SettingsKept, String> {
-    let folder = match command.get_current_dir() {
-        Some(folder) => folder.to_path_buf(),
-        None => std::env::current_dir().map_err(|error| error.to_string())?,
-    };
-    crate::hardening::judged_for(command, &folder).keep_panes_out_of_the_settings_of(command)
-}
-
-pub fn launch_where_a_pane_may_write(
-    mut command: Command,
-    folder: &Path,
-) -> Result<(Launch, SettingsKept), String> {
-    let judged = crate::hardening::judged_for(&command, folder);
-    let kept = judged.keep_panes_out_of_the_settings_of(&mut command)?;
-    let launch = if judged.is_reached() {
-        without_network_shares(command)?
-    } else if judged.keeps_off_shares()? {
-        Launch::without_network_shares(command)
-    } else {
-        command.into()
-    };
-    Ok((launch, kept))
-}
-
-fn without_network_shares(command: Command) -> Result<Launch, String> {
-    crate::shares::refuse_settings_kept_there(&command)?;
-    Ok(Launch::without_network_shares(command))
+    crate::moments::reach(crate::moments::Moment::BeforeGit);
+    record_spawn(command);
+    Ok(())
 }
 
 #[cfg(not(test))]
@@ -385,21 +340,16 @@ pub(crate) struct OutOfTime;
 
 #[cfg(test)]
 impl OutOfTime {
-    pub(crate) fn from_now() -> Self {
-        Self::set(0, usize::MAX)
-    }
-
     pub(crate) fn once_after(answered: usize) -> Self {
-        Self::set(answered, 1)
+        SLOW.set(Some(Slow {
+            after: answered,
+            left: 1,
+        }));
+        Self
     }
 
     pub(crate) fn has_struck(&self) -> bool {
         SLOW.get().is_some_and(|slow| slow.left == 0)
-    }
-
-    fn set(after: usize, left: usize) -> Self {
-        SLOW.set(Some(Slow { after, left }));
-        Self
     }
 }
 
@@ -429,47 +379,14 @@ fn refuse_when_out_of_time() -> Result<(), paneflow_process::ProcError> {
     }
 }
 
-fn launch(command: Command, held: Option<&Held>) -> Result<Launch, paneflow_process::ProcError> {
+fn launch(command: Command) -> Result<Launch, paneflow_process::ProcError> {
     refuse_when_out_of_time()?;
-    if held.is_some_and(Held::is_only_off_shares) {
-        return Ok(Launch::without_network_shares(command));
+    if !NoNetworkShares::already_on_this_thread() {
+        return Ok(command.into());
     }
-    let withheld = held.and_then(|held| held.withheld.as_ref());
-    if withheld.is_some() || NoNetworkShares::already_on_this_thread() {
-        without_network_shares(command).map_err(|reason| {
-            paneflow_process::ProcError::Refused(format!(
-                "{}, and {reason}",
-                withheld.map_or(crate::hardening::SANDBOX_REACHES_IT, |withheld| {
-                    withheld.because()
-                })
-            ))
-        })
-    } else {
-        Ok(command.into())
-    }
-}
-
-fn finished(
-    held: Held,
-    mut output: paneflow_process::BoundedOutput,
-) -> paneflow_process::BoundedOutput {
-    held.finish(&mut output);
-    output
-}
-
-fn carries_config_overrides(command: &Command) -> bool {
-    command
-        .get_envs()
-        .any(|(key, value)| key == "GIT_CONFIG_COUNT" && value.is_some())
-}
-
-fn neutralize_filters_configured_in(
-    command: &mut Command,
-    cwd: Option<&Path>,
-) -> Result<(), paneflow_process::ProcError> {
-    let drivers = filter_drivers_in(cwd)?;
-    neutralize_filters(command, &drivers);
-    Ok(())
+    crate::shares::refuse_settings_kept_there(&command)
+        .map_err(paneflow_process::ProcError::Refused)?;
+    Ok(Launch::without_network_shares(command))
 }
 
 pub(crate) fn filter_drivers_in(
@@ -481,7 +398,7 @@ pub(crate) fn filter_drivers_in(
     }
 }
 
-pub(crate) fn neutralize_filters(command: &mut Command, drivers: &BTreeSet<String>) {
+fn neutralize_filters(command: &mut Command, drivers: &BTreeSet<String>) {
     push_config(
         command,
         drivers.iter().flat_map(|driver| {
@@ -494,10 +411,7 @@ pub(crate) fn neutralize_filters(command: &mut Command, drivers: &BTreeSet<Strin
     );
 }
 
-pub(crate) fn push_config(
-    command: &mut Command,
-    settings: impl IntoIterator<Item = (String, String)>,
-) {
+fn push_config(command: &mut Command, settings: impl IntoIterator<Item = (String, String)>) {
     let on_the_command = command
         .get_envs()
         .find(|(key, _)| *key == "GIT_CONFIG_COUNT")
@@ -533,13 +447,8 @@ fn query_filter_drivers(
     if let Some(dir) = cwd {
         query.current_dir(dir);
     }
-    let _refused = if NoNetworkShares::already_on_this_thread() {
-        None
-    } else {
-        crate::shares::refused_for_a_read(&query).map_err(paneflow_process::ProcError::Refused)?
-    };
     record_spawn(&query);
-    let query = launch(query, None)?;
+    let query = launch(query)?;
     let output =
         paneflow_process::run_with_timeout(query, FILTER_QUERY_DEADLINE, FILTER_QUERY_STDOUT_CAP)?;
     let base = cwd.and_then(git_working_base);
@@ -765,12 +674,9 @@ pub fn run(
     deadline: Duration,
     stdout_cap: u64,
 ) -> Result<paneflow_process::BoundedOutput, paneflow_process::ProcError> {
-    crate::directory_env::apply(&mut command);
-    let held = withhold_commands_named_by_the_repository(&mut command)?;
-    record_spawn(&command);
-    let command = launch(command, Some(&held))?;
+    prepare(&mut command)?;
+    let command = launch(command)?;
     paneflow_process::run_with_timeout_keeping_stderr_tail(command, deadline, stdout_cap)
-        .map(|output| finished(held, output))
 }
 
 pub fn run_keeping_stdout_head(
@@ -778,12 +684,9 @@ pub fn run_keeping_stdout_head(
     deadline: Duration,
     stdout_cap: u64,
 ) -> Result<(paneflow_process::BoundedOutput, bool), paneflow_process::ProcError> {
-    crate::directory_env::apply(&mut command);
-    let held = withhold_commands_named_by_the_repository(&mut command)?;
-    record_spawn(&command);
-    let command = launch(command, Some(&held))?;
+    prepare(&mut command)?;
+    let command = launch(command)?;
     paneflow_process::run_with_timeout_keeping_stdout_head(command, deadline, stdout_cap)
-        .map(|(output, truncated)| (finished(held, output), truncated))
 }
 
 pub fn run_feeding_stdin_keeping_stdout_head(
@@ -792,14 +695,11 @@ pub fn run_feeding_stdin_keeping_stdout_head(
     deadline: Duration,
     stdout_cap: u64,
 ) -> Result<(paneflow_process::BoundedOutput, bool), paneflow_process::ProcError> {
-    crate::directory_env::apply(&mut command);
-    let held = withhold_commands_named_by_the_repository(&mut command)?;
-    record_spawn(&command);
-    let command = launch(command, Some(&held))?;
+    prepare(&mut command)?;
+    let command = launch(command)?;
     paneflow_process::run_with_timeout_feeding_stdin_keeping_stdout_head(
         command, stdin, deadline, stdout_cap,
     )
-    .map(|(output, truncated)| (finished(held, output), truncated))
 }
 
 pub fn no_hooks_path() -> &'static Path {

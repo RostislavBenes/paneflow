@@ -36,7 +36,7 @@ pub(crate) fn pane_edge_color(theme: &ColorPalette) -> Hsla {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct PaneAppearance {
+pub(crate) struct PaneAppearance {
     pub(super) style: InterfaceStyle,
     pub(super) glass: bool,
     pub(super) shape: CardShape,
@@ -45,6 +45,31 @@ pub(super) struct PaneAppearance {
 }
 
 impl PaneAppearance {
+    pub(crate) fn new(
+        config: &paneflow_config::schema::PaneFlowConfig,
+        shape: CardShape,
+        theme: &ColorPalette,
+        floating: bool,
+    ) -> Self {
+        let style = config.resolved_interface_style();
+        let glass = config.glass_panes_enabled();
+        let shape = if style == InterfaceStyle::Classic && glass && !floating {
+            match shape {
+                CardShape::Squircle(_) => CardShape::Squircle(px(0.)),
+                CardShape::Flush(_) => shape,
+            }
+        } else {
+            shape
+        };
+        Self {
+            style,
+            glass,
+            shape,
+            light: theme.appearance == PaletteAppearance::Light,
+            floating,
+        }
+    }
+
     pub(super) fn shape_scope<T>(self, paint: impl FnOnce() -> T) -> T {
         interface_style::scoped(
             if self.glass_edge().is_some() {
@@ -56,19 +81,22 @@ impl PaneAppearance {
         )
     }
 
-    fn glass_edge(self) -> Option<(Corners<Pixels>, f32)> {
+    fn glass_edge(self) -> Option<Corners<Pixels>> {
         if !self.glass || self.floating {
             return None;
         }
         match self.shape {
-            CardShape::Squircle(radius) => Some((Corners::all(radius), 1.)),
-            CardShape::Morph { radii, comfort } => Some((radii, comfort)),
-            CardShape::Flush(_) => None,
+            CardShape::Squircle(radius) => Some(Corners::all(radius)),
+            CardShape::Flush(edges) => {
+                Some(interface_style::scoped(Shape::from(self.style), || {
+                    crate::layout::flush_corner_radii(edges)
+                }))
+            }
         }
     }
 
-    pub(super) fn background(self, color: Hsla, border: Hsla) -> AnyElement {
-        if let Some((radii, _)) = self.glass_edge() {
+    pub(crate) fn background(self, color: Hsla, border: Hsla) -> AnyElement {
+        if let Some(radii) = self.glass_edge() {
             return gpui::div()
                 .absolute()
                 .inset_0()
@@ -82,8 +110,8 @@ impl PaneAppearance {
         self.shape_scope(|| self.shape.background(color, Some(border)))
     }
 
-    pub(super) fn glow(self, attention: bool) -> Option<AnyElement> {
-        let (radii, strength) = self.glass_edge()?;
+    pub(crate) fn glow(self, attention: bool) -> Option<AnyElement> {
+        let radii = self.glass_edge()?;
         if self.light || attention {
             return None;
         }
@@ -91,7 +119,7 @@ impl PaneAppearance {
             canvas(
                 |_, _, _| {},
                 move |bounds, (), window, _| {
-                    paint_glow(bounds, radii, strength, window);
+                    paint_glow(bounds, radii, Shape::Capsule, window);
                 },
             )
             .absolute()
@@ -100,14 +128,14 @@ impl PaneAppearance {
         )
     }
 
-    pub(super) fn border(self, background: Hsla, color: Hsla, attention: bool) -> AnyElement {
-        if let Some((radii, strength)) = self.glass_edge()
+    pub(crate) fn border(self, background: Hsla, color: Hsla, attention: bool) -> AnyElement {
+        if let Some(radii) = self.glass_edge()
             && !attention
         {
             return canvas(
                 |_, _, _| {},
                 move |bounds, (), window, _| {
-                    paint_rim(bounds, radii, strength, self.light, window);
+                    paint_rim(bounds, radii, self.light, Shape::Capsule, window);
                 },
             )
             .absolute()
@@ -120,6 +148,31 @@ impl PaneAppearance {
     pub(super) fn has_glass_rim(self) -> bool {
         self.glass_edge().is_some()
     }
+}
+
+pub(crate) fn glass_card_edge(radius: Pixels, appearance: PaletteAppearance) -> AnyElement {
+    glass_edge(radius, appearance, Shape::Capsule)
+}
+
+pub(crate) fn glass_squircle_edge(radius: Pixels, appearance: PaletteAppearance) -> AnyElement {
+    glass_edge(radius, appearance, Shape::Rounded)
+}
+
+fn glass_edge(radius: Pixels, appearance: PaletteAppearance, shape: Shape) -> AnyElement {
+    let radii = Corners::all(radius);
+    let light = appearance == PaletteAppearance::Light;
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            if !light {
+                paint_glow(bounds, radii, shape, window);
+            }
+            paint_rim(bounds, radii, light, shape, window);
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
 }
 
 fn edge_band(
@@ -138,7 +191,7 @@ fn edge_band(
     }
 }
 
-fn paint_glow(bounds: Bounds<Pixels>, radii: Corners<Pixels>, strength: f32, window: &mut Window) {
+fn paint_glow(bounds: Bounds<Pixels>, radii: Corners<Pixels>, shape: Shape, window: &mut Window) {
     let height = bounds.size.height.as_f32();
     if height <= 0. {
         return;
@@ -155,7 +208,7 @@ fn paint_glow(bounds: Bounds<Pixels>, radii: Corners<Pixels>, strength: f32, win
             }
             let tint = |amount: f32| {
                 let alpha = (amount * gain * 10_000.).round() / 10_000.;
-                white().opacity(alpha * strength)
+                white().opacity(alpha)
             };
             let stop = |offset: f32| (offset / height * 100_000.).round() / 100_000.;
             let wash = linear_gradient(
@@ -166,7 +219,13 @@ fn paint_glow(bounds: Bounds<Pixels>, radii: Corners<Pixels>, strength: f32, win
             window.with_content_mask(
                 Some(edge_band(bounds, px(from), px(clipped_to), bottom)),
                 |window| {
-                    window.paint_quad(fill(bounds, wash).corner_radii(radii));
+                    if shape == Shape::Rounded {
+                        crate::ui_primitives::squircle::paint_continuous_fill(
+                            bounds, radii, wash, window,
+                        );
+                    } else {
+                        window.paint_quad(fill(bounds, wash).corner_radii(radii));
+                    }
                 },
             );
         }
@@ -176,8 +235,8 @@ fn paint_glow(bounds: Bounds<Pixels>, radii: Corners<Pixels>, strength: f32, win
 fn paint_rim(
     bounds: Bounds<Pixels>,
     radii: Corners<Pixels>,
-    strength: f32,
     light: bool,
+    shape: Shape,
     window: &mut Window,
 ) {
     let short_side = bounds.size.width.min(bounds.size.height);
@@ -190,23 +249,39 @@ fn paint_rim(
     } else {
         (EDGE_WIDTH, 0.4)
     };
-    interface_style::scoped(Shape::Capsule, || {
+    interface_style::scoped(shape, || {
         if let Some(path) = squircle_corners_stroke_path(
             bounds.inset(-outline_width),
             radii.map(|radius| *radius + outline_width),
             outline_width,
         ) {
-            window.paint_path(path, black().opacity(outline_alpha * strength));
+            window.paint_path(path, black().opacity(outline_alpha));
         }
         if !light && let Some(path) = squircle_corners_stroke_path(bounds, radii, EDGE_WIDTH) {
-            window.paint_path(path, white().opacity(0.04 * strength));
+            window.paint_path(path, white().opacity(0.04));
         }
     });
 
     let (top, bottom) = if light { (0.45, 0.45) } else { (0.10, 0.14) };
     for (is_bottom, alpha) in [(true, bottom), (false, top)] {
-        if let Some(path) = inset_rim_path(bounds, radii, is_bottom) {
-            window.paint_path(path, white().opacity(alpha * strength));
+        if shape == Shape::Rounded {
+            if let Some(path) = interface_style::with_rounded_shape(|| {
+                squircle_corners_stroke_path(bounds, radii, EDGE_WIDTH)
+            }) {
+                window.with_content_mask(
+                    Some(edge_band(
+                        bounds,
+                        px(0.),
+                        bounds.size.height / 2.,
+                        is_bottom,
+                    )),
+                    |window| {
+                        window.paint_path(path, white().opacity(alpha));
+                    },
+                );
+            }
+        } else if let Some(path) = inset_rim_path(bounds, radii, is_bottom) {
+            window.paint_path(path, white().opacity(alpha));
         }
     }
 }
@@ -284,6 +359,60 @@ mod tests {
                 .child(appearance.background(background, border))
                 .children(appearance.glow(false))
                 .child(appearance.border(background, border, false))
+        }
+    }
+
+    #[gpui::test]
+    fn glass_pane_background_and_glow_follow_the_interface_style(cx: &mut TestAppContext) {
+        let theme = crate::theme::default_dark();
+        let card = |style| {
+            let config = paneflow_config::schema::PaneFlowConfig {
+                interface_style: Some(style),
+                glass_panes: Some(true),
+                ..Default::default()
+            };
+            PaneAppearance::new(
+                &config,
+                crate::layout::CardFrame::Flush(crate::layout::grid_edges(true)).into(),
+                &theme,
+                false,
+            )
+        };
+        let fill = theme.background;
+        let (pane, cx) = cx.add_window_view(|_, _| PaneCard(card(InterfaceStyle::Rounded), fill));
+        cx.simulate_resize(size(px(400.), px(200.)));
+        for (style, radius) in [
+            (
+                InterfaceStyle::Rounded,
+                crate::app::constants::PANEL_CORNER_RADIUS,
+            ),
+            (InterfaceStyle::Classic, px(0.)),
+        ] {
+            pane.update(cx, |pane, _| pane.0 = card(style));
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let quads = window.painted_quads();
+                let glow = linear_gradient(
+                    180.,
+                    linear_color_stop(white().opacity(0.045), 0.),
+                    linear_color_stop(white().opacity(0.0279), 0.01),
+                );
+                for background in [fill.into(), glow] {
+                    let layer = quads
+                        .iter()
+                        .find(|q| {
+                            q.background == background
+                                && q.content_mask.bounds.contains(&q.bounds.origin)
+                        })
+                        .unwrap();
+                    assert_eq!(
+                        layer.corner_radii,
+                        Corners::all(radius.scale(window.scale_factor())),
+                        "{style:?}"
+                    );
+                }
+            });
         }
     }
 

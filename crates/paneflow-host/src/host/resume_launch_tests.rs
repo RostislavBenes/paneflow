@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use paneflow_program_resume::{
-    Action, Admission, AttemptId, CwdSource, Outcome, RecordCwd, RecordId, Report, SandboxStamp,
+    Action, Admission, AttemptId, CwdSource, Outcome, RecordCwd, RecordId, Report,
 };
 
 use paneflow_program_resume::rules::Fact;
@@ -119,7 +119,6 @@ impl Bench {
                 path: self.home.path().display().to_string(),
                 source: CwdSource::Spawn,
             },
-            sandbox: None,
             facts: paneflow_program_resume::rules::OwnerFacts {
                 executable: Fact::Known(self.tools.join(argv[0]).display().to_string()),
                 argv: Fact::Known(argv.iter().map(|element| (*element).to_owned()).collect()),
@@ -388,48 +387,18 @@ fn a_restart_refused_for_its_record_still_starts_a_plain_shell_and_names_the_rea
         Some("shell_unsupported")
     );
 
-    let sandboxed = bench.bash();
-    let id = bench.inject(&sandboxed, &["nvim"], Some(&bench.work), |admission| {
-        admission.sandbox = Some(SandboxStamp {
-            root: "/elsewhere".to_owned(),
-            unix_scope: false,
-        });
-    });
-    bench.end(&sandboxed);
-    assert_eq!(
-        bench
-            .host
-            .inspect(&sandboxed)
-            .unwrap()
-            .resume_candidate
-            .unwrap()
-            .blocked,
-        Some(ResumeRefusal::SandboxChanged)
-    );
-    assert_eq!(
-        refusal(&bench.restart(&sandboxed, record(id))),
-        Some("sandbox_changed")
-    );
-
     let first = bench.bash();
     let id = bench.inject(&first, &["nvim"], None, |admission| {
         admission.first_process = true;
     });
+    assert_eq!(
+        refused(bench.host.prepare_resume(&first, &record(id))),
+        ResumeRefusal::FirstProcess
+    );
     bench.end(&first);
-    assert_eq!(
-        bench
-            .host
-            .inspect(&first)
-            .unwrap()
-            .resume_candidate
-            .unwrap()
-            .blocked,
-        Some(ResumeRefusal::FirstProcess)
-    );
-    assert_eq!(
-        refusal(&bench.restart(&first, record(id))),
-        Some("first_process")
-    );
+    let restarted = bench.restart(&first, record(id));
+    assert_eq!(refusal(&restarted), None);
+    assert_eq!(restarted.resume_attempt.unwrap().record, Some(id));
 }
 
 #[test]

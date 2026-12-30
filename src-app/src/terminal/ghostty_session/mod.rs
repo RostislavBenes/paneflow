@@ -25,7 +25,9 @@ use parking_lot::RwLock;
 use paneflow_host::{HostClient, HostClientError, InputOrigin};
 
 use super::clipboard_gate::ClipboardGate;
-use super::host_link::{CheckpointPayload, HostAttachment, HostLinkEnd, HostLinkState};
+use super::host_link::{
+    CheckpointPayload, HostAttachment, HostLinkEnd, HostLinkEndKind, HostLinkState,
+};
 use super::marks::{CommandMark, MarkKind, Osc133Scanner, RawMark, SharedMarkRing};
 use super::pty_session::{CommandOnScreen, FoundOutput, SelectionCopy};
 use super::scroll_motion::ScrollRefusal;
@@ -66,6 +68,7 @@ use typing_gap::*;
 use super::element;
 #[cfg(test)]
 use super::marks;
+pub(crate) use announcements::ShownReceipt;
 pub(super) use convert::{CellMirror, blank_content};
 pub(super) use events::{GhosttyUiEvent, ProgramNotification};
 #[cfg(test)]

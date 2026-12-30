@@ -5,6 +5,7 @@ use gpui::{
     App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement,
     IntoElement, KeyContext, MouseButton, Render, Styled, Window, div, prelude::*,
 };
+use paneflow_api::methods::facts::exit_closes_surface;
 use paneflow_config::schema::{CursorShader, TerminalConfig, TerminalSurfaceProfile};
 use paneflow_layout::WorkspaceId;
 
@@ -45,8 +46,7 @@ fn pointer_cursor_style(shape: MouseShape) -> gpui::CursorStyle {
     match shape {
         MouseShape::Text => Style::IBeam,
         MouseShape::VerticalText => Style::IBeamCursorForVerticalLayout,
-        MouseShape::Default => Style::Arrow,
-        MouseShape::Pointer => Style::PointingHand,
+        MouseShape::Default | MouseShape::Pointer => Style::Arrow,
         MouseShape::ContextMenu => Style::ContextualMenu,
         MouseShape::Crosshair | MouseShape::Cell => Style::Crosshair,
         MouseShape::Alias => Style::DragLink,
@@ -235,6 +235,7 @@ pub struct TerminalView {
     pub(super) integrated_glyphs_enabled: bool,
     pub(super) color_emoji_enabled: bool,
     pub(super) minimum_contrast: f32,
+    pane_dim: f32,
     pub(crate) smooth_cursor_movement: bool,
     pub(crate) cursor_rounded: bool,
     pub(crate) cursor_shader: CursorShader,
@@ -280,7 +281,6 @@ pub struct TerminalView {
     relaunch_pending: bool,
     launches: Launches,
     claims_when_attached: bool,
-    shows_an_earlier_session: bool,
     outside_the_layout: bool,
     replaces_its_session: bool,
     follows_the_layout: bool,
@@ -305,7 +305,7 @@ impl TerminalView {
         self.search_active
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(crate) fn window_size_for_test(&self) -> Option<TerminalWindowSize> {
         self.recorded_window_size()
     }
@@ -424,6 +424,13 @@ impl TerminalView {
         }
     }
 
+    pub(crate) fn set_pane_dim(&mut self, amount: f32, cx: &mut Context<Self>) {
+        if self.pane_dim != amount {
+            self.pane_dim = amount;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn set_minimum_contrast(&mut self, minimum_contrast: f32, cx: &mut Context<Self>) {
         if self.minimum_contrast != minimum_contrast {
             self.minimum_contrast = minimum_contrast;
@@ -453,31 +460,11 @@ impl TerminalView {
         initial_size: Option<(usize, usize)>,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_cwd_and_env(workspace_id, cwd, initial_size, None, cx)
-    }
-
-    pub fn with_cwd_and_profile(
-        workspace_id: u64,
-        cwd: Option<std::path::PathBuf>,
-        initial_size: Option<(usize, usize)>,
-        profile: TerminalSurfaceProfile,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::with_cwd_env_and_profile(workspace_id, cwd, initial_size, None, profile, cx)
-    }
-
-    pub fn with_cwd_and_env(
-        workspace_id: u64,
-        cwd: Option<std::path::PathBuf>,
-        initial_size: Option<(usize, usize)>,
-        user_env: Option<std::collections::HashMap<String, String>>,
-        cx: &mut Context<Self>,
-    ) -> Self {
         Self::with_cwd_env_and_profile(
             workspace_id,
             cwd,
             initial_size,
-            user_env,
+            None,
             TerminalSurfaceProfile::Normal,
             cx,
         )
@@ -496,6 +483,7 @@ impl TerminalView {
             shell,
             on_another_host,
             declared,
+            beside,
         } = start.into();
         Self::open(
             HostedLaunch {
@@ -511,6 +499,7 @@ impl TerminalView {
                 shell,
                 on_another_host,
                 declared,
+                beside,
             },
             SessionIntent::Create,
             None,
@@ -530,6 +519,7 @@ impl TerminalView {
             shell,
             on_another_host,
             declared,
+            beside,
         } = start.into();
         Self::open(
             HostedLaunch {
@@ -545,6 +535,7 @@ impl TerminalView {
                 shell,
                 on_another_host,
                 declared,
+                beside,
             },
             SessionIntent::Create,
             None,
@@ -564,6 +555,7 @@ impl TerminalView {
             shell,
             on_another_host,
             declared,
+            beside,
         } = start.into();
         Self::open(
             HostedLaunch {
@@ -579,6 +571,7 @@ impl TerminalView {
                 shell,
                 on_another_host,
                 declared,
+                beside,
             },
             SessionIntent::Reattach,
             Some(session),
@@ -676,6 +669,16 @@ impl TerminalView {
             crate::terminal::pty_session::SelectionCopy::Text(text) => Some(text),
             _ => None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opens_in_for_test(
+        &self,
+    ) -> (
+        Option<std::path::PathBuf>,
+        Option<paneflow_config::schema::SessionId>,
+    ) {
+        (self.launch.cwd.clone(), self.launch.beside.clone())
     }
 
     #[cfg(test)]
@@ -780,7 +783,6 @@ impl TerminalView {
             return view;
         }
         let surface_id = launch.surface_id;
-        let shows_an_earlier_session = session.is_some();
         let config = crate::config_snapshot::current(cx);
         launch.space_env = crate::space_env::workspace_env(&config, launch.workspace_id);
         let (params, shell_notice) =
@@ -795,7 +797,6 @@ impl TerminalView {
             terminal.session_id = session;
         }
         let mut view = Self::from_terminal_state(launch, terminal, cx);
-        view.shows_an_earlier_session = shows_an_earlier_session;
         if deferred {
             view.deferred_launch = Some(DeferredLaunch {
                 intent,
@@ -1005,6 +1006,7 @@ impl TerminalView {
             integrated_glyphs_enabled,
             color_emoji_enabled,
             minimum_contrast,
+            pane_dim: 0.0,
             smooth_cursor_movement: terminal_config.resolved_smooth_cursor_movement(),
             cursor_rounded: terminal_config.resolved_cursor_rounded(),
             cursor_shader: terminal_config.resolved_cursor_shader(),
@@ -1045,7 +1047,6 @@ impl TerminalView {
             relaunch_pending: false,
             launches: Launches::default(),
             claims_when_attached: false,
-            shows_an_earlier_session: false,
             outside_the_layout: false,
             replaces_its_session: false,
             follows_the_layout: false,
@@ -1070,6 +1071,33 @@ impl TerminalView {
         }
     }
 
+    pub(crate) fn launch_folder(&self) -> Option<&std::path::Path> {
+        self.launch
+            .cwd
+            .as_deref()
+            .filter(|_| self.launch.beside.is_none())
+    }
+
+    pub(crate) fn inherited_cwd(&self) -> Option<std::path::PathBuf> {
+        let terminal = &self.terminal;
+        if terminal.names_files_elsewhere() {
+            return None;
+        }
+        [
+            terminal.reported_cwd.as_deref(),
+            terminal
+                .pane_facts
+                .foreground
+                .as_ref()
+                .and_then(|process| process.cwd.as_deref()),
+            terminal.current_cwd.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(paneflow_launch::cwd::reported_folder)
+        .or_else(|| self.launch.cwd.clone())
+    }
+
     pub(crate) fn launch_workspace_id(&self) -> u64 {
         self.launch.workspace_id
     }
@@ -1090,42 +1118,12 @@ impl TerminalView {
         self.launch.launch_env()
     }
 
-    pub(crate) fn sandbox_request(&self) -> Option<String> {
-        let key = paneflow_config::schema::SANDBOX_REQUEST_ENV;
-        self.launch
-            .user_env
-            .as_ref()
-            .and_then(|env| env.get(key).cloned())
-            .or_else(|| {
-                crate::sandbox_panes::sandbox_request_of(self.terminal.session_id.as_str())
-                    .map(|request| request.profile.to_string())
-            })
-    }
-
-    fn sandbox_folder(&self) -> Option<String> {
-        crate::sandbox_panes::sandbox_request_of(self.terminal.session_id.as_str())
-            .and_then(|request| request.folder)
-            .or_else(|| self.launch.saved_sandbox_folder().cloned())
-    }
-
     pub(crate) fn declared_type(&self) -> Option<&crate::surface_ui::DeclaredType> {
         self.launch.declared.as_ref()
     }
 
     pub(crate) fn shell(&self) -> Option<String> {
         self.launch.shell.clone()
-    }
-
-    pub(crate) fn persisted_env(&self) -> Option<std::collections::HashMap<String, String>> {
-        self.sandbox_request().map(|request| {
-            let folder = self
-                .sandbox_folder()
-                .map(|folder| (paneflow_config::schema::SANDBOX_FOLDER_ENV, folder));
-            std::iter::once((paneflow_config::schema::SANDBOX_REQUEST_ENV, request))
-                .chain(folder)
-                .map(|(key, value)| (key.to_string(), value))
-                .collect()
-        })
     }
 
     #[cfg(test)]
@@ -1161,18 +1159,11 @@ impl TerminalView {
                 shell: None,
                 on_another_host: false,
                 declared: None,
+                beside: None,
             },
             terminal,
             cx,
         )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn launched_with_env_for_test(
-        &mut self,
-        user_env: std::collections::HashMap<String, String>,
-    ) {
-        self.launch.user_env = Some(user_env);
     }
 }
 
@@ -1188,6 +1179,7 @@ pub(crate) struct SurfaceStart {
     pub(crate) shell: Option<String>,
     pub(crate) on_another_host: bool,
     pub(crate) declared: Option<crate::surface_ui::DeclaredType>,
+    pub(crate) beside: Option<paneflow_config::schema::SessionId>,
 }
 
 impl From<Option<std::collections::HashMap<String, String>>> for SurfaceStart {
@@ -1206,6 +1198,7 @@ impl From<&paneflow_config::schema::SurfaceDefinition> for SurfaceStart {
             shell: definition.shell.clone(),
             on_another_host: definition.host.is_some(),
             declared: crate::surface_ui::DeclaredType::of(definition),
+            beside: None,
         }
     }
 }
@@ -1224,53 +1217,10 @@ struct HostedLaunch {
     shell: Option<String>,
     on_another_host: bool,
     declared: Option<crate::surface_ui::DeclaredType>,
+    beside: Option<paneflow_config::schema::SessionId>,
 }
 
 impl HostedLaunch {
-    fn saved_sandbox_folder(&self) -> Option<&String> {
-        self.user_env
-            .as_ref()?
-            .get(paneflow_config::schema::SANDBOX_FOLDER_ENV)
-    }
-
-    fn asks_for_a_sandbox(&self) -> bool {
-        self.user_env
-            .as_ref()
-            .is_some_and(|env| env.contains_key(paneflow_config::schema::SANDBOX_REQUEST_ENV))
-    }
-
-    fn keep_sandbox(&mut self, launched: Option<&crate::sandbox_panes::SandboxRequest>) {
-        let Some(launched) = launched else {
-            return;
-        };
-        let kept = self.user_env.get_or_insert_default();
-        kept.insert(
-            paneflow_config::schema::SANDBOX_REQUEST_ENV.to_string(),
-            launched.profile.to_string(),
-        );
-        if let Some(folder) = &launched.folder {
-            kept.insert(
-                paneflow_config::schema::SANDBOX_FOLDER_ENV.to_string(),
-                folder.clone(),
-            );
-        }
-    }
-
-    fn refuse_a_sandbox_without_a_known_folder(&mut self) {
-        if self.asks_for_a_sandbox() && self.saved_sandbox_folder().is_none() {
-            self.user_env.get_or_insert_default().insert(
-                paneflow_config::schema::SANDBOX_FOLDER_ENV.to_string(),
-                String::new(),
-            );
-        }
-    }
-
-    fn forget_sandbox_folder(&mut self) {
-        if let Some(saved) = &mut self.user_env {
-            saved.remove(paneflow_config::schema::SANDBOX_FOLDER_ENV);
-        }
-    }
-
     fn spawn_params(
         &self,
         workspace: WorkspaceId,
@@ -1518,10 +1468,11 @@ impl TerminalView {
 
 impl TerminalView {
     fn pointer_style(&self, mouse_position: gpui::Point<gpui::Pixels>) -> gpui::CursorStyle {
-        if self.scrollbar_grabbed() || self.scrollbar_gutter_contains(mouse_position) {
+        if self.scrollbar_grabbed()
+            || self.scrollbar_gutter_contains(mouse_position)
+            || self.ctrl_hovered_link.is_some()
+        {
             gpui::CursorStyle::Arrow
-        } else if self.ctrl_hovered_link.is_some() {
-            gpui::CursorStyle::PointingHand
         } else {
             pointer_cursor_style(self.terminal.session_backend().mouse_shape())
         }
@@ -1653,19 +1604,19 @@ impl TerminalView {
     }
 }
 
-const STATUS_CONTROL_C_EXIT: i32 = 0xC000_013Au32 as i32;
-const UNKNOWN_EXIT_CODE: i32 = -1;
-
 pub(crate) fn exit_closes_pane(
     runtime: std::time::Duration,
     code: i32,
     signal: Option<&str>,
     policy: paneflow_config::schema::TerminalExitPolicy,
 ) -> bool {
-    let stopped = signal.is_some() || code == STATUS_CONTROL_C_EXIT || code == UNKNOWN_EXIT_CODE;
-    policy.on_completion
-        && !stopped
-        && (code == 0 || runtime > std::time::Duration::from_millis(policy.quick_exit_threshold_ms))
+    exit_closes_surface(
+        runtime,
+        i64::from(code),
+        signal,
+        policy.on_completion,
+        policy.quick_exit_threshold_ms,
+    )
 }
 
 pub enum TerminalEvent {
@@ -1707,6 +1658,7 @@ pub enum TerminalEvent {
     ProgramNotification {
         title: String,
         body: String,
+        receipt: Option<super::ghostty_session::ShownReceipt>,
     },
     BellRang,
     ProgressStarted,
@@ -2046,11 +1998,11 @@ fn spawn_event_pump_task(
 
                             let clipboard_ops =
                                 std::mem::take(&mut view.terminal.pending_clipboard_ops);
-                            #[expect(clippy::disallowed_methods)]
                             for text in clipboard_ops {
-                                cx.write_to_clipboard(ClipboardItem::new_string(sanitize_osc52(
-                                    &text,
-                                )));
+                                crate::user_clipboard::copy_for_a_program(
+                                    cx,
+                                    ClipboardItem::new_string(sanitize_osc52(&text)),
+                                );
                             }
 
                             for notice in std::mem::take(&mut view.terminal.host_notices_over) {
@@ -2065,6 +2017,7 @@ fn spawn_event_pump_task(
                                 cx.emit(TerminalEvent::ProgramNotification {
                                     title: notification.title,
                                     body: notification.body,
+                                    receipt: notification.receipt,
                                 });
                             }
                             if std::mem::take(&mut view.terminal.bell_rang) {
@@ -2286,6 +2239,7 @@ impl Render for TerminalView {
             self.integrated_glyphs_enabled,
             self.color_emoji_enabled,
             self.minimum_contrast,
+            self.pane_dim,
             frame_metrics,
             alt_screen,
             self.layout_cache.clone(),
@@ -2555,13 +2509,14 @@ mod tests {
         );
         assert!(!check(long, 0, Some("SIGHUP")), "a signal is a stop");
         assert!(
-            !check(long, STATUS_CONTROL_C_EXIT, None),
+            !check(long, 0xC000_013Au32.cast_signed(), None),
             "a forced host stop on Windows is a stop"
         );
         assert!(
-            !check(long, UNKNOWN_EXIT_CODE, None),
-            "a runtime failure stays"
+            !check(long, 0xC000_0005_u32.cast_signed(), None),
+            "a crash on Windows stays, as a signal does elsewhere"
         );
+        assert!(!check(long, -1, None), "a runtime failure stays");
     }
 
     #[test]
@@ -2588,6 +2543,7 @@ mod tests {
                 ("GIT_AUTHOR_NAME".to_string(), "Work Me".to_string()),
             ])),
             declared: None,
+            beside: None,
         };
         let env = launch.launch_env().expect("a launch env");
         assert_eq!(
@@ -4465,7 +4421,7 @@ mod tests {
         terminal.update(cx, |view, _| {
             view.terminal.write_output(b"\x1b]22;pointer\x1b\\");
         });
-        assert_eq!(pointer(cx), gpui::CursorStyle::PointingHand);
+        assert_eq!(pointer(cx), gpui::CursorStyle::Arrow);
 
         let on_scrollbar = gpui::point(gpui::px(305.0), gpui::px(40.0));
         terminal.update(cx, |view, _| {
@@ -4490,7 +4446,7 @@ mod tests {
             gpui::CursorStyle::Arrow,
             "the scrollbar keeps the arrow over a requested pointer shape"
         );
-        assert_eq!(pointer(cx), gpui::CursorStyle::PointingHand);
+        assert_eq!(pointer(cx), gpui::CursorStyle::Arrow);
 
         terminal.update(cx, |view, _| {
             view.terminal.write_output(b"\x1b]22;col-resize\x1b\\");
@@ -4507,7 +4463,7 @@ mod tests {
                 col: None,
             });
         });
-        assert_eq!(pointer(cx), gpui::CursorStyle::PointingHand);
+        assert_eq!(pointer(cx), gpui::CursorStyle::Arrow);
         assert_eq!(
             terminal.read_with(cx, |view, _| view.pointer_style(on_scrollbar)),
             gpui::CursorStyle::Arrow,
@@ -4531,7 +4487,7 @@ mod tests {
                 Style::IBeamCursorForVerticalLayout,
             ),
             (MouseShape::Default, Style::Arrow),
-            (MouseShape::Pointer, Style::PointingHand),
+            (MouseShape::Pointer, Style::Arrow),
             (MouseShape::ContextMenu, Style::ContextualMenu),
             (MouseShape::Crosshair, Style::Crosshair),
             (MouseShape::Cell, Style::Crosshair),

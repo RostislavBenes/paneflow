@@ -2,8 +2,8 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use crate::one_server::{Server, control, serve, server_executable, stop_child};
 
 mod cut_input;
+mod lost_there;
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -606,9 +607,7 @@ fn one_tab_holds_a_local_and_a_remote_terminal_that_follows_its_owner() {
     client.type_in(&session, "exit");
     client.type_in(&session, "exit");
     wait_for("the end of the terminal", || {
-        let rows = near.sessions();
-        let ended = rows.iter().find(|row| row["session"] == session)?;
-        (ended["live"] == false).then_some(())
+        (!is_live(&near, &session)).then_some(())
     });
     wait_for("the end of the far workspace", || {
         let left = asked(&mut watcher, "workspace.list", json!({}));
@@ -2207,14 +2206,16 @@ fn a_type_offered_only_by_the_far_server_keeps_its_state_through_undo() {
 }
 
 fn start_counter_server() -> Machine {
+    counter_server_at("127.0.0.1:0")
+}
+
+fn counter_server_at(address: &str) -> Machine {
     let command = format!(
         "paneflow.plugin{{name='test', command={{{:?},'surface-plugin'}}}}",
         fixture()
     );
-    let far = Machine::scripted(
-        &command,
-        &["--allow-anonymous", "--extra-listen", "tcp://127.0.0.1:0"],
-    );
+    let listen = format!("tcp://{address}");
+    let far = Machine::scripted(&command, &["--allow-anonymous", "--extra-listen", &listen]);
     let mut far_client = Client::of(&far);
     wait_for("the far-only type", || {
         let catalogue = far_client.call("surface_type.list", json!({}));
@@ -2387,26 +2388,74 @@ fn a_remote_surface_that_waits_for_its_server_is_never_called_stopped() {
     }
 
     drop(unanswered);
-    wait_for("the surface to give up", || {
+    let mut tries = std::collections::BTreeSet::new();
+    wait_for("the surface to try more than twice", || {
         let shown = availability(&mut client);
-        (shown["reason"] == "restore_failed" && shown["retry_at"].is_null()).then_some(())
+        if shown["reason"] == "restore_failed" {
+            let next = shown["retry_at"].as_str();
+            tries.insert(next.expect("another try is announced").to_owned());
+        }
+        (tries.len() > 3).then_some(())
     });
     for (method, params) in [("surface.call", &asked), ("data.connect", &connected)] {
         let error = client.try_call(method, params.clone())["error"].clone();
         assert_eq!(error["code"], "surface_unavailable", "{method}: {error}");
         let message = error["message"].as_str().unwrap();
         assert!(
-            message.contains("could not start again"),
+            message.contains("could not start again") && message.contains(". Next try at "),
             "{method}: {error}"
         );
     }
 
     offline.store(false, Ordering::Release);
-    let mut client = restarted_to_restore(&mut near, client, workspace);
     wait_for("the surface to answer again", || {
         let answer = client.try_call("surface.call", asked.clone());
         answer["payload"]["items"].is_array().then_some(())
     });
+}
+
+#[test]
+fn a_saved_remote_surface_closes_once_its_server_is_removed_from_the_list() {
+    let (mut near, far) = (Machine::start(&[]), start_counter_server());
+    let offline = Arc::new(AtomicBool::new(false));
+    let (address, _, links) = relayed_while(far.address(), None, Arc::clone(&offline));
+    let mut client = Client::of(&near);
+    let host = client.save_host("lab", &format!("ws://{address}"));
+    let (workspace, _) = client.open_workspace(near.home.path());
+    let surfaces = ["opaque.counter", "files.browser"].map(|variant| {
+        let made = client.call("surface.create", json!({"variant": variant, "host": host}));
+        made["surface_id"].clone()
+    });
+    let there = lost_there::running_there(&far);
+    assert_eq!(there.len(), 2, "{there:?}");
+    offline.store(true, Ordering::Release);
+    for link in links.lock().unwrap().drain(..) {
+        let _ = link.shutdown(Shutdown::Both);
+    }
+    let mut client = restarted_to_restore(&mut near, client, workspace);
+    let tries_again = |client: &mut Client, surface: &Value| {
+        let shown = client.call("surface.describe", json!({"surface_id": surface}));
+        let shown = &shown["surface"]["availability"];
+        shown["reason"] == "restore_failed" && shown["retry_at"].is_string()
+    };
+    for surface in &surfaces {
+        wait_for("the surface to wait for its server", || {
+            tries_again(&mut client, surface).then_some(())
+        });
+    }
+    client.call("hosts.remove", json!({"id": host}));
+    for surface in &surfaces {
+        wait_for("the pane to close", || {
+            let shown = client.try_call("surface.describe", json!({"surface_id": surface}));
+            (shown["error"]["code"] == "not_found").then_some(())
+        });
+    }
+    offline.store(false, Ordering::Release);
+    let saved = paneflow_home::host_dir_in(near.home.path()).join("remote-surfaces");
+    wait_for("nothing of them to be kept here", || {
+        (std::fs::read_dir(&saved).unwrap().count() == 0).then_some(())
+    });
+    assert_eq!(lost_there::running_there(&far), there);
 }
 
 #[test]
@@ -2689,6 +2738,82 @@ impl Client {
             .unwrap()
             .to_owned()
     }
+}
+
+pub(crate) fn line_that_reports(folder: &Path, reported: &Path) -> String {
+    let address = reported.to_str().unwrap().replace('\\', "/");
+    let report = format!("\x1b]7;file:///{}\x07", address.trim_start_matches('/'));
+    std::fs::write(folder.join("moved"), report).unwrap();
+    let reads = if cfg!(windows) { "type" } else { "cat" };
+    format!("{reads} moved")
+}
+
+fn resolved(folder: &Path) -> PathBuf {
+    paneflow_home::strip_verbatim_prefix(folder.canonicalize().unwrap())
+}
+
+#[test]
+fn a_terminal_of_another_server_is_listed_in_its_folder_there() {
+    let (near, far) = (Machine::start(&[]), Machine::listening());
+    let folder = tempfile::tempdir().unwrap();
+    let resolved = resolved(folder.path());
+    let inside = resolved.join("inside");
+    let moves = line_that_reports(&resolved, &inside);
+    let mut client = Client::of(&near);
+    let created = client.open_a_terminal_there(&near, &far.address(), &resolved);
+    let listed = || near.sessions()[0]["cwd"].clone();
+    assert_eq!(listed(), json!(resolved));
+
+    shows(&mut client.follow(&created["session"]), ">");
+    client.type_in(&created["session"], &moves);
+    wait_for("the folder the far shell moved to", || {
+        (listed() == json!(inside)).then_some(())
+    });
+    let shown = client.call("surface.list", json!({}));
+    let shown = shown["surfaces"].as_array().unwrap();
+    assert!(
+        shown.iter().any(|pane| pane["cwd"] == json!(inside)),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn a_folder_of_another_server_is_never_a_folder_of_this_one() {
+    let (mut near, far) = (Machine::start(&[]), Machine::listening());
+    let folder = tempfile::tempdir().unwrap();
+    let resolved = resolved(folder.path());
+    let inside = resolved.join("inside");
+    std::fs::create_dir(&inside).unwrap();
+    let moves = line_that_reports(&resolved, &inside);
+    let mut client = Client::of(&near);
+    let created = client.open_a_terminal_there(&near, &far.address(), &resolved);
+    let session = created["session"].clone();
+    shows(&mut client.follow(&session), ">");
+    client.type_in(&session, &moves);
+    let listed_there = |near: &Machine| {
+        let rows = near.sessions();
+        rows.iter()
+            .any(|row| row["session"] == session && row["cwd"] == json!(inside))
+            .then_some(())
+    };
+    wait_for("the folder the far shell moved to", || listed_there(&near));
+    let folder_here = |client: &mut Client| {
+        let known = client.call("session.inspect", json!({"session": session}));
+        assert_eq!(known["current_cwd"], Value::Null, "{known}");
+        known["cwd"].clone()
+    };
+    let before = folder_here(&mut client);
+    assert_ne!(before, json!(resolved));
+
+    client.call("server.stop", json!({}));
+    drop(client);
+    let child = near.server.child.take().unwrap();
+    assert!(stop_child(near.home.path(), child));
+    near.server = serve(near.home.path(), &server_executable(), &["--restore"]);
+    wait_for("the recovered terminal in its folder there", || {
+        listed_there(&near)
+    });
+    assert_eq!(folder_here(&mut Client::of(&near)), before);
 }
 
 #[test]

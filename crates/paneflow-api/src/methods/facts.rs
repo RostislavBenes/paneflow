@@ -127,6 +127,43 @@ pub enum SessionLifecycle {
     },
 }
 
+const LOWEST_ORDINARY_CODE: i32 = -0xFFFF;
+
+pub fn signed_exit_code(code: i64) -> Option<i32> {
+    i32::try_from(code)
+        .ok()
+        .or_else(|| u32::try_from(code).ok().map(u32::cast_signed))
+}
+
+pub fn is_windows_status(code: i64) -> bool {
+    signed_exit_code(code).is_some_and(|code| code < LOWEST_ORDINARY_CODE)
+}
+
+const UNKNOWN_EXIT_CODE: i64 = -1;
+
+pub fn exit_closes_surface(
+    runtime: std::time::Duration,
+    code: i64,
+    signal: Option<&str>,
+    on_completion: bool,
+    quick_exit_threshold_ms: u64,
+) -> bool {
+    let stopped = signal.is_some() || code == UNKNOWN_EXIT_CODE || is_windows_status(code);
+    on_completion
+        && !stopped
+        && (code == 0 || runtime > std::time::Duration::from_millis(quick_exit_threshold_ms))
+}
+
+pub fn exit_code_text(code: i64) -> String {
+    match signed_exit_code(code) {
+        Some(status) if status < LOWEST_ORDINARY_CODE => {
+            format!("0x{:08X}", status.cast_unsigned())
+        }
+        Some(code) => code.to_string(),
+        None => code.to_string(),
+    }
+}
+
 impl SessionLifecycle {
     pub fn is_running(&self) -> bool {
         matches!(self, Self::Starting | Self::Running)
@@ -362,4 +399,38 @@ pub struct UsageFrame {
     #[schemars(description = "Rises when the activity ledger changes: read usage.snapshot")]
     pub ledger_revision: u64,
     pub import: ImportStatus,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_windows_status_is_spelled_as_windows_names_it_and_an_ordinary_code_as_a_number() {
+        for (code, text) in [
+            (0, "0"),
+            (3, "3"),
+            (259, "259"),
+            (70_000, "70000"),
+            (-1, "-1"),
+            (0xFFFF_FFFF, "-1"),
+            (0xC000_0005, "0xC0000005"),
+            (-1_073_741_819, "0xC0000005"),
+            (0xC000_013A, "0xC000013A"),
+            (0x8000_0003, "0x80000003"),
+            (0xE06D_7363, "0xE06D7363"),
+            (i64::MAX, "9223372036854775807"),
+        ] {
+            assert_eq!(exit_code_text(code), text);
+            assert_eq!(is_windows_status(code), text.starts_with("0x"), "{text}");
+        }
+    }
+
+    #[test]
+    fn both_spellings_of_one_exit_code_are_the_same_code() {
+        assert_eq!(signed_exit_code(0xC000_0005), Some(-1_073_741_819));
+        assert_eq!(signed_exit_code(-1_073_741_819), Some(-1_073_741_819));
+        assert_eq!(exit_code_text(-1_073_741_819), exit_code_text(0xC000_0005));
+        assert_eq!(signed_exit_code(i64::MAX), None);
+    }
 }

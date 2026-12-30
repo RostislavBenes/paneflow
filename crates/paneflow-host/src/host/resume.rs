@@ -10,7 +10,7 @@ use paneflow_config::schema::{SessionGeneration, SessionId};
 use paneflow_program_resume::rules::{Fact, ParentKind, PathStyle, UntrustedReason, Verdict};
 use paneflow_program_resume::{
     AttemptFailure, AttemptId, AttemptPhase, CwdSource, ProcessStamp, Record, RecordId,
-    RecordSource, RecordStore, SandboxStamp,
+    RecordSource, RecordStore,
 };
 use paneflow_resume_handoff::{CwdSource as HandoffSource, Handoff};
 
@@ -18,7 +18,7 @@ use super::{
     AttemptOutcome, Durability, HostError, PreparedResume, ResumeAttemptReport, ResumeCandidate,
     ResumeRefusal, ResumeRequest, SessionHost, SessionManifest, SessionSummary,
 };
-use crate::manifest::now_ms;
+use crate::manifest::{SessionLaunch, now_ms};
 use crate::persistence::WriteClass;
 use crate::program_resume::{self, OwnerExit, PaneToken, ReportSequence};
 use crate::resume_launch::{AttemptFiles, Delivery};
@@ -555,26 +555,13 @@ fn owner_name(record: &Record, program: &str) -> String {
 }
 
 pub(super) fn restart_cwd(prior: &SessionManifest) -> PathBuf {
-    if prior.launch.sandbox {
-        return super::launch_cwd(Some(&prior.cwd), true);
-    }
-    let resumed = prior
-        .current_cwd
-        .as_deref()
-        .filter(|cwd| std::path::Path::new(cwd).is_dir())
-        .unwrap_or(prior.cwd.as_str());
-    super::resolve_cwd(Some(resumed))
-}
-
-fn sandbox_now(manifest: &SessionManifest, live: bool) -> Option<SandboxStamp> {
-    manifest.launch.sandbox.then(|| SandboxStamp {
-        root: if live {
-            manifest.cwd.clone()
-        } else {
-            restart_cwd(manifest).display().to_string()
-        },
-        unix_scope: manifest.launch.sandbox_unix_scope,
-    })
+    let current = prior.folder_here();
+    let resumed = if std::path::Path::new(&current).is_dir() {
+        current
+    } else {
+        prior.cwd.clone()
+    };
+    super::resolve_cwd(Some(&resumed))
 }
 
 fn is_paneflow_helper(executable: &Fact<String>, helper_dir: Option<&str>) -> bool {
@@ -592,19 +579,8 @@ fn handoff_source(source: CwdSource) -> HandoffSource {
     }
 }
 
-pub(super) fn record_block(
-    delivery: Option<Delivery>,
-    manifest: &SessionManifest,
-    record: &Record,
-    live: bool,
-) -> Option<ResumeRefusal> {
-    if record.first_process {
-        return Some(ResumeRefusal::FirstProcess);
-    }
-    if record.sandbox != sandbox_now(manifest, live) {
-        return Some(ResumeRefusal::SandboxChanged);
-    }
-    if delivery.is_none() {
+pub(super) fn record_block(shell_takes_it: bool, record: &Record) -> Option<ResumeRefusal> {
+    if !shell_takes_it {
         return Some(ResumeRefusal::ShellUnsupported);
     }
     if !std::path::Path::new(&record.cwd).is_dir() {
@@ -633,6 +609,46 @@ impl SessionHost {
         Some(delivery)
     }
 
+    fn reopens_in_a_shell_that_resumes(&self, manifest: &SessionManifest) -> bool {
+        let SessionLaunch {
+            shell, args, env, ..
+        } = &manifest.launch;
+        let view = ShellView {
+            shell,
+            args: &crate::resume_launch::integration_args(shell, args),
+            env,
+        };
+        crate::resume_launch::may_reopen_as_another_shell(shell, args)
+            || self.shell_delivery(&view, &manifest.session).is_some()
+    }
+
+    pub(super) fn stops_its_restoration(
+        &self,
+        manifest: &SessionManifest,
+        candidate: &ResumeCandidate,
+    ) -> bool {
+        let opens_in_another_shell = || {
+            let SessionLaunch {
+                shell, args, env, ..
+            } = self.launch_to_restart(&manifest.session, &manifest.launch);
+            let view = ShellView {
+                shell: &shell,
+                args: &args,
+                env: &env,
+            };
+            let shell_takes_it = self.shell_delivery(&view, &manifest.session).is_some();
+            manifest
+                .program_resume
+                .get(candidate.record)
+                .is_some_and(|record| record_block(shell_takes_it, record).is_none())
+        };
+        match candidate.blocked {
+            None => false,
+            Some(ResumeRefusal::ShellUnsupported) => !opens_in_another_shell(),
+            Some(_) => true,
+        }
+    }
+
     pub(super) fn plan_resume(
         &self,
         view: &ShellView<'_>,
@@ -654,16 +670,18 @@ impl SessionHost {
             .ok_or(ResumeRefusal::ShellUnsupported)?;
         let attempt =
             crate::resume_launch::new_attempt().ok_or(ResumeRefusal::HandoffUnwritable)?;
-        let sandboxed = manifest.launch.sandbox;
         let shell_cwd = |cwd: &str| {
             let path = PathBuf::from(cwd);
-            (!sandboxed && path.is_dir()).then_some(path)
+            path.is_dir().then_some(path)
         };
         let record = manifest
             .program_resume
             .get(id)
             .ok_or(ResumeRefusal::UnknownRecord)?;
-        let judged = self.judge_record(manifest, record, Some(delivery), live);
+        if live && record.first_process {
+            return Err(ResumeRefusal::FirstProcess);
+        }
+        let judged = self.judge_record(manifest, record, true);
         let Restart {
             program_path,
             command,
@@ -691,14 +709,13 @@ impl SessionHost {
         &self,
         manifest: &SessionManifest,
         record: &Record,
-        delivery: Option<Delivery>,
-        live: bool,
+        shell_takes_it: bool,
     ) -> Judged {
         let refused = |reason| Judged {
             rule: None,
             outcome: Err(reason),
         };
-        match self.record_gate(manifest, record, delivery, live) {
+        match self.record_gate(record, shell_takes_it) {
             Err(reason) => refused(reason),
             Ok(config) => {
                 if let Some(rule) = &record.extra_argument_for {
@@ -821,10 +838,8 @@ impl SessionHost {
 
     fn record_gate(
         &self,
-        manifest: &SessionManifest,
         record: &Record,
-        delivery: Option<Delivery>,
-        live: bool,
+        shell_takes_it: bool,
     ) -> Result<crate::resume_rules::ResumeConfig, ResumeRefusal> {
         if self.refuses_reported_programs() {
             return Err(ResumeRefusal::Elevated);
@@ -836,7 +851,7 @@ impl SessionHost {
         if !record.settled() {
             return Err(ResumeRefusal::AlreadyTried);
         }
-        if let Some(block) = record_block(delivery, manifest, record, live) {
+        if let Some(block) = record_block(shell_takes_it, record) {
             return Err(block);
         }
         match (&record.user, crate::owner_facts::user(std::process::id())) {
@@ -855,15 +870,14 @@ impl SessionHost {
         &self,
         session: Option<&SessionId>,
     ) -> Result<Vec<ResumeRecordRow>, HostError> {
-        let manifests: Vec<(SessionManifest, bool)> = {
+        let manifests: Vec<SessionManifest> = {
             let sessions = self.lock_sessions();
             let held = |record: &super::SessionRecord| {
-                let manifest = record
+                record
                     .manifest
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                (manifest, record.is_live() || record.launch.is_some())
+                    .clone()
             };
             match session {
                 Some(session) => vec![
@@ -877,27 +891,19 @@ impl SessionHost {
         };
         Ok(manifests
             .iter()
-            .flat_map(|(manifest, live)| self.resume_rows(manifest, *live))
+            .flat_map(|manifest| self.resume_rows(manifest))
             .collect())
     }
 
-    fn resume_rows(&self, manifest: &SessionManifest, live: bool) -> Vec<ResumeRecordRow> {
-        let view = ShellView {
-            shell: &manifest.launch.shell,
-            args: &crate::resume_launch::integration_args(
-                &manifest.launch.shell,
-                &manifest.launch.args,
-            ),
-            env: &manifest.launch.env,
-        };
-        let delivery = self.shell_delivery(&view, &manifest.session);
+    fn resume_rows(&self, manifest: &SessionManifest) -> Vec<ResumeRecordRow> {
+        let shell_takes_it = self.reopens_in_a_shell_that_resumes(manifest);
         let chosen = manifest.program_resume.candidate().map(|record| record.id);
         let mut records: Vec<&Record> = manifest.program_resume.records().iter().collect();
         records.sort_by_key(|record| std::cmp::Reverse(record.revision));
         records
             .into_iter()
             .map(|record| {
-                let judged = self.judge_record(manifest, record, delivery, live);
+                let judged = self.judge_record(manifest, record, shell_takes_it);
                 let program = record
                     .argv
                     .first()
@@ -1032,20 +1038,8 @@ impl SessionHost {
         Ok(files)
     }
 
-    pub(super) fn resume_candidate(
-        &self,
-        manifest: &SessionManifest,
-        live: bool,
-    ) -> Option<ResumeCandidate> {
+    pub(super) fn resume_candidate(&self, manifest: &SessionManifest) -> Option<ResumeCandidate> {
         let record = manifest.program_resume.candidate()?;
-        let view = ShellView {
-            shell: &manifest.launch.shell,
-            args: &crate::resume_launch::integration_args(
-                &manifest.launch.shell,
-                &manifest.launch.args,
-            ),
-            env: &manifest.launch.env,
-        };
         Some(ResumeCandidate {
             record: record.id,
             argv: record.argv.clone(),
@@ -1057,14 +1051,7 @@ impl SessionHost {
             blocked: self
                 .refuses_reported_programs()
                 .then_some(ResumeRefusal::Elevated)
-                .or_else(|| {
-                    record_block(
-                        self.shell_delivery(&view, &manifest.session),
-                        manifest,
-                        record,
-                        live,
-                    )
-                }),
+                .or_else(|| record_block(self.reopens_in_a_shell_that_resumes(manifest), record)),
         })
     }
 
@@ -1074,8 +1061,7 @@ impl SessionHost {
     }
 
     pub(super) fn with_resume_candidate(&self, mut summary: SessionSummary) -> SessionSummary {
-        let live = summary.live || summary.pending_launch;
-        summary.resume_candidate = self.resume_candidate(&summary.manifest, live);
+        summary.resume_candidate = self.resume_candidate(&summary.manifest);
         summary
     }
 
@@ -1505,7 +1491,6 @@ pub(super) fn pane_origin(
         },
         process_session: runtime.process_session(),
         spawn_cwd,
-        sandbox: None,
         helper_dir,
         #[cfg(windows)]
         job: runtime.pane_job(),

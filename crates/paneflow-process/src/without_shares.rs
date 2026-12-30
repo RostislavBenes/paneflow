@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess,
     InitializeProcThreadAttributeList, OpenProcessToken, SetThreadToken, UpdateProcThreadAttribute,
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
-    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 use crate::windows_job::Job;
@@ -147,7 +147,7 @@ pub(crate) fn start_in(job: &Job, command: &Command, feeds_stdin: bool) -> io::R
         startup.StartupInfo.hStdOutput,
         startup.StartupInfo.hStdError,
     ] = handles;
-    startup.lpAttributeList = attributes.0.as_mut_ptr().cast();
+    startup.lpAttributeList = attributes.as_mut_ptr();
     let mut started: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     {
         let _alone = crate::LAUNCHES
@@ -190,10 +190,10 @@ pub(crate) fn start_in(job: &Job, command: &Command, feeds_stdin: bool) -> io::R
     })
 }
 
-struct Attributes(Vec<usize>);
+pub struct Attributes(Vec<usize>);
 
 impl Attributes {
-    fn holding(lists: &[(u32, &[HANDLE])]) -> io::Result<Self> {
+    pub fn holding(lists: &[(u32, &[HANDLE])]) -> io::Result<Self> {
         let count = lists.len() as u32;
         let mut size = 0;
         unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), count, 0, &mut size) };
@@ -222,11 +222,15 @@ impl Attributes {
         }
         Ok(attributes)
     }
+
+    pub fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.0.as_mut_ptr().cast()
+    }
 }
 
 impl Drop for Attributes {
     fn drop(&mut self) {
-        unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) };
+        unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) };
     }
 }
 
@@ -332,7 +336,6 @@ fn command_line(program: &Path, command: &Command) -> io::Result<Vec<u16>> {
 }
 
 fn environment_of(command: &Command) -> io::Result<Vec<u16>> {
-    let known_as = |key: &OsStr| key.to_string_lossy().to_uppercase();
     let mut environment: BTreeMap<String, (OsString, OsString)> = std::env::vars_os()
         .map(|(key, value)| (known_as(&key), (key, value)))
         .collect();
@@ -344,8 +347,22 @@ fn environment_of(command: &Command) -> io::Result<Vec<u16>> {
             None => environment.remove(&known_as(key)),
         };
     }
+    environment_block(environment.into_values())
+}
+
+fn known_as(key: &OsStr) -> String {
+    key.to_string_lossy().to_uppercase()
+}
+
+pub(crate) fn environment_block(
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+) -> io::Result<Vec<u16>> {
+    let sorted: BTreeMap<String, (OsString, OsString)> = variables
+        .into_iter()
+        .map(|(key, value)| (known_as(&key), (key, value)))
+        .collect();
     let mut block = Vec::new();
-    for (key, value) in environment.into_values() {
+    for (key, value) in sorted.into_values() {
         let mut entry = key;
         entry.push("=");
         entry.push(value);
@@ -370,7 +387,7 @@ fn without_verbatim_prefix(folder: &Path) -> PathBuf {
         .map_or_else(|| folder.to_path_buf(), PathBuf::from)
 }
 
-fn wide(text: &OsStr) -> io::Result<Vec<u16>> {
+pub(crate) fn wide(text: &OsStr) -> io::Result<Vec<u16>> {
     ended(text.encode_wide().collect())
 }
 

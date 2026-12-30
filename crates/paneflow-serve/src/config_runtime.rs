@@ -37,6 +37,8 @@ pub const ERR_ACTION_FAILED: i64 = -32050;
 pub const ERR_ACTION_TIMEOUT: i64 = -32051;
 const LOAD_POLL: Duration = Duration::from_millis(200);
 pub const FIRST_LOAD_WAIT: Duration = Duration::from_secs(3);
+const BELIEVED_GONE_AFTER: Duration = Duration::from_secs(2);
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
 
 struct LogSink;
 
@@ -230,7 +232,7 @@ impl ConfigRuntime {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn wait_for_the_first_load(&self) {
+    pub(crate) fn wait_for_the_first_load(&self) {
         if CALLS_OF_INIT_LUA.get() > 0 {
             return;
         }
@@ -525,6 +527,17 @@ impl ConfigRuntime {
             .any(|(key, hash)| active.loaded_contents.get(*key) != Some(hash))
     }
 
+    fn wait_while_it_is_empty(&self) {
+        const WRITTEN_WITHIN: Duration = Duration::from_secs(2);
+        let until = Instant::now() + WRITTEN_WITHIN;
+        while std::fs::metadata(&self.path).is_ok_and(|file| file.len() == 0)
+            && Instant::now() < until
+            && !self.stopping.load(Ordering::Acquire)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     pub fn watched_files(&self) -> Vec<PathBuf> {
         let mut files = vec![self.path.clone()];
         for required in &self.lock().required {
@@ -682,10 +695,10 @@ impl ConfigRuntime {
     }
 
     pub fn reload(&self, worker: &Arc<Worker>) -> ConfigStatus {
-        self.reload_as(worker, true)
+        self.load(worker, self.path.exists())
     }
 
-    fn reload_as(&self, worker: &Arc<Worker>, announce: bool) -> ConfigStatus {
+    fn load(&self, worker: &Arc<Worker>, is_there: bool) -> ConfigStatus {
         let _serial = self
             .reloading
             .lock()
@@ -707,12 +720,11 @@ impl ConfigRuntime {
             &paneflow_home::config_path_in(&self.home),
         )
         .shortcuts;
-        if !self.path.exists() {
+        if !is_there {
             self.declare_hosts(worker, DeclaredHosts::default());
             worker.plugins.declare(worker, Vec::new(), false);
-            let had_config = {
+            {
                 let mut active = self.lock();
-                let had_config = active.loaded || active.status.found;
                 if let Some(mut previous) = active.generation.take() {
                     previous.mailbox.retire();
                     if let Some(thread) = previous.thread.take() {
@@ -735,11 +747,8 @@ impl ConfigRuntime {
                     loaded_at_ms: Some(now_ms()),
                     ..ConfigStatus::default()
                 };
-                had_config
-            };
-            if announce || had_config {
-                self.announce(worker);
             }
+            self.announce(worker);
             return self.status();
         }
         let (generation, mut report) = self.start(worker);
@@ -994,13 +1003,36 @@ impl ConfigRuntime {
     }
 
     pub fn initial_load(&self, worker: &Arc<Worker>) {
-        if self.path.exists() {
-            self.reload_as(worker, true);
+        let declared_before =
+            !matches!(paneflow_config::declared::load_hosts(&self.home), Ok(None));
+        let is_there = if declared_before {
+            self.is_there_soon() && self.is_there_once_written()
+        } else {
+            self.path.exists()
+        };
+        if is_there {
+            self.load(worker, true);
         } else {
             self.declare_hosts(worker, DeclaredHosts::default());
             self.lock().shortcuts.report(worker, &Shortcuts::default());
         }
         self.end_the_first_load();
+    }
+
+    fn is_there_soon(&self) -> bool {
+        let until = Instant::now() + BELIEVED_GONE_AFTER;
+        while !self.path.exists() {
+            if Instant::now() >= until || self.stopping.load(Ordering::Acquire) {
+                return false;
+            }
+            std::thread::sleep(LOOK_AGAIN);
+        }
+        true
+    }
+
+    fn is_there_once_written(&self) -> bool {
+        self.wait_while_it_is_empty();
+        self.is_there_soon()
     }
 
     fn signal(&self, signal: Signal) {
@@ -1246,15 +1278,17 @@ fn watch(
         }
         if pending.is_some_and(|at| Instant::now() >= at) {
             pending = None;
+            let is_there = runtime.is_there_soon();
             let stale = runtime.changed_since_load(&changed);
             changed.clear();
             if !stale {
                 continue;
             }
+            let is_there = is_there && runtime.is_there_once_written();
             let Some(worker) = worker.upgrade() else {
                 return;
             };
-            runtime.reload(&worker);
+            runtime.load(&worker, is_there);
         }
     }
 }

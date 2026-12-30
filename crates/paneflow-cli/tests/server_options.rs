@@ -6,6 +6,8 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use paneflow_host::HostClient;
+use paneflow_host::bootstrap::OWNER_LOCK_FILE_NAME;
+use paneflow_host::process::ProcessIdentity;
 use paneflow_host::protocol::ClientHello;
 use serde_json::{Value, json};
 
@@ -136,6 +138,70 @@ fn a_start_passes_variables_and_options_to_a_new_server_only() {
     assert!(!said(&again).contains("hidden"));
     let unset = run(home, &["host", "start", "--env", "PF_NEVER_SET"]);
     assert!(said(&unset).contains("PF_NEVER_SET is not set"));
+}
+
+#[test]
+fn server_start_starts_a_server_once_and_leaves_a_running_one_as_it_is() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let _stopped = Stopped(home);
+    let start = |options: &[&str]| {
+        let args = [&["server", "start"], options].concat();
+        command(home, &args)
+            .env("PANEFLOW_AUTOSTART", "false")
+            .output()
+            .unwrap()
+    };
+    let refused = start(&[
+        "--",
+        "--extra-listen",
+        "tcp://0.0.0.0:0",
+        "--allow-anonymous",
+    ]);
+    assert_eq!(refused.status.code(), Some(1), "{}", said(&refused));
+    assert!(
+        said(&refused).contains("only loopback addresses are allowed"),
+        "{}",
+        said(&refused)
+    );
+    assert!(!runs(home));
+    let elsewhere = run(home, &["-S", "lab", "server", "start"]);
+    assert_eq!(elsewhere.status.code(), Some(3), "{}", said(&elsewhere));
+    assert!(!runs(home));
+
+    let answered = |output: &Output| {
+        assert_eq!(output.status.code(), Some(0), "{}", said(output));
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let first = answered(&start(&["--json", "--", "--exit-empty"]));
+    assert_eq!(first["started"], true, "{first}");
+    assert_eq!(first["listeners"][0]["primary"], true, "{first}");
+    let told = start(&[]);
+    assert_eq!(told.status.code(), Some(0), "{}", said(&told));
+    let url = paneflow_home::server_url(&paneflow_home::host_endpoint_path(home));
+    let pid = &first["pid"];
+    assert_eq!(
+        printed(&told).trim_end(),
+        format!("Paneflow server running at {url} (pid {pid})")
+    );
+    let again = start(&[
+        "--json",
+        "--env",
+        "PF_SECRET=hidden",
+        "--",
+        "--log-level=debug",
+    ]);
+    assert!(
+        said(&again).contains("not applied: --env PF_SECRET, --log-level")
+            && !said(&again).contains("hidden"),
+        "{}",
+        said(&again)
+    );
+    let again = answered(&again);
+    assert_eq!(again["started"], false, "{again}");
+    assert_eq!(again["instance_id"], first["instance_id"]);
+    let status = client(home).call("server.status", json!({})).unwrap();
+    assert_eq!(status["exit_empty"], true, "{status}");
 }
 
 #[test]
@@ -291,6 +357,107 @@ fn a_stop_if_idle_leaves_a_used_server_alone_and_a_discard_deletes_what_was_save
 }
 
 #[test]
+fn a_stop_if_idle_finds_a_server_whose_home_was_deleted() {
+    stops_the_server_of_a_deleted_home(&["--if-idle"]);
+}
+
+#[test]
+fn a_discard_finds_a_server_whose_home_was_deleted() {
+    stops_the_server_of_a_deleted_home(&["--discard", "--yes"]);
+}
+
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn no_stop_or_restart_ends_the_server_of_another_home() {
+    const ANOTHER_HOME: &str = "belongs to another state home";
+    let folder = tempfile::tempdir().unwrap();
+    let [home, other] = &["home", "other"].map(|name| folder.path().join(name));
+    let saved = paneflow_home::host_sessions_dir_in(home).join("saved");
+    std::fs::create_dir_all(&saved).unwrap();
+    std::fs::create_dir(other).unwrap();
+    let endpoint = paneflow_home::host_endpoint_path(home);
+    let server = Command::new(
+        Path::new(crate::paneflow_executable())
+            .with_file_name(paneflow_host::bootstrap::SERVER_EXECUTABLE_FILE_NAME),
+    )
+    .arg("--home")
+    .arg(other)
+    .args(["serve", "--endpoint"])
+    .arg(&endpoint)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap();
+    let mut server = Killed(server);
+    let deadline = Instant::now() + PATIENCE;
+    while HostClient::connect(&endpoint, &ClientHello::local("server-options-test")).is_err() {
+        assert!(Instant::now() < deadline, "the other server never answered");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    for (asked, why) in [
+        (&["stop", "--if-idle"][..], ANOTHER_HOME),
+        (&["stop", "--if-idle", "--discard", "--yes"], ANOTHER_HOME),
+        (&["stop", "--discard", "--yes"], ANOTHER_HOME),
+        (&["stop", "--yes"], ANOTHER_HOME),
+        (&["restart", "--yes"], "instead of"),
+    ] {
+        let answer = run(home, &[&["server"], asked].concat());
+        let ended = server.0.try_wait().unwrap();
+        assert!(
+            answer.status.code() == Some(1) && said(&answer).contains(why) && ended.is_none(),
+            "{asked:?}: {:?}, server {ended:?}: {}",
+            answer.status,
+            said(&answer)
+        );
+    }
+    assert!(saved.exists(), "the saved sessions are kept");
+}
+
+fn stops_the_server_of_a_deleted_home(asked: &[&str]) {
+    let folder = tempfile::tempdir().unwrap();
+    let home = &folder.path().join("home");
+    std::fs::create_dir(home).unwrap();
+    let _stopped = Stopped(home);
+    succeeded(home, &["host", "start"]);
+    let server = ProcessIdentity::capture(client(home).identity().pid);
+    std::fs::remove_file(paneflow_home::host_dir_in(home).join(OWNER_LOCK_FILE_NAME)).unwrap();
+    if cfg!(unix) {
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    let args = [&["server", "stop"], asked].concat();
+    let deadline = Instant::now() + PATIENCE;
+    let stopped = loop {
+        let stopped = run(home, &args);
+        if stopped.status.success() {
+            break stopped;
+        }
+        assert!(
+            said(&stopped).contains("other client connection") && Instant::now() < deadline,
+            "{asked:?}: {}",
+            said(&stopped)
+        );
+    };
+    let ended = !server.is_provably_live();
+    assert!(!said(&stopped).contains("no server was running"));
+    assert!(ended, "{asked:?} answered while the server ran");
+
+    std::fs::create_dir_all(home).unwrap();
+    succeeded(home, &["host", "start"]);
+    assert!(!server.is_provably_live() && runs(home));
+}
+
+#[test]
 fn the_logs_of_the_background_server_are_read_and_followed() {
     let home = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
@@ -342,22 +509,22 @@ fn the_logs_of_the_background_server_are_read_and_followed() {
 fn a_check_of_the_chosen_configuration_refuses_the_file_the_server_would_refuse() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    let mut answers = [project.path(), home.path()].into_iter().map(|folder| {
-        let file = folder.join("mine.lua");
-        std::fs::write(&file, "").unwrap();
+    let file = project.path().join("mine.lua");
+    std::fs::write(&file, "").unwrap();
+    let check = |chosen: &Path| {
         command(home.path(), &["config", "check"])
-            .env("PANEFLOW_CONFIG", &file)
+            .env("PANEFLOW_CONFIG", chosen)
             .output()
             .unwrap()
-    });
-    let refused = answers.next().unwrap();
+    };
+    let refused = check(project.path());
     assert_eq!(refused.status.code(), Some(1));
     assert!(
-        said(&refused).contains("sandboxed pane"),
+        said(&refused).contains("it is not a file"),
         "{}",
         said(&refused)
     );
-    let accepted = answers.next().unwrap();
+    let accepted = check(&file);
     assert!(accepted.status.success(), "{}", said(&accepted));
 }
 
@@ -441,7 +608,12 @@ fn an_idle_program_sleeps_in_a_file_and_answers_when_asked() {
 fn a_command_starts_no_server_when_autostart_is_off() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
-    for (value, warned) in [("false", false), ("off", true)] {
+    for (value, warned) in [
+        ("false", false),
+        ("0", false),
+        ("False", false),
+        ("off", true),
+    ] {
         let refused = command(home, &["ls"])
             .env("PANEFLOW_AUTOSTART", value)
             .output()
@@ -453,12 +625,15 @@ fn a_command_starts_no_server_when_autostart_is_off() {
         assert!(!runs(home));
     }
     let _stopped = Stopped(home);
-    let started = command(home, &["ls"])
-        .env("PANEFLOW_AUTOSTART", "true")
-        .output()
-        .unwrap();
-    assert!(started.status.success(), "{}", said(&started));
-    assert!(runs(home));
+    for value in ["true", "1"] {
+        let started = command(home, &["ls"])
+            .env("PANEFLOW_AUTOSTART", value)
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{value}: {}", said(&started));
+        assert!(runs(home), "{value}");
+        succeeded(home, &["server", "stop", "--yes"]);
+    }
 }
 
 #[test]
@@ -779,5 +954,35 @@ mod a_home_an_administrator_made {
         assert!(said(&answer).contains(&refused), "{}", said(&answer));
         let logged = succeeded(&path, &["server", "logs"]);
         assert!(printed(&logged).contains(&refused), "{}", printed(&logged));
+    }
+}
+
+#[test]
+fn the_server_status_says_how_a_plugin_crashed_while_it_started() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let _stopped = Stopped(home);
+    let program = if cfg!(windows) {
+        format!(
+            "{{{:?}, \"/c\", \"exit 3\"}}",
+            std::env::var("ComSpec").unwrap()
+        )
+    } else {
+        "{\"/bin/sh\", \"-c\", \"exit 3\"}".into()
+    };
+    std::fs::write(
+        home.join("init.lua"),
+        format!("paneflow.plugin{{ name = \"brief\", command = {program} }}\n"),
+    )
+    .unwrap();
+    succeeded(home, &["server", "start"]);
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let status = printed(&succeeded(home, &["server", "status", "--human"]));
+        if status.contains("last error: The plugin crashed (exit status 3)") {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }

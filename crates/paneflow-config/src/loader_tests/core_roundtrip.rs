@@ -36,8 +36,9 @@ fn test_serialization_roundtrip() {
         unfocused_pane_opacity: None,
         adaptive_color_palette: Some(false),
         reduce_motion: None,
-        comfortable_density: None,
         interface_style: None,
+        sidebar_tab_style: None,
+        activity_tab_style: None,
         glass_panes: Some(true),
         app_icon: None,
         pane_buttons: PaneButtonsConfig {

@@ -13,12 +13,9 @@ const LOCATE_STDOUT_CAP: u64 = 64 * 1024;
 const LISTING_STDOUT_CAP: u64 = 512 * 1024 * 1024;
 const READ_ATTEMPTS: usize = 3;
 const CACHE_CAPACITY: usize = 64;
-const REPOSITORY_KINDS: [&str; 2] = ["worktree-", "config-"];
-
-pub(crate) const COPIED_ENTRY: &str = "known-";
-
 const STALE_SCRATCH_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const SCRATCH_DIR_NAME: &str = "git-probe-scratch";
+const MAY_HOLD_COMMITS: [&str; 2] = ["worktree-", "config-"];
 
 pub const MODE_TYPE_MASK: u32 = 0o170000;
 pub const GITLINK_TYPE: u32 = 0o160000;
@@ -155,7 +152,6 @@ struct SnapshotState {
     private_index: PrivateFile,
     entries: Vec<IndexEntry>,
     racy: Vec<usize>,
-    outside: Option<String>,
 }
 
 #[derive(Clone)]
@@ -172,12 +168,12 @@ struct FilterDrivers {
 }
 
 impl FilterDrivers {
-    fn neutralize(&self, command: &mut Command) -> Result<(), String> {
+    fn remember_in(&self, command: &mut Command) -> Result<(), String> {
         let drivers = self.resolved.get_or_init(|| {
             crate::command::filter_drivers_in(Some(&self.cwd))
                 .map_err(|error| error.of("git config"))
         });
-        crate::command::neutralize_filters(command, drivers.as_ref().map_err(Clone::clone)?);
+        crate::command::remember_the_filters_of(command, drivers.as_ref().map_err(Clone::clone)?);
         Ok(())
     }
 }
@@ -201,14 +197,6 @@ impl IndexSnapshot {
             resolved: OnceLock::new(),
         });
         let state = snapshot_state(cwd, &location, &filters, deadline)?;
-        if let Some(name) = &state.outside
-            && crate::hardening::a_sandbox_reaches(cwd)
-        {
-            return Err(format!(
-                "{}, and its index names a file outside of it: {name:?}",
-                crate::hardening::SANDBOX_REACHES_IT
-            ));
-        }
         Ok(Self {
             cwd: cwd.to_path_buf(),
             location,
@@ -255,15 +243,15 @@ impl IndexSnapshot {
         command.env("GIT_INDEX_FILE", self.private_index_path());
     }
 
-    pub fn neutralize_filters(&self, command: &mut Command) -> Result<(), String> {
-        self.filters.neutralize(command)
+    pub fn remember_the_filters_in(&self, command: &mut Command) -> Result<(), String> {
+        self.filters.remember_in(command)
     }
 
     pub fn git<S: AsRef<std::ffi::OsStr>>(&self, args: &[S]) -> Result<Command, String> {
         let mut command = git(GitProfile::Probe, args);
         command.current_dir(&self.cwd);
         self.apply(&mut command);
-        self.neutralize_filters(&mut command)?;
+        self.remember_the_filters_in(&mut command)?;
         Ok(command)
     }
 }
@@ -418,16 +406,11 @@ fn snapshot_state(
         .filter(|(_, entry)| entry.racy_against(index_seconds))
         .map(|(index, _)| index)
         .collect();
-    let outside = entries
-        .iter()
-        .find(|entry| names_a_place_outside(&entry.path))
-        .map(|entry| String::from_utf8_lossy(&entry.path).into_owned());
     let state = Arc::new(SnapshotState {
         stamp,
         private_index,
         entries,
         racy,
-        outside,
     });
     let mut cache = state_cache().lock().unwrap_or_else(PoisonError::into_inner);
     if cache.len() >= CACHE_CAPACITY {
@@ -487,9 +470,7 @@ fn write_private_index(bytes: Option<&[u8]>) -> Result<PrivateFile, String> {
 
 pub(crate) fn scratch_path(kind: &str) -> Result<PathBuf, String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let created = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
+    let created = seconds(SystemTime::now());
     Ok(scratch_dir()?.join(format!(
         "{kind}-{created}-{}-{}",
         std::process::id(),
@@ -507,90 +488,9 @@ pub(crate) fn private_scratch_folder(kind: &str) -> std::io::Result<PathBuf> {
     Ok(folder)
 }
 
-const COPIES_OF_SETTINGS: &str = "settings_copy";
-
-const LOCK_OF_A_FOLDER: &str = "lock";
-
-const TIME_TO_LOCK_A_FOLDER: Duration = Duration::from_secs(60);
-
-#[derive(Debug)]
-pub(crate) struct PrivateFolder {
-    folder: PathBuf,
-    kept: AtomicU64,
-    lock: Option<std::fs::File>,
-}
-
-impl PrivateFolder {
-    pub(crate) fn for_settings() -> Result<Self, String> {
-        sweep_abandoned_copies(&scratch_dir()?);
-        let folder = private_scratch_folder(COPIES_OF_SETTINGS).map_err(cannot_copy)?;
-        let mut kept = Self {
-            folder,
-            kept: AtomicU64::new(0),
-            lock: None,
-        };
-        let lock = std::fs::File::create(kept.folder.join(LOCK_OF_A_FOLDER));
-        let lock = lock.map_err(cannot_copy)?;
-        lock.lock().map_err(cannot_copy)?;
-        kept.lock = Some(lock);
-        Ok(kept)
-    }
-
-    pub(crate) fn folder(&self) -> &Path {
-        &self.folder
-    }
-
-    pub(crate) fn keep(&self, contents: &[u8]) -> Result<PathBuf, String> {
-        let number = self.kept.fetch_add(1, Ordering::Relaxed);
-        let file = self.folder.join(number.to_string());
-        write_private_file(&file, contents).map_err(cannot_copy)?;
-        Ok(file)
-    }
-}
-
-impl Drop for PrivateFolder {
-    fn drop(&mut self) {
-        self.lock = None;
-        if let Err(error) = std::fs::remove_dir_all(&self.folder) {
-            log::warn!("git: cannot remove {}: {error}", self.folder.display());
-        }
-    }
-}
-
-fn cannot_copy(error: impl std::fmt::Display) -> String {
-    format!("Paneflow cannot copy your Git settings: {error}")
-}
-
-fn sweep_abandoned_copies(dir: &Path) {
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let is_old = name.to_str().is_some_and(|name| {
-            name.starts_with(COPIES_OF_SETTINGS)
-                && created_seconds(name).is_some_and(|created| {
-                    now.saturating_sub(created) >= TIME_TO_LOCK_A_FOLDER.as_secs()
-                })
-        });
-        let folder = entry.path();
-        let is_in_use = || {
-            std::fs::File::open(folder.join(LOCK_OF_A_FOLDER))
-                .is_ok_and(|lock| lock.try_lock().is_err())
-        };
-        if is_old && !is_in_use() {
-            let _ = std::fs::remove_dir_all(&folder);
-        }
-    }
-}
-
-pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(contents)
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 fn scratch_dir() -> Result<PathBuf, String> {
@@ -599,11 +499,7 @@ fn scratch_dir() -> Result<PathBuf, String> {
         let dir = scratch_parent().join(SCRATCH_DIR_NAME);
         std::fs::create_dir_all(&dir)
             .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
-        sweep_stale(&dir, now);
-        sweep_abandoned_copies(&dir);
+        sweep_stale(&dir, seconds(SystemTime::now()));
         Ok(dir)
     })
     .clone()
@@ -613,76 +509,20 @@ fn created_seconds(name: &str) -> Option<u64> {
     name.split('-').nth(1)?.parse().ok()
 }
 
-fn may_hold_work(folder: &Path) -> bool {
-    let is_a_repository = folder
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| REPOSITORY_KINDS.iter().any(|kind| name.starts_with(kind)));
-    is_a_repository
-        && [".git", "repository"]
-            .iter()
-            .map(|name| folder.join(name))
-            .any(|git_dir| stores_objects(&git_dir) || a_checkout_names(&git_dir, folder))
-}
-
-fn own_folder(path: PathBuf) -> Option<PathBuf> {
-    path.symlink_metadata()
-        .is_ok_and(|found| found.is_dir())
-        .then_some(path)
-}
-
-fn stores_objects(git_dir: &Path) -> bool {
-    own_folder(git_dir.join("objects")).is_some_and(|objects| {
-        std::fs::read_dir(objects).map_or(true, |mut entries| {
-            entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() != "info"))
-        })
-    })
-}
-
-fn a_checkout_names(git_dir: &Path, folder: &Path) -> bool {
-    own_folder(git_dir.join("worktrees"))
-        .and_then(|worktrees| std::fs::read_dir(worktrees).ok())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| {
-            !entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(COPIED_ENTRY)
-        })
-        .filter_map(|entry| {
-            let pointer = entry.path().join("gitdir");
-            let named = crate::pointers::read(&pointer).ok()??;
-            let named =
-                crate::pointers::place_named_in(&pointer, &entry.path(), named.trim_end()).ok()?;
-            named.parent().map(Path::to_path_buf)
-        })
-        .filter(|checkout| !crate::worktree::path_starts_with(checkout, folder))
-        .filter_map(|checkout| crate::worktree::worktree_git_dir(&checkout))
-        .any(|named| crate::worktree::path_starts_with(&named, folder))
-}
-
 pub(crate) fn sweep_stale(dir: &Path, now: u64) {
     let Ok(listing) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in listing.flatten() {
         let name = entry.file_name();
-        let name = name.to_str();
-        if name.is_some_and(|name| name.starts_with(COPIES_OF_SETTINGS)) {
+        let name = name.to_string_lossy();
+        if MAY_HOLD_COMMITS.iter().any(|kind| name.starts_with(kind)) {
             continue;
         }
-        let stale = name
-            .and_then(created_seconds)
+        let stale = created_seconds(&name)
             .is_none_or(|created| now.saturating_sub(created) > STALE_SCRATCH_AGE.as_secs());
-        let path = entry.path();
-        if stale && may_hold_work(&path) {
-            log::warn!(
-                "git: {} is kept, because it may hold commits or a worktree may use it",
-                path.display()
-            );
-        } else if stale {
+        if stale {
+            let path = entry.path();
             let _ = if path.is_dir() {
                 std::fs::remove_dir_all(&path)
             } else {
@@ -714,7 +554,7 @@ fn list_entries(
     );
     command.current_dir(cwd);
     command.env("GIT_INDEX_FILE", private_index);
-    filters.neutralize(&mut command)?;
+    filters.remember_in(&mut command)?;
     let stdout = stdout_of(command, deadline, LISTING_STDOUT_CAP)?;
     parse_debug_listing(&stdout)
 }

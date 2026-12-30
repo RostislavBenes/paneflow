@@ -12,6 +12,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+pub mod desktop;
 mod login_path;
 #[cfg(windows)]
 pub mod rights;
@@ -23,6 +25,10 @@ mod without_shares;
 #[cfg(unix)]
 pub use login_path::is_posix_capture_shell;
 pub use login_path::login_path;
+#[cfg(windows)]
+pub use login_path::sign_in_environment;
+#[cfg(windows)]
+pub use without_shares::Attributes as StartAttributes;
 
 const STDERR_CAP: u64 = 64 * 1024;
 const TAP_CHUNK: usize = 4 * 1024;
@@ -202,6 +208,13 @@ impl Drop for NoNetworkShares {
 
 #[cfg(windows)]
 static LAUNCHES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(all(windows, any(test, feature = "test-support")))]
+pub fn as_if_a_program_were_starting() -> impl Drop {
+    LAUNCHES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn start(command: &mut Command) -> io::Result<Child> {
     #[cfg(windows)]
@@ -1263,9 +1276,12 @@ pub struct StderrTail {
     state: Arc<(Mutex<StderrTailState>, Condvar)>,
 }
 
+type Listener = Box<dyn FnMut(&[u8]) + Send>;
+
 struct StderrTailState {
     bytes: VecDeque<u8>,
     closed: bool,
+    listener: Option<Listener>,
 }
 
 impl StderrTail {
@@ -1275,6 +1291,7 @@ impl StderrTail {
                 Mutex::new(StderrTailState {
                     bytes: VecDeque::new(),
                     closed: false,
+                    listener: None,
                 }),
                 Condvar::new(),
             )),
@@ -1291,6 +1308,9 @@ impl StderrTail {
     fn push(&self, chunk: &[u8]) {
         let cap = STDERR_CAP as usize;
         let mut state = self.lock();
+        if let Some(listener) = &mut state.listener {
+            listener(chunk);
+        }
         let keep = &chunk[chunk.len().saturating_sub(cap)..];
         let overflow = (state.bytes.len() + keep.len()).saturating_sub(cap);
         state.bytes.drain(..overflow);
@@ -1298,8 +1318,19 @@ impl StderrTail {
     }
 
     fn close(&self) {
-        self.lock().closed = true;
+        let mut state = self.lock();
+        state.closed = true;
+        state.listener = None;
+        drop(state);
         self.state.1.notify_all();
+    }
+
+    pub fn follow(&self, mut listener: impl FnMut(&[u8]) + Send + 'static) {
+        let mut state = self.lock();
+        listener(state.bytes.make_contiguous());
+        if !state.closed {
+            state.listener = Some(Box::new(listener));
+        }
     }
 
     pub fn snapshot(&self) -> Vec<u8> {

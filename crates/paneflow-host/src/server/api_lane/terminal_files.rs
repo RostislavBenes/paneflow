@@ -28,12 +28,6 @@ impl HostApi {
         let method = call.method;
         let host = &self.host;
         let (session, generation) = self.terminal_named_by(call, &mut params)?;
-        if self.is_sandboxed(&call.principal.principal) {
-            return Err(ApiError::new(
-                ErrorCode::Refused,
-                format!("a pane in a sandbox cannot call {method}"),
-            ));
-        }
         if let Some(fields) = params.as_object_mut() {
             for field in TARGET_FIELDS {
                 fields.remove(field);
@@ -107,7 +101,7 @@ impl HostApi {
         let max_bytes = chunk_limit(asked.max_bytes)?.unwrap_or(DEFAULT_CHUNK_BYTES);
         let copy = self
             .host
-            .announcements(session, Take::Nothing)
+            .announcements(session, &Take::Nothing.into())
             .map_err(host_error)?
             .copy
             .filter(|copy| asked.id.is_none_or(|id| id == 0 || id == copy.id))

@@ -4,8 +4,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use minisign_verify::PublicKey;
+use paneflow_http::StepLimits;
 
 use super::UpdateError;
+use super::checker::address_safe_to_show;
 
 const MAX_REDIRECTS: usize = 5;
 
@@ -13,19 +15,19 @@ const COPY_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HttpTimeouts {
-    pub(crate) global: Option<Duration>,
-    pub(crate) connect: Option<Duration>,
-    pub(crate) send_request: Option<Duration>,
-    pub(crate) stall: Option<Duration>,
+    pub(crate) total: Duration,
+    pub(crate) steps: StepLimits,
 }
 
 impl HttpTimeouts {
-    pub(crate) const fn whole_request(limit: Duration) -> Self {
+    pub(crate) const fn within(total: Duration) -> Self {
         Self {
-            global: Some(limit),
-            connect: None,
-            send_request: None,
-            stall: None,
+            total,
+            steps: StepLimits {
+                connect: None,
+                send_request: None,
+                stall: None,
+            },
         }
     }
 }
@@ -33,18 +35,18 @@ impl HttpTimeouts {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AssetTransfer {
     pub(crate) http: HttpTimeouts,
-    pub(crate) total: Duration,
     pub(crate) redirect_allowed: fn(&str) -> bool,
 }
 
 pub(crate) const ASSET_TRANSFER: AssetTransfer = AssetTransfer {
     http: HttpTimeouts {
-        global: None,
-        connect: Some(Duration::from_secs(30)),
-        send_request: Some(Duration::from_secs(30)),
-        stall: Some(Duration::from_secs(60)),
+        total: Duration::from_secs(15 * 60),
+        steps: StepLimits {
+            connect: Some(Duration::from_secs(30)),
+            send_request: Some(Duration::from_secs(30)),
+            stall: Some(Duration::from_secs(60)),
+        },
     },
-    total: Duration::from_secs(15 * 60),
     redirect_allowed: super::checker::is_allowed_redirect_target,
 };
 
@@ -77,19 +79,22 @@ pub(crate) fn download_verified_asset_with(
     let partial = append_suffix(dest, ".partial")?;
     let mut response = get_following_redirects(asset_url, transfer.http, transfer.redirect_allowed)
         .with_context(|| "Could not download update. Try again when online.".to_string())?;
-    if !response.status().is_success() {
-        bail!(
-            "Update download returned HTTP {}. Try again later.",
-            response.status()
-        );
-    }
+    require_success(
+        &response,
+        "update file",
+        UpdateError::ReleaseAssetMissing {
+            url: asset_url.to_string(),
+        },
+    )?;
+
+    let signature = super::signature::fetch_signature(asset_url, keys, transfer.redirect_allowed)?;
 
     let stream_result = {
         let reader = response.body_mut().as_reader();
         std::fs::File::create(&partial)
             .with_context(|| format!("create {}", partial.display()))
             .and_then(|mut file| {
-                let written = copy_bounded(reader, &mut file, max_bytes, transfer.total, label)?;
+                let written = copy_bounded(reader, &mut file, max_bytes, label)?;
                 file.sync_all()
                     .with_context(|| format!("flush {label} to disk"))?;
                 Ok(written)
@@ -110,12 +115,7 @@ pub(crate) fn download_verified_asset_with(
         );
     }
 
-    if let Err(e) = super::signature::fetch_and_verify_with(
-        &partial,
-        asset_url,
-        keys,
-        transfer.redirect_allowed,
-    ) {
+    if let Err(e) = super::signature::verify_artifact(&partial, &signature, keys) {
         let _ = std::fs::remove_file(&partial);
         return Err(e);
     }
@@ -125,21 +125,37 @@ pub(crate) fn download_verified_asset_with(
     Ok(())
 }
 
+pub(crate) fn require_success(
+    response: &paneflow_http::Response<paneflow_http::Body>,
+    what: &'static str,
+    missing: UpdateError,
+) -> Result<()> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let status = status.as_u16();
+    Err(anyhow::Error::new(if status == 404 {
+        missing
+    } else {
+        UpdateError::HttpStatus { what, status }
+    }))
+}
+
+fn shown_address(url: &str) -> String {
+    address_safe_to_show(url).unwrap_or_else(|| "the server".to_string())
+}
+
 pub(crate) fn get_following_redirects(
     url: &str,
     timeouts: HttpTimeouts,
     redirect_allowed: fn(&str) -> bool,
-) -> Result<ureq::http::Response<ureq::Body>> {
+) -> Result<paneflow_http::Response<paneflow_http::Body>> {
+    let deadline = Instant::now() + timeouts.total;
     let mut current = url.to_string();
     for hop in 0..=MAX_REDIRECTS {
-        let response = ureq::get(&current)
-            .config()
-            .max_redirects(0)
-            .timeout_global(timeouts.global)
-            .timeout_connect(timeouts.connect)
-            .timeout_send_request(timeouts.send_request)
-            .timeout_recv_body(timeouts.stall)
-            .build()
+        let response = paneflow_http::agent_that_returns_every_status(deadline, timeouts.steps)
+            .get(&current)
             .header(
                 "User-Agent",
                 &format!("paneflow/{}", env!("CARGO_PKG_VERSION")),
@@ -148,21 +164,31 @@ pub(crate) fn get_following_redirects(
         if !response.status().is_redirection() {
             return Ok(response);
         }
-        if hop == MAX_REDIRECTS {
-            bail!("gave up after {MAX_REDIRECTS} redirects from {url}");
-        }
-        let location = response
+        let Some(location) = response
             .headers()
             .get("location")
             .and_then(|value| value.to_str().ok())
-            .with_context(|| {
-                format!(
-                    "HTTP {} from {current} carries no usable Location",
-                    response.status()
-                )
-            })?;
+        else {
+            return Ok(response);
+        };
+        if hop == MAX_REDIRECTS {
+            return Err(
+                anyhow::Error::new(UpdateError::TooManyRedirects).context(format!(
+                    "gave up after {MAX_REDIRECTS} redirects from {}",
+                    shown_address(url)
+                )),
+            );
+        }
         if !redirect_allowed(location) {
-            bail!("refusing a redirect from {current} to {location}");
+            let from = shown_address(&current);
+            let to = address_safe_to_show(location);
+            let refusal = format!(
+                "refusing a redirect from {from} to {}",
+                to.as_deref().unwrap_or("an unusable address")
+            );
+            return Err(
+                anyhow::Error::new(UpdateError::RedirectRefused { from, to }).context(refusal),
+            );
         }
         current = location.to_string();
     }
@@ -173,26 +199,27 @@ pub(crate) fn copy_bounded(
     mut reader: impl Read,
     writer: &mut impl Write,
     max_bytes: u64,
-    total: Duration,
     label: &str,
 ) -> Result<u64> {
-    let started = Instant::now();
     let mut buf = vec![0u8; COPY_CHUNK_BYTES];
     let mut written: u64 = 0;
     loop {
-        if started.elapsed() > total {
-            return Err(anyhow::Error::new(UpdateError::Timeout)
-                .context(format!("{label} download took longer than {total:?}")));
-        }
         let n = match reader.read(&mut buf) {
             Ok(0) => return Ok(written),
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) if is_stall(&e) => {
+            Err(e) => {
+                let Some(limit) = reached_limit(&e) else {
+                    return Err(e).with_context(|| format!("stream {label} to disk"));
+                };
+                let outcome = if limit == paneflow_http::Timeout::Global {
+                    "took longer than allowed"
+                } else {
+                    "stalled"
+                };
                 return Err(anyhow::Error::new(UpdateError::Timeout)
-                    .context(format!("{label} download stalled: {e}")));
+                    .context(format!("{label} download {outcome}: {e}")));
             }
-            Err(e) => return Err(e).with_context(|| format!("stream {label} to disk")),
         };
         writer
             .write_all(&buf[..n])
@@ -204,12 +231,14 @@ pub(crate) fn copy_bounded(
     }
 }
 
-fn is_stall(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::TimedOut
-        || error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<ureq::Error>())
-            .is_some_and(|inner| matches!(inner, ureq::Error::Timeout(_)))
+fn reached_limit(error: &std::io::Error) -> Option<paneflow_http::Timeout> {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        return Some(paneflow_http::Timeout::RecvBody);
+    }
+    match error.get_ref()?.downcast_ref()? {
+        paneflow_http::Error::Timeout(limit) => Some(*limit),
+        _ => None,
+    }
 }
 
 fn append_suffix(path: &Path, suffix: &str) -> Result<PathBuf> {
@@ -223,4 +252,4 @@ fn append_suffix(path: &Path, suffix: &str) -> Result<PathBuf> {
 
 #[cfg(test)]
 #[path = "verified_download_tests.rs"]
-mod tests;
+pub(crate) mod tests;

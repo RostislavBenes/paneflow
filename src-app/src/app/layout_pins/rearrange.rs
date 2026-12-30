@@ -6,10 +6,8 @@ use paneflow_config::schema::TerminalSurfaceProfile;
 use serde_json::{Value, json};
 
 use super::Rig;
-use crate::agent_sessions::SessionAgent;
 use crate::app::drag::TabDrag;
 use crate::app::workspace_ops::SurfaceLaunch;
-use crate::layout::PaneDensity;
 use crate::pane_drag::DropEdge;
 use crate::pane_group::PaneEvent;
 use crate::{
@@ -60,13 +58,13 @@ fn drag_pane_over(rig: &mut Rig<'_>, source: &str, x: f32, y: f32) {
     let source = rig.pane_id(source);
     let pointer = gpui::point(gpui::px(x), gpui::px(y));
     rig.act(|app, _, cx| {
-        app.pane_drag_moved(source, pointer, grid(), PaneDensity::COMFORTABLE, cx);
+        app.pane_drag_moved(source, pointer, grid(), cx);
     });
 }
 
 fn release_pane(rig: &mut Rig<'_>, x: f32, y: f32) {
     let pointer = gpui::point(gpui::px(x), gpui::px(y));
-    rig.act(|app, _, cx| app.pane_drag_released(pointer, PaneDensity::COMFORTABLE, cx));
+    rig.act(|app, _, cx| app.pane_drag_released(pointer, cx));
 }
 
 fn zoom(rig: &mut Rig<'_>, name: &str) {
@@ -225,6 +223,101 @@ pub(super) fn release_over(rig: &mut Rig<'_>, to: &'static str) {
     let none = gpui::Modifiers::default();
     rig.cx.simulate_mouse_up(end, gpui::MouseButton::Left, none);
     rig.act(|_, _, _| {});
+}
+
+fn sidebar_drag_rows(rig: &mut Rig<'_>, index: usize) -> (&'static str, &'static str) {
+    let drag = tab_drag(rig, index, 0);
+    (
+        Box::leak(format!("ws-heading-{}", drag.workspace_id).into_boxed_str()),
+        Box::leak(format!("tab-row-{}", drag.tab_id).into_boxed_str()),
+    )
+}
+
+#[gpui::test]
+fn sidebar_workspace_drag_crosses_the_whole_group_before_release(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(sidebar_workspace_drag_crosses_the_whole_group_before_release) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    rig.workspace("beta");
+    let (alpha, first) = sidebar_drag_rows(&mut rig, 0);
+    let (beta, _) = sidebar_drag_rows(&mut rig, 1);
+    let start = centre_of(&mut rig, alpha);
+    let child = centre_of(&mut rig, first);
+    let end = centre_of(&mut rig, beta);
+    hold_over(&mut rig, alpha, beta);
+    rig.act(|_, window, _| window.refresh());
+    assert_eq!(centre_of(&mut rig, alpha), end);
+    assert_eq!(centre_of(&mut rig, first), child + (end - start));
+    assert!(rig.cx.debug_bounds("sidebar-workspace-marker").is_none());
+    assert_eq!(rig.workspaces(), ["alpha", "*beta"]);
+    rig.cx
+        .simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::none());
+    rig.act(|_, window, _| window.refresh());
+    assert_eq!(rig.workspaces(), ["*beta", "alpha"]);
+}
+
+#[gpui::test]
+fn slow_sidebar_tab_drag_tracks_the_pointer_and_commits_on_release(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(slow_sidebar_tab_drag_tracks_the_pointer_and_commits_on_release) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    open_tab(&mut rig, 0);
+    let (_, first) = sidebar_drag_rows(&mut rig, 0);
+    let start = centre_of(&mut rig, first);
+    let button = gpui::MouseButton::Left;
+    let none = gpui::Modifiers::none();
+    rig.cx.simulate_mouse_down(start, button, none);
+    let mut pointer = start;
+    for dy in [4., 5., 8., 11., 12., 13., 17., 18., 19., 20., 21.] {
+        pointer.y = start.y + gpui::px(dy);
+        rig.cx.simulate_mouse_move(pointer, button, none);
+        rig.act(|_, window, _| window.refresh());
+        if dy > 4. {
+            assert_eq!(centre_of(&mut rig, first), pointer);
+        }
+    }
+    assert_eq!(rig.tabs(0), ["=a", "*=b"]);
+    rig.cx.simulate_mouse_up(pointer, button, none);
+    rig.act(|_, window, _| window.refresh());
+    assert_eq!(rig.tabs(0), ["*=b", "=a"]);
+}
+
+#[gpui::test]
+fn sidebar_tab_drag_opens_a_row_in_the_other_workspace(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(sidebar_tab_drag_opens_a_row_in_the_other_workspace) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    rig.workspace("beta");
+    let (alpha, first) = sidebar_drag_rows(&mut rig, 0);
+    let (_, second) = sidebar_drag_rows(&mut rig, 1);
+    let height = rig.cx.debug_bounds(second).expect("source").size.height;
+    let top = rig.cx.debug_bounds(first).expect("destination").top();
+    hold_over(&mut rig, second, alpha);
+    assert!(rig.act(|_, _, cx| cx.has_active_drag()));
+    rig.act(|_, window, _| window.refresh());
+    assert_eq!(
+        rig.cx.debug_bounds(first).expect("shifted tab").top(),
+        top + height
+    );
+    assert_eq!(rig.tabs(0), ["*=a"]);
+    let id = tab_drag(&mut rig, 1, 0).tab_id;
+    let held = rig.cx.debug_bounds(second).expect("held tab").top();
+    let released = std::time::Instant::now();
+    release_over(&mut rig, alpha);
+    let (offset, lifted) =
+        rig.act(|app, _, _| app.sidebar_tab_drag.row_offset(id, false, released));
+    assert_eq!(top + gpui::px(offset), held);
+    assert!(lifted);
+    assert_eq!(rig.tabs(0), ["*=b", "=a"]);
+    assert_eq!(rig.tabs(1), ["*=empty"]);
+    rig.act(|_, window, _| window.refresh());
+    assert!(rig.cx.debug_bounds("sidebar-tab-gap").is_none());
 }
 
 fn drag_tab_onto_tab(rig: &mut Rig<'_>, from: &'static str, to: &'static str) {
@@ -537,55 +630,6 @@ fn pin_a_surface_drop_on_a_zoomed_tab_is_refused(cx: &mut TestAppContext) {
         },
     );
     assert_eq!(rig.shape(0, 0), "V(0.500 a+c*, 0.500 b)");
-    assert_eq!(rig.requests(), Vec::<String>::new());
-}
-
-#[gpui::test]
-fn pin_dropping_an_agent_session_splits_at_the_edge_or_opens_a_tab(cx: &mut TestAppContext) {
-    if super::ran_in_its_own_home(pin_dropping_an_agent_session_splits_at_the_edge_or_opens_a_tab) {
-        return;
-    }
-    let mut rig = Rig::mount(cx);
-    rig.workspace("alpha");
-    rig.requests();
-    let agent = SessionAgent::all().next().expect("an agent with sessions");
-    rig.emit(
-        "a",
-        PaneEvent::DropSessionSplit {
-            edge: Some(DropEdge::Right),
-            agent,
-            session_id: "abc123".into(),
-            cwd: String::new(),
-        },
-    );
-    assert_eq!(rig.shape(0, 0), "V(0.500 a, 0.500 b)");
-    assert_eq!(rig.focused().as_deref(), Some("b"));
-    rig.emit(
-        "a",
-        PaneEvent::DropSessionSplit {
-            edge: None,
-            agent,
-            session_id: "abc124".into(),
-            cwd: String::new(),
-        },
-    );
-    assert_eq!(rig.tabs(0).len(), 2);
-    assert_eq!(rig.focused().as_deref(), Some("c"));
-    assert_eq!(rig.requests(), ["create b", "create c"]);
-    zoom(&mut rig, "c");
-    rig.act(|app, window, cx| app.select_workspace_tab(0, 0, window, cx));
-    zoom(&mut rig, "a");
-    rig.requests();
-    rig.emit(
-        "a",
-        PaneEvent::DropSessionSplit {
-            edge: Some(DropEdge::Left),
-            agent,
-            session_id: "abc125".into(),
-            cwd: String::new(),
-        },
-    );
-    assert_eq!(rig.toasts(), ["Unzoom before splitting panes"]);
     assert_eq!(rig.requests(), Vec::<String>::new());
 }
 

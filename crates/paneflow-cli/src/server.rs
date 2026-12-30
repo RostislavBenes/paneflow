@@ -5,12 +5,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use paneflow_api::methods::host::ServerPluginStatus;
 use paneflow_api::methods::hosts::{Host, HostList, PAIRED_PREFIX, labels_match};
 use paneflow_api::methods::server::SERVER_STOP;
 use paneflow_api::surface_numbers::{
     TerminalPlace, first_number_of_the_host, layout_surface_as_the_host_names_it,
 };
-use paneflow_config::schema::HostInstanceToken;
+use paneflow_host::protocol::{ClientHello, HostIdentity};
 use paneflow_host::ssh::Questions;
 use paneflow_ipc_client::{IpcCallError, IpcTransport};
 use paneflow_serve::protocol::END_WORKER_STOPPING;
@@ -78,7 +79,12 @@ pub(super) fn home_named(state_dir: Option<PathBuf>) -> Result<PathBuf, CliError
 
 pub(super) fn stop_idle(home: &Path, endpoint: &Path) -> Result<(), CliError> {
     let server = open(endpoint).map_err(|error| cli_error(&error))?;
-    let status = server.call("server.status", json!({}))?;
+    let hello = serde_json::to_value(ClientHello::control(CLIENT_NAME))
+        .map_err(|error| CliError::runtime(error.to_string()))?;
+    let running: HostIdentity = serde_json::from_value(server.call("host.hello", hello)?)
+        .map_err(|error| CliError::runtime(format!("invalid server identity: {error}")))?;
+    paneflow_host::bootstrap::refuse_another_home(&running, home).map_err(CliError::runtime)?;
+    let without_its_lock = paneflow_host::bootstrap::runs_without_its_lock(home, running.pid);
     if let Err(error) = server.raw(SERVER_STOP, json!({"if_idle": true})) {
         return Err(match error.code.as_str() {
             "method_not_found" => CliError::runtime(
@@ -89,22 +95,14 @@ pub(super) fn stop_idle(home: &Path, endpoint: &Path) -> Result<(), CliError> {
         });
     }
     drop(server);
-    let (Some(pid), Some(instance)) = (
-        status["pid"]
-            .as_u64()
-            .and_then(|pid| u32::try_from(pid).ok()),
-        status["instance_id"]
-            .as_str()
-            .and_then(|instance| HostInstanceToken::parse(instance).ok()),
-    ) else {
-        return Ok(());
-    };
-    paneflow_host::bootstrap::await_stopped(home, endpoint, pid, &instance)
-        .map_err(CliError::runtime)
-}
-
-pub(super) fn no_server_runs(home: &Path) -> bool {
-    paneflow_host::bootstrap::OwnerLock::acquire(home, Duration::ZERO).is_ok()
+    paneflow_host::bootstrap::await_stopped(
+        home,
+        endpoint,
+        running.pid,
+        &running.host_instance,
+        without_its_lock,
+    )
+    .map_err(CliError::runtime)
 }
 
 fn stop(asked: StopArgs) -> Result<i32, CliError> {
@@ -121,7 +119,7 @@ fn stop(asked: StopArgs) -> Result<i32, CliError> {
             ask_first(|| confirm("Stopping", io::stdin().lock(), io::stderr().lock()))?;
         }
     }
-    let nothing_runs = no_server_runs(&home);
+    let nothing_runs = paneflow_host::bootstrap::no_server_runs(&home);
     let service = nothing_runs
         .then(|| paneflow_host::service::of(&home))
         .flatten();
@@ -182,6 +180,14 @@ fn summary(status: &Value) -> String {
             text(&listener["admission"])
         ));
     }
+    lines.extend(
+        status["plugins"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|plugin| serde_json::from_value(plugin.clone()).ok())
+            .flat_map(|plugin| plugin_lines(&plugin)),
+    );
     if let Some(service) = status["service"]["summary"].as_str() {
         lines.push(format!("service: {service}"));
     }
@@ -193,6 +199,52 @@ fn summary(status: &Value) -> String {
         lines.push(format!("layout: the last change was not saved: {cause}"));
     }
     lines.join("\n")
+}
+
+fn plugin_lines(plugin: &ServerPluginStatus) -> Vec<String> {
+    let mut state = match &plugin.availability {
+        None => "running".to_owned(),
+        Some(availability) => availability.explanation().to_owned(),
+    };
+    if let Some(at) = plugin
+        .availability
+        .as_ref()
+        .and_then(|availability| availability.retry_at.as_ref())
+    {
+        state = format!("{state} It starts again at {at}.");
+    }
+    let details: Vec<_> = [
+        plugin.pid.map(|pid| format!("pid {pid}")),
+        plugin
+            .version
+            .as_ref()
+            .map(|version| format!("version {version}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !details.is_empty() {
+        state = format!("{state} ({})", details.join(", "));
+    }
+    let mut lines = vec![format!("plugin: {}: {state}", plugin.name)];
+    if !plugin.creators.is_empty() {
+        lines.push(format!("  creators: {}", plugin.creators.join(", ")));
+    }
+    if plugin.restarts > 0 {
+        lines.push(format!("  restarts: {}", plugin.restarts));
+    }
+    if plugin.update_pending {
+        lines.push("  update: a new version runs after the next restart".into());
+    }
+    if let Some(error) = &plugin.last_error {
+        let said = error
+            .plugin_message
+            .as_ref()
+            .map(|said| format!(" (the plugin said: \"{said}\")"))
+            .unwrap_or_default();
+        lines.push(format!("  last error: {}{said}", error.message));
+    }
+    lines
 }
 
 pub(super) fn only_the_local_server() -> Result<(PathBuf, PathBuf), CliError> {
@@ -214,6 +266,71 @@ pub(super) fn only_the_local_server() -> Result<(PathBuf, PathBuf), CliError> {
     Ok((home, endpoint))
 }
 
+fn status_told_by(client: &Server) -> Result<Value, CliError> {
+    let mut status = client.call("server.status", json!({}))?;
+    let layout = &client.call("host.status", json!({}))?["layout"];
+    let kept_aside = layout["notices"]
+        .as_array()
+        .is_some_and(|all| !all.is_empty());
+    if kept_aside || layout["write_error"].is_string() {
+        status["layout"] = layout.clone();
+    }
+    if is_local(client)
+        && let Some(service) = service_cmd::status_of_this_home()
+    {
+        status["service"] = service;
+    }
+    Ok(status)
+}
+
+fn sign_ins_that_wait(status: &Value) -> String {
+    let listens_on = |network: &Value| {
+        let addresses = network["addresses"].as_array().into_iter().flatten();
+        let addresses: Vec<_> = addresses.filter_map(Value::as_str).collect();
+        if addresses.is_empty() {
+            "  listen: none, started to connect out\n".to_owned()
+        } else {
+            format!("  listen: {}\n", addresses.join(", "))
+        }
+    };
+    let sign_in = |name: &str, network: &Value, listens: String| {
+        let text = |field: &str| network[field].as_str().filter(|text| !text.is_empty());
+        let link = text("auth_url").filter(|_| network["state"] == "needs_login")?;
+        let error = text("error").map(|error| format!("  error: {error}\n"));
+        Some(format!(
+            "network plugin: {name}: needs login\n{listens}  authenticate: {link}\n{}",
+            error.unwrap_or_default()
+        ))
+    };
+    let plugins = status["network_plugins"].as_array().into_iter().flatten();
+    plugins
+        .filter_map(|plugin| sign_in(plugin["network"].as_str()?, plugin, listens_on(plugin)))
+        .chain(sign_in("tailscale", &status["tailscale"], String::new()))
+        .collect()
+}
+
+fn start(asked: &super::host_cmd::StartArgs) -> Result<i32, CliError> {
+    let (home, endpoint) = only_the_local_server()?;
+    let adoption = super::host_cmd::started(&home, asked)?;
+    let client = open(endpoint.as_path()).map_err(|error| cli_error(&error))?;
+    if asked.json {
+        let mut status = status_told_by(&client)?;
+        status["started"] = json!(adoption.started);
+        super::print_json(&status)?;
+    } else {
+        println!(
+            "Paneflow server running at {} (pid {})",
+            paneflow_home::server_url(&endpoint),
+            adoption.identity.pid
+        );
+        print!(
+            "{}",
+            sign_ins_that_wait(&client.call("server.status", json!({}))?)
+        );
+    }
+    Ok(EXIT_OK)
+}
+
 pub(super) fn run(command: ServerCommand) -> Result<i32, CliError> {
     match command {
         ServerCommand::Status { human, .. } => {
@@ -221,19 +338,7 @@ pub(super) fn run(command: ServerCommand) -> Result<i32, CliError> {
                 Ok(client) => client,
                 Err(error) => return service_cmd::status_without_a_server(error, human),
             };
-            let mut status = client.call("server.status", json!({}))?;
-            let layout = &client.call("host.status", json!({}))?["layout"];
-            let kept_aside = layout["notices"]
-                .as_array()
-                .is_some_and(|all| !all.is_empty());
-            if kept_aside || layout["write_error"].is_string() {
-                status["layout"] = layout.clone();
-            }
-            if is_local(client)
-                && let Some(service) = service_cmd::status_of_this_home()
-            {
-                status["service"] = service;
-            }
+            let status = status_told_by(client)?;
             if human {
                 println!("{}", summary(&status));
             } else {
@@ -241,6 +346,7 @@ pub(super) fn run(command: ServerCommand) -> Result<i32, CliError> {
             }
             Ok(EXIT_OK)
         }
+        ServerCommand::Start(asked) => start(&asked),
         ServerCommand::Stop(asked) => stop(asked),
         ServerCommand::Logs(asked) => server_logs::run(asked),
         ServerCommand::Tailscale { action, json } => tailscale(action, json),
@@ -484,8 +590,9 @@ fn autostarts() -> bool {
         return *value;
     }
     match std::env::var(AUTOSTART_ENV).as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("" | "true") => true,
-        Ok("false") => false,
+        Err(std::env::VarError::NotPresent)
+        | Ok("" | "1" | "t" | "T" | "true" | "TRUE" | "True") => true,
+        Ok("0" | "f" | "F" | "false" | "FALSE" | "False") => false,
         _ => {
             eprintln!("paneflow: {AUTOSTART_ENV} is not true or false, so no server is started.");
             false
@@ -493,32 +600,30 @@ fn autostarts() -> bool {
     }
 }
 
+fn left_stopped(endpoint: &Path) -> String {
+    let disabled_by = if AUTOSTART.get() == Some(&false) {
+        "--autostart=false"
+    } else {
+        AUTOSTART_ENV
+    };
+    format!(
+        "no server is running at {}, and {disabled_by} disables autostart",
+        endpoint.display()
+    )
+}
+
 fn start_local(endpoint: &Path) -> Result<Server, CliError> {
-    let pane_endpoint = paneflow_home::pane_endpoint_for_current_home();
     let unreachable = |reason: String| {
         CliError::runtime(format!(
             "the Paneflow server on {} is not reachable: {reason}",
             endpoint.display()
         ))
     };
-    if pane_endpoint.as_deref() == Some(endpoint) {
-        return Err(unreachable(
-            "this pane's own endpoint did not answer".to_string(),
-        ));
-    }
     let home = paneflow_home::state_home().map_err(CliError::runtime)?;
     let controller = std::env::current_exe()
         .map_err(|error| unreachable(format!("cannot locate the paneflow executable: {error}")))?;
     if !autostarts() {
-        let disabled_by = if AUTOSTART.get() == Some(&false) {
-            "--autostart=false"
-        } else {
-            AUTOSTART_ENV
-        };
-        return Err(CliError::runtime(format!(
-            "no server is running at {}, and {disabled_by} disables autostart",
-            endpoint.display()
-        )));
+        return Err(CliError::runtime(left_stopped(endpoint)));
     }
     announcing_a_wait(&home, || {
         paneflow_bootstrap::host::ensure(&home, &controller, CLIENT_NAME)
@@ -530,11 +635,16 @@ fn start_local(endpoint: &Path) -> Result<Server, CliError> {
 pub(super) fn dial_stdio() -> io::Result<()> {
     let home = paneflow_home::state_home().map_err(io::Error::other)?;
     let endpoint = paneflow_home::host_endpoint_path(&home);
-    let connect = move || paneflow_wire::Duplex::connect(&endpoint, CALL_DEADLINE);
     let reach = move || {
+        let connect = || paneflow_wire::Duplex::connect(&endpoint, CALL_DEADLINE);
         connect().or_else(|error| {
             if !autostarts() {
-                return Err(error);
+                return Err(match error.kind() {
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                        io::Error::new(error.kind(), left_stopped(&endpoint))
+                    }
+                    _ => error,
+                });
             }
             paneflow_bootstrap::host::ensure(&home, &std::env::current_exe()?, CLIENT_NAME)
                 .map_err(|error| io::Error::other(error.to_string()))?;
@@ -550,12 +660,9 @@ pub(super) fn dial_stdio() -> io::Result<()> {
 }
 
 fn local_endpoint() -> Result<PathBuf, CliError> {
-    match paneflow_home::pane_endpoint_for_current_home() {
-        Some(own) => Ok(own),
-        None => paneflow_home::state_home()
-            .map(|home| paneflow_home::host_endpoint_path(&home))
-            .map_err(CliError::runtime),
-    }
+    paneflow_home::state_home()
+        .map(|home| paneflow_home::host_endpoint_path(&home))
+        .map_err(CliError::runtime)
 }
 
 fn local(start: bool) -> Result<Server, CliError> {
@@ -881,7 +988,7 @@ impl Server {
         }
         let deadline = deadline_of(method, &params);
         self.link
-            .call(method, params, deadline)
+            .call_once_placed(method, params, deadline)
             .map_err(|error| not_yet_confirmed(method, error))
     }
 
@@ -891,7 +998,7 @@ impl Server {
 
     pub(super) fn follow(&self, method: &str, params: Value) -> Result<Value, CliError> {
         self.link
-            .follow(method, params)
+            .follow_once_placed(method, params, CALL_DEADLINE)
             .map_err(|error| cli_error(&error))
     }
 
@@ -1071,6 +1178,56 @@ mod tests {
             assert!(prompt.contains("ends everything"));
             assert!(prompt.contains("Only programs that report Program Resume"));
         }
+    }
+
+    #[test]
+    fn the_status_shows_each_plugin_and_what_it_said_when_it_failed() {
+        let shown = summary(&json!({
+            "version": "1.0.0", "pid": 7, "started_at": "now", "session_count": 0,
+            "plugins": [
+                {"name": "shop", "pid": 12, "version": "2", "restarts": 1, "creators": ["cart", "till"],
+                 "update_pending": true},
+                {"name": "list",
+                 "availability": {"state": "unavailable", "reason": "plugin_failed",
+                                  "message": "The plugin could not start."},
+                 "last_error": {"message": "The plugin refused to start.",
+                                "plugin_message": "list.lua:2: a missing name", "at": "now"}},
+            ],
+        }));
+        assert!(
+            shown.ends_with(
+                "\nplugin: shop: running (pid 12, version 2)\n  creators: cart, till\n  \
+                 restarts: 1\n  update: a new version runs after the next restart\n\
+                 plugin: list: The plugin could not start.\n  last error: The plugin refused to start. \
+                 (the plugin said: \"list.lua:2: a missing name\")"
+            ),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_start_names_only_the_networks_that_wait_for_a_sign_in() {
+        let status = json!({
+            "network_plugins": [
+                {"network": "shop", "state": "needs_login", "addresses": ["shop://one", "shop://two"],
+                 "auth_url": "https://login.example.test/shop", "error": "expired"},
+                {"network": "away", "state": "needs_login", "auth_url": "https://login.example.test/away"},
+                {"network": "no-link", "state": "needs_login"},
+                {"network": "approval", "state": "needs_approval", "auth_url": "https://login.example.test/a"},
+                {"network": "up", "state": "running"},
+            ],
+            "tailscale": {"state": "needs_login", "auth_url": "https://login.example.test/t"},
+        });
+        assert_eq!(
+            sign_ins_that_wait(&status),
+            "network plugin: shop: needs login\n  listen: shop://one, shop://two\n  \
+             authenticate: https://login.example.test/shop\n  error: expired\n\
+             network plugin: away: needs login\n  listen: none, started to connect out\n  \
+             authenticate: https://login.example.test/away\n\
+             network plugin: tailscale: needs login\n  \
+             authenticate: https://login.example.test/t\n"
+        );
+        assert_eq!(sign_ins_that_wait(&json!({"pid": 7})), "");
     }
 
     #[test]

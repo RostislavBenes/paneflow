@@ -381,6 +381,38 @@ fn pin_a_finished_turn_notifies_unless_its_pane_is_under_the_user_eye(cx: &mut T
 }
 
 #[gpui::test]
+fn pin_a_crashed_agent_is_notified_with_the_code_windows_gave_it(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(pin_a_crashed_agent_is_notified_with_the_code_windows_gave_it) {
+        return;
+    }
+    let mut rig = Rig::mount(cx);
+    rig.workspace("alpha");
+    rig.cx.deactivate_window();
+    let session = rig.session_of("a").to_string();
+    crate::agents::notifications::forget_active_windows();
+    for told in [-1_073_741_819_i64, 0xC000_0005] {
+        crate::agents::notifications::take_offered_toasts();
+        rig.act(|app, _, cx| {
+            let crashed = json!({
+                "type": "event",
+                "session": session,
+                "kind": "ai.exit",
+                "tool": "claude",
+                "exit_code": told,
+                "agent": {"tool": "claude", "state": "errored"},
+            });
+            app.apply_host_agent_event(&crashed, cx);
+        });
+        let offered = crate::agents::notifications::take_offered_toasts();
+        assert_eq!(offered.len(), 1, "{told}: {offered:?}");
+        assert!(
+            offered[0].body.ends_with("exited with code 0xC0000005"),
+            "{told}: {offered:?}"
+        );
+    }
+}
+
+#[gpui::test]
 fn pin_an_agent_that_failed_and_exited_during_a_link_cut_notifies_once(cx: &mut TestAppContext) {
     if super::ran_in_its_own_home(
         pin_an_agent_that_failed_and_exited_during_a_link_cut_notifies_once,
@@ -1084,11 +1116,14 @@ fn pin_a_row_badges_done_blocked_and_error_and_a_muted_idle_row_shows_volume_x(
 }
 
 #[gpui::test]
-fn pin_a_row_shows_one_icon_the_program_of_its_focused_pane(cx: &mut TestAppContext) {
-    if super::ran_in_its_own_home(pin_a_row_shows_one_icon_the_program_of_its_focused_pane) {
+fn pin_a_row_stacks_the_program_icons_of_its_panes(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(pin_a_row_stacks_the_program_icons_of_its_panes) {
         return;
     }
     let mut shown = Shown::mount(cx);
+    shown.draw();
+    let single = shown.cx.debug_bounds("sidebar-pane-fan").expect("one pane");
+    assert_eq!(single.size, gpui::size(px(24.), px(20.)));
     shown.split();
     shown.split();
     shown.draw();
@@ -1096,11 +1131,43 @@ fn pin_a_row_shows_one_icon_the_program_of_its_focused_pane(cx: &mut TestAppCont
         .cx
         .debug_bounds("sidebar-pane-fan")
         .expect("the row draws its icon");
+    assert_eq!(fan, single, "a stack takes the room of one icon");
+    shown.split();
+    shown.split();
+    shown.draw();
+    assert_eq!(shown.cx.debug_bounds("sidebar-pane-fan"), Some(fan));
+    assert!(shown.cx.debug_bounds("sidebar-pane-fan-card-2").is_some());
     assert!(
-        fan.size.width <= px(21.),
-        "three panes draw one icon, not a fan: {:?}",
-        fan.size.width
+        shown.cx.debug_bounds("sidebar-pane-fan-card-3").is_none(),
+        "five panes show three cards"
     );
+    for pane in 0..5 {
+        let terminal = shown.terminal(0, pane);
+        shown.report(
+            &terminal,
+            json!({"program_records": [record("", "blocked", 1)]}),
+        );
+        assert!(
+            shown
+                .cx
+                .debug_bounds("sidebar-pane-fan-needs-input-dot")
+                .is_some(),
+            "pane {pane} flags the row with or without a card"
+        );
+        shown.report(&terminal, json!({"program_records": []}));
+        assert!(
+            shown
+                .cx
+                .debug_bounds("sidebar-pane-fan-needs-input-dot")
+                .is_none()
+        );
+    }
+    let title = shown
+        .cx
+        .debug_bounds("sidebar-tab-title")
+        .expect("visible tab title");
+    assert_eq!(title.center().y + px(1.), fan.center().y);
+    assert_eq!(title.left() - fan.right(), px(6.));
     let terminal = shown.terminal(0, 2);
     let program = |shown: &mut Shown<'_>| {
         let terminal = terminal.clone();

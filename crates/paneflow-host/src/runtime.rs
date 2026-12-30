@@ -54,6 +54,7 @@ const FORCE_SIGNAL_AGAIN_AFTER: Duration = Duration::from_millis(250);
 #[cfg(windows)]
 const TREE_TERMINATE_WAIT: Duration = Duration::from_millis(250);
 pub const FINAL_TEXT_MAX_BYTES: usize = 512 * 1024;
+pub const LAST_SCREEN_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const STARTUP_DEADLINE: Duration = Duration::from_secs(10);
 pub const STOP_BUDGET: Duration = Duration::from_secs(5);
 pub(crate) const DEFAULT_CELL: CellSize = CellSize {
@@ -84,7 +85,6 @@ pub struct SpawnSpec {
     pub cell: Option<CellSize>,
     pub xt_checksum: XtChecksum,
     pub session: Option<paneflow_config::schema::SessionId>,
-    pub sandbox: Option<crate::sandbox::SandboxPlan>,
     pub program_resume: Option<crate::program_resume::PaneToken>,
     pub drawn: Option<DrawnProgram>,
     pub far: Option<Arc<crate::far::Far>>,
@@ -112,12 +112,12 @@ pub struct CompletedRecord {
     pub final_offset: u64,
     pub complete: bool,
     pub text: String,
+    pub screen: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub enum RuntimeNotice {
-    SandboxFolderOpened(PathBuf),
-    ChildStarting,
+    ChildStarting(Option<paneflow_peer::StartBound>),
     ChildStarted(paneflow_peer::PaneLeader),
     Title(String, Option<crate::pane_facts::ProcessRef>),
     WorkingDirectory(String, Option<crate::pane_facts::ProcessRef>),
@@ -505,14 +505,7 @@ impl Shared {
         })
     }
 
-    fn contain(
-        &self,
-        pid: u32,
-        session: Option<&paneflow_config::schema::SessionId>,
-        generation: SessionGeneration,
-        sandboxed: bool,
-    ) {
-        let containment = crate::peer::PaneContainment::of(pid, session, generation, sandboxed);
+    fn contain(&self, containment: crate::peer::PaneContainment) {
         *self
             .containment
             .lock()
@@ -1284,7 +1277,6 @@ struct Session {
     reader_eof: bool,
     exit: Option<ExitOutcome>,
     exit_published: bool,
-    sandbox_hold: Option<crate::sandbox::FolderHold>,
     descendants_unresolved: usize,
     generation: SessionGeneration,
     observer: RuntimeObserver,
@@ -1525,7 +1517,7 @@ fn new_terminal(spec: &SpawnSpec) -> Result<ghostty::DisplayTerminal, String> {
     let size = window_size(spec.cols, spec.rows, cell)
         .map_err(|e| format!("invalid terminal size: {e}"))?;
     let setup = EngineSetup::of(spec);
-    if let Some(far) = &spec.far {
+    if let Some(far) = spec.far.as_ref().filter(|far| !far.snapshot().is_empty()) {
         return setup.remote_terminal(far.snapshot(), size, cell, spec.appearance.as_ref());
     }
     setup.prepare(setup.empty_terminal(size)?, spec.appearance.as_ref())
@@ -1542,16 +1534,16 @@ struct Started {
     master: Box<dyn portable_pty::MasterPty + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     child_pid: u32,
-    sandbox_hold: Option<crate::sandbox::FolderHold>,
 }
 
 fn start_far(spec: &SpawnSpec, far: &Arc<crate::far::Far>, observer: &RuntimeObserver) -> Started {
-    observer(RuntimeNotice::ChildStarting);
+    observer(RuntimeNotice::ChildStarting(
+        paneflow_peer::StartBound::now(),
+    ));
     let started = Started {
         master: Box::new(crate::far::FarPty(Arc::clone(far))),
         child: Box::new(crate::far::FarChild(Arc::clone(far))),
         child_pid: 0,
-        sandbox_hold: None,
     };
     if let Err(error) = started.master.resize(pty_size(
         spec.cols,
@@ -1573,47 +1565,19 @@ fn start_child(
     observer: &RuntimeObserver,
 ) -> Result<Started, String> {
     let cell = spec.cell.unwrap_or(DEFAULT_CELL);
+    hold_at_test_gate(&spec.env, "PANEFLOW_TEST_CONSOLE_GATE");
     let pair = crate::pty::open(pty_size(spec.cols, spec.rows, cell))
         .map_err(|e| format!("failed to open a native PTY: {e}"))?;
-    let mut hold = None;
-    let (program, args, sandbox_env, cwd) = match &spec.sandbox {
-        Some(plan) => {
-            let wrapped = plan.wrap(&spec.shell, &spec.args)?;
-            log::debug!(
-                "paneflow-host: session {} runs sandboxed under {}",
-                plan.session,
-                plan.describe()
-            );
-            hold = Some(plan.hold_folder(&wrapped)?);
-            observer(RuntimeNotice::SandboxFolderOpened(wrapped.folder.clone()));
-            let cwd = if cfg!(unix) {
-                wrapped.folder
-            } else {
-                spec.cwd.clone()
-            };
-            (wrapped.program, wrapped.args, wrapped.env, cwd)
-        }
-        None => (
-            spec.shell.clone(),
-            spec.args.clone(),
-            Vec::new(),
-            spec.cwd.clone(),
-        ),
-    };
-    let mut command = CommandBuilder::new(&program);
-    command.args(&args);
-    command.cwd(&cwd);
+    let mut command = CommandBuilder::new(&spec.shell);
+    command.args(&spec.args);
+    command.cwd(&spec.cwd);
     for key in crate::env::inherited_env_keys_to_strip() {
         command.env_remove(&key);
     }
     for key in &spec.unset_env {
         command.env_remove(key);
     }
-    for (key, value) in spec
-        .env
-        .iter()
-        .chain(sandbox_env.iter().map(|(key, value)| (key, value)))
-    {
+    for (key, value) in &spec.env {
         command.env(key, value);
     }
     if let Some(token) = &spec.program_resume {
@@ -1635,19 +1599,15 @@ fn start_child(
         std::thread::sleep(delay);
     }
     hold_at_test_gate(&spec.env, "PANEFLOW_TEST_SPAWN_GATE");
-    observer(RuntimeNotice::ChildStarting);
+    observer(RuntimeNotice::ChildStarting(start_bound(&spec.env)));
     hold_at_test_gate(&spec.env, "PANEFLOW_TEST_CHILD_START_GATE");
-    let child = pair
-        .slave
-        .spawn_command(command)
-        .map_err(|e| format!("failed to spawn {program} in the PTY: {e}"))?;
-    let child_pid = child.process_id().unwrap_or(0);
-    shared.contain(
-        child_pid,
-        spec.session.as_ref(),
-        generation,
-        spec.sandbox.is_some(),
-    );
+    let crate::peer::PaneStart {
+        child,
+        pid: child_pid,
+        containment,
+    } = crate::peer::start_contained(&pair, command, spec.session.as_ref(), generation)
+        .map_err(|e| format!("failed to spawn {} in the PTY: {e}", spec.shell))?;
+    shared.contain(containment);
     #[cfg(unix)]
     shared.watch_foreground_of(pair.master.as_ref());
     if let (Some(session), Some(started_at)) =
@@ -1668,7 +1628,6 @@ fn start_child(
         master: pair.master,
         child,
         child_pid,
-        sandbox_hold: hold,
     })
 }
 
@@ -1697,7 +1656,6 @@ fn start(
         master,
         child,
         child_pid,
-        sandbox_hold,
     } = match &spec.far {
         Some(far) => start_far(&spec, far, &observer),
         None => start_child(&spec, generation, shared, &observer)?,
@@ -1707,8 +1665,8 @@ fn start(
         .then(|| crate::program_resume::unreadable_start_time_notice(child_pid));
     let mut session = Session {
         image_sources: Arc::new(match &spec.far {
-            Some(_) => ImageSources::only_in(Vec::new()),
-            None => ImageSources::of(spec.sandbox.as_ref()),
+            Some(_) => ImageSources::on_another_host(),
+            None => ImageSources::everywhere(vec![std::env::temp_dir()]),
         }),
         far: spec.far.clone(),
         master: Some(master),
@@ -1721,7 +1679,6 @@ fn start(
         resume_origin,
         resume_token: spec.program_resume.clone(),
         resume_unavailable,
-        sandbox_hold,
         ..Session::around(&spec, terminal, generation, listing_wake, shared, observer)
     };
     session.request_listing(Instant::now());
@@ -1783,7 +1740,7 @@ impl Session {
             rest: Rest::of(spec),
             images: ImageRelay::default(),
             unsent_replies: Vec::new(),
-            image_sources: Arc::new(ImageSources::of(spec.sandbox.as_ref())),
+            image_sources: Arc::new(ImageSources::everywhere(vec![std::env::temp_dir()])),
             image_read: None,
             stuck_read: None,
             unfed: Vec::new(),
@@ -1823,7 +1780,6 @@ impl Session {
             reader_eof: false,
             exit: None,
             exit_published: false,
-            sandbox_hold: None,
             descendants_unresolved: 0,
             generation,
             observer,
@@ -1897,10 +1853,6 @@ fn resume_origin(
         },
         process_session: shared.process_session(),
         spawn_cwd: spec.cwd.display().to_string(),
-        sandbox: spec
-            .sandbox
-            .as_ref()
-            .map(crate::program_resume::sandbox_stamp),
         helper_dir: spec.env.get(crate::program_resume::HELPER_DIR_ENV).cloned(),
         #[cfg(windows)]
         job: shared.pane_job(),
@@ -1964,11 +1916,7 @@ fn wire_pty(
     .map_err(|e| format!("failed to clone the PTY reader: {e}"))?;
     let mut written_to = match far {
         Some(far) => WrittenTo::Far(Arc::clone(far)),
-        None => WrittenTo::Pty(
-            master
-                .take_writer()
-                .map_err(|e| format!("failed to take the PTY writer: {e}"))?,
-        ),
+        None => WrittenTo::program_of(master)?,
     };
     let reader_shared = Arc::clone(&shared);
     let accounting = shared;
@@ -2006,26 +1954,110 @@ fn read_pty(mut reader: Box<dyn Read + Send>, tx: SyncSender<Message>, shared: A
 
 struct PtyInput {
     bytes: Vec<u8>,
+    by_the_user: bool,
     far_program: Option<u64>,
     report: Report,
     at: Instant,
 }
 
+struct InputQueue<'a> {
+    rx: &'a Receiver<PtyInput>,
+    came_early: VecDeque<PtyInput>,
+    #[cfg(any(target_os = "macos", test))]
+    shared: &'a Shared,
+}
+
+impl InputQueue<'_> {
+    fn next(&mut self) -> Option<PtyInput> {
+        self.came_early.pop_front().or_else(|| self.rx.recv().ok())
+    }
+
+    fn try_next(&mut self) -> Option<PtyInput> {
+        self.came_early
+            .pop_front()
+            .or_else(|| self.rx.try_recv().ok())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn forget_what_came_early(&mut self) {
+        for input in self.came_early.drain(..) {
+            self.shared.input_left_the_queue(input.bytes.len());
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl crate::paced_input::Arrivals for InputQueue<'_> {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn next_within(&mut self, pause: Duration) -> crate::paced_input::Arrival {
+        use crate::paced_input::Arrival;
+        match self.rx.recv_timeout(pause) {
+            Ok(input) => {
+                let arrival = Arrival::Input {
+                    only_byte: match input.bytes[..] {
+                        [byte] => Some(byte),
+                        _ => None,
+                    },
+                };
+                self.came_early.push_back(input);
+                arrival
+            }
+            Err(RecvTimeoutError::Timeout) => Arrival::Nothing,
+            Err(RecvTimeoutError::Disconnected) => Arrival::Closed,
+        }
+    }
+
+    fn take_last(&mut self) {
+        if let Some(input) = self.came_early.pop_back() {
+            self.shared.input_left_the_queue(input.bytes.len());
+        }
+    }
+}
+
 enum WrittenTo {
     Pty(Box<dyn Write + Send>),
+    #[cfg(any(target_os = "macos", test))]
+    Paced(crate::paced_input::PacedInput<Box<dyn crate::paced_input::Terminal + Send>>),
     Far(Arc<crate::far::Far>),
 }
 
 impl WrittenTo {
-    fn write(&mut self, input: PtyInput) -> std::io::Result<()> {
+    fn program_of(master: &(dyn portable_pty::MasterPty + Send)) -> Result<Self, String> {
+        let writer = master
+            .take_writer()
+            .map_err(|e| format!("failed to take the PTY writer: {e}"))?;
+        #[cfg(target_os = "macos")]
+        if let Some(descriptor) = master.as_raw_fd() {
+            let descriptor = unsafe { std::os::fd::BorrowedFd::borrow_raw(descriptor) };
+            let terminal = crate::paced_input::OpenTerminal::new(descriptor, writer)
+                .map_err(|e| format!("failed to share the PTY with its writer: {e}"))?;
+            let paced = crate::paced_input::PacedInput::new(Box::new(terminal) as Box<_>);
+            return Ok(Self::Paced(paced));
+        }
+        Ok(Self::Pty(writer))
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(unused_variables))]
+    fn write(&mut self, input: PtyInput, later: &mut InputQueue<'_>) -> std::io::Result<()> {
         match self {
+            #[cfg(any(target_os = "macos", test))]
+            Self::Paced(paced) => {
+                let sent = paced.write(&crate::pty::program_input(&input.bytes), later)?;
+                if sent == crate::paced_input::Sent::CutShortByASignal {
+                    later.forget_what_came_early();
+                }
+                Ok(())
+            }
             Self::Pty(writer) => writer
                 .write_all(&crate::pty::program_input(&input.bytes))
                 .and_then(|()| writer.flush()),
             Self::Far(far) => far.type_in(crate::far::Typed {
                 program: input.far_program.unwrap_or_else(|| far.program()),
                 at: input.at,
-                by_the_user: is_user_input(&input.bytes),
+                by_the_user: input.by_the_user,
                 bytes: input.bytes,
                 reports: vec![input.report],
             }),
@@ -2034,18 +2066,24 @@ impl WrittenTo {
 }
 
 fn write_pty_queue(to: &mut WrittenTo, rx: &Receiver<PtyInput>, shared: &Shared) {
-    while let Ok(input) = rx.recv() {
+    let mut queue = InputQueue {
+        rx,
+        came_early: VecDeque::new(),
+        #[cfg(any(target_os = "macos", test))]
+        shared,
+    };
+    while let Some(input) = queue.next() {
         let count = input.bytes.len();
         #[cfg(any(test, feature = "test-support"))]
         shared.input_gate.pass();
-        let written = to.write(input);
+        let written = to.write(input, &mut queue);
         shared.input_left_the_queue(count);
         if let Err(error) = written {
             log::debug!("paneflow-host: PTY write failed, closing the input queue: {error}");
             break;
         }
     }
-    while let Ok(input) = rx.try_recv() {
+    while let Some(input) = queue.try_next() {
         shared.input_left_the_queue(input.bytes.len());
     }
 }
@@ -2459,12 +2497,13 @@ impl Session {
         }
         if let Some(line) = &self.drawn {
             line.reply(replies);
-        } else if let Err(error) = write_pty(
+        } else if let Err(error) = queue_for_pty(
             &mut self.writer,
             &self.shared,
             self.far.as_deref(),
             replies,
             Report::default(),
+            false,
         ) {
             log::debug!("paneflow-host: terminal reply to the PTY failed: {error}");
         }
@@ -3216,23 +3255,7 @@ impl Session {
         };
         self.shared.set_unverified(None);
         self.exit_published = true;
-        self.leave_the_sandbox();
         (self.observer)(RuntimeNotice::Exited(outcome));
-    }
-
-    fn leave_the_sandbox(&mut self) {
-        let was_sandboxed = self.sandbox_hold.take().is_some();
-        #[cfg(not(windows))]
-        let _ = was_sandboxed;
-        #[cfg(windows)]
-        if was_sandboxed
-            && let Some(job) = self.shared.pane_job()
-            && let Err(error) = job.let_programs_outlive_this_process()
-        {
-            log::warn!(
-                "paneflow-host: the programs a sandboxed pane leaves running end with this server: {error}"
-            );
-        }
     }
 
     fn record_exit(&mut self, outcome: ExitOutcome) {
@@ -3348,6 +3371,14 @@ impl Session {
             .and_then(|terminal| text(terminal).ok())
             .map(|text| bounded_final_text(text, FINAL_TEXT_MAX_BYTES))
             .unwrap_or_default();
+        let screen = self.terminal.as_mut().and_then(|terminal| {
+            terminal
+                .latest_replay_within(LAST_SCREEN_MAX_BYTES)
+                .inspect_err(|error| {
+                    log::warn!("paneflow-host: a last screen keeps only its text: {error}");
+                })
+                .ok()
+        });
         self.shared.stream.finish();
         let final_offset = self.shared.stream.end_offset();
         self.retire_terminal();
@@ -3358,6 +3389,7 @@ impl Session {
             final_offset,
             complete: complete && self.reader_eof,
             text,
+            screen,
         }));
     }
 
@@ -3432,7 +3464,9 @@ impl Session {
 
     fn signal_tree(&mut self, force: bool, deadline: Instant) {
         if let Some(far) = &self.far {
-            far.end();
+            if self.exit.is_none() || !self.unattended {
+                far.end();
+            }
             return;
         }
         let Some(tree) = &mut self.process_tree.0 else {
@@ -3623,6 +3657,18 @@ fn write_pty(
     bytes: Vec<u8>,
     report: Report,
 ) -> std::io::Result<usize> {
+    let by_the_user = is_user_input(&bytes);
+    queue_for_pty(writer, shared, far, bytes, report, by_the_user)
+}
+
+fn queue_for_pty(
+    writer: &mut Option<Sender<PtyInput>>,
+    shared: &Shared,
+    far: Option<&crate::far::Far>,
+    bytes: Vec<u8>,
+    report: Report,
+    by_the_user: bool,
+) -> std::io::Result<usize> {
     let Some(sender) = writer.as_ref() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
@@ -3656,6 +3702,7 @@ fn write_pty(
     };
     let input = PtyInput {
         bytes,
+        by_the_user,
         far_program,
         report,
         at: Instant::now(),
@@ -3804,6 +3851,19 @@ fn test_delay(_env: &BTreeMap<String, String>, _name: &str) -> Option<Duration> 
 }
 
 #[cfg(debug_assertions)]
+fn start_bound(env: &BTreeMap<String, String>) -> Option<paneflow_peer::StartBound> {
+    if env.contains_key("PANEFLOW_TEST_CHILD_START_UNDATED") {
+        return None;
+    }
+    paneflow_peer::StartBound::now()
+}
+
+#[cfg(not(debug_assertions))]
+fn start_bound(_env: &BTreeMap<String, String>) -> Option<paneflow_peer::StartBound> {
+    paneflow_peer::StartBound::now()
+}
+
+#[cfg(debug_assertions)]
 fn hold_at_test_gate(env: &BTreeMap<String, String>, name: &str) {
     let Some(gate) = env.get(name).map(std::path::Path::new) else {
         return;
@@ -3824,6 +3884,7 @@ pub(crate) mod tests {
     use crate::image_relay::IMAGE_BYTES;
 
     mod images;
+    mod long_input;
     mod rest;
 
     #[test]
@@ -4057,7 +4118,6 @@ pub(crate) mod tests {
             cell: None,
             xt_checksum: XtChecksum::default(),
             session: None,
-            sandbox: None,
             drawn: None,
             program_resume: None,
             far: None,
@@ -5090,7 +5150,7 @@ pub(crate) mod tests {
         );
         assert!(secret.exists());
 
-        session.image_sources = Arc::new(ImageSources::only_in(vec![folder.path().join("own")]));
+        session.image_sources = Arc::new(ImageSources::on_another_host());
         session.feed(&named_image("a=T,f=100,t=f,i=7", &png_path));
         assert!(shown_images(session.terminal.as_ref().unwrap()).is_empty());
     }
@@ -6496,7 +6556,6 @@ pub(crate) mod tests {
                 },
                 process_session: None,
                 spawn_cwd: "/".into(),
-                sandbox: None,
                 #[cfg(windows)]
                 job: None,
                 helper_dir: None,

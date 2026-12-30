@@ -1,6 +1,6 @@
-use super::{Revision, aimed_input};
+use super::{Revision, dropped_flags};
 
-pub(super) const REVISION: u32 = aimed_input::REVISION + 1;
+pub(super) const REVISION: u32 = dropped_flags::REVISION + 1;
 
 pub(super) fn revision() -> Revision {
     Revision {

@@ -155,13 +155,24 @@ impl PaneFlowApp {
         if roots.is_empty() {
             return;
         }
-        cx.background_spawn(smol::unblock(move || {
-            for root in roots {
-                if let Err(error) = crate::workspace::worktree::prune(&root) {
+        let pruned = smol::unblock(move || {
+            let prune = |root: PathBuf| match crate::workspace::worktree::prune(&root) {
+                Ok(kept) => kept,
+                Err(error) => {
                     log::debug!("worktree prune skipped for {}: {error}", root.display());
+                    Vec::new()
                 }
-            }
-        }))
+            };
+            roots.into_iter().flat_map(prune).collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let kept = pruned.await;
+            let _ = this.update(cx, |app, cx| {
+                for told in kept {
+                    app.show_toast(told, cx);
+                }
+            });
+        })
         .detach();
     }
 
@@ -296,26 +307,6 @@ impl PaneFlowApp {
                     RESTORE_REPROBE_INTERVAL.as_secs()
                 );
                 smol::Timer::after(RESTORE_REPROBE_INTERVAL).await;
-            }
-        })
-        .detach();
-    }
-
-    pub(crate) fn report_an_unreadable_sandbox_list(&self, cx: &mut Context<Self>) {
-        let Some(home) = paneflow_home::paneflow_home() else {
-            return;
-        };
-        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let notice =
-                smol::unblock(move || crate::sandbox_panes::unreadable_list_notice(&home)).await;
-            if let Some(notice) = notice {
-                let _ = this.update(cx, |_, cx| {
-                    show_session_message(
-                        "Paneflow cannot read its list of sandboxed folders",
-                        &notice,
-                        cx,
-                    )
-                });
             }
         })
         .detach();
@@ -526,32 +517,6 @@ pub(crate) fn persisted_expanded_paths(cwd: &str, expanded: &[PathBuf]) -> Vec<S
     paths
 }
 
-pub(crate) fn show_session_message(title: &str, detail: &str, cx: &mut Context<PaneFlowApp>) {
-    let title = title.to_string();
-    let detail = detail.to_string();
-    cx.defer(move |cx| {
-        for handle in cx.windows() {
-            if let Some(main) = handle.downcast::<PaneFlowApp>() {
-                let _ = main.update(cx, |_, window, cx| {
-                    window.activate_window();
-                    let answer = window.prompt(
-                        gpui::PromptLevel::Critical,
-                        &title,
-                        Some(&detail),
-                        &["OK"],
-                        cx,
-                    );
-                    cx.spawn(async move |_, _| {
-                        let _ = answer.await;
-                    })
-                    .detach();
-                });
-                break;
-            }
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,47 +553,6 @@ mod tests {
         assert_eq!(
             persisted_expanded_paths(&cwd, &paths),
             vec![expected_a, expected_z]
-        );
-    }
-
-    #[gpui::test]
-    fn a_sandboxed_terminal_keeps_only_its_sandbox_and_its_folder_in_the_layout(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::AppContext;
-
-        let cx = cx.add_empty_window();
-        let kept = std::collections::HashMap::from([
-            (
-                paneflow_config::schema::SANDBOX_REQUEST_ENV.to_string(),
-                paneflow_config::schema::SANDBOX_REQUEST_PANEFLOW_UNIX_SCOPE.to_string(),
-            ),
-            (
-                paneflow_config::schema::SANDBOX_FOLDER_ENV.to_string(),
-                "/work/app".to_string(),
-            ),
-        ]);
-        let terminal = cx.new(|cx| {
-            let mut view = crate::terminal::TerminalView::display_only_for_test(1, cx);
-            let mut launched = kept.clone();
-            launched.insert(
-                "AGENT_TOKEN".to_string(),
-                "kept-out-of-session-json".to_string(),
-            );
-            view.launched_with_env_for_test(launched);
-            view
-        });
-        let pane = cx.new(|cx| crate::pane_group::PaneGroup::new(terminal, 1, cx));
-        let node = cx
-            .update(|_, cx| crate::layout::LayoutTree::Leaf(pane).serialize_without_scrollback(cx));
-
-        let paneflow_config::schema::LayoutNode::Pane { surfaces } = node else {
-            panic!("expected a pane");
-        };
-        assert_eq!(
-            surfaces[0].env,
-            Some(kept),
-            "the restore relaunches the pane sandboxed in its folder, and no other launch variable reaches the disk"
         );
     }
 

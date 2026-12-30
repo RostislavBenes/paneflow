@@ -19,6 +19,7 @@ use crate::manifest::{
     HostedSessionRuntime, MANIFEST_SCHEMA_VERSION, ManifestError, SessionLaunch, SessionLifecycle,
     SessionManifest, now_ms, read_manifest, write_atomically,
 };
+use crate::pane_folder::FolderThere;
 use crate::persistence::{
     ManifestRevision, PersistError, Persistence, QueueReport, QueuedWrite, SessionPersistence,
     WriteClass,
@@ -41,7 +42,7 @@ mod staging;
 mod terminal_reads;
 mod types;
 
-pub use announcement_book::{Announced, Take};
+pub use announcement_book::{Announced, Asked, Hold, Take};
 pub use program_feed::{PROGRAM_NEWS_FRAME, ProgramFeed, ProgramNews};
 pub use resume::{ReportedAttempt, attempt_failure_reason, parse_attempt_failure};
 pub use saved_sessions::{RestoreEnd, RestoreTicket, SessionLook};
@@ -136,7 +137,7 @@ impl From<paneflow_peer::Membership> for Placement {
 
 enum LaunchChild {
     NotStarted,
-    Starting,
+    Starting(Option<paneflow_peer::StartBound>),
     Started(paneflow_peer::PaneLeader),
 }
 
@@ -144,7 +145,17 @@ impl LaunchChild {
     fn leader(&self) -> Option<&paneflow_peer::PaneLeader> {
         match self {
             Self::Started(leader) => Some(leader),
-            Self::NotStarted | Self::Starting => None,
+            Self::NotStarted | Self::Starting(_) => None,
+        }
+    }
+
+    fn may_have_started(&self, (pid, started_at): (u32, u64)) -> bool {
+        match self {
+            Self::NotStarted => false,
+            Self::Starting(bound) => bound
+                .as_ref()
+                .is_none_or(|bound| !bound.is_after(pid, started_at)),
+            Self::Started(_) => true,
         }
     }
 }
@@ -177,6 +188,7 @@ struct EndedStream {
 struct QueuedFinalText {
     generation: SessionGeneration,
     text: Arc<str>,
+    screen: Option<Arc<str>>,
 }
 
 type QueuedFinalTextSlot = Arc<Mutex<Option<QueuedFinalText>>>;
@@ -202,6 +214,14 @@ struct SessionRecord {
     awaits_restore: Option<OperationId>,
     stays_stopped: bool,
     remote_close_queued: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AwaitedText {
+    Recorded,
+    Replaced,
+    Late,
+    Never,
 }
 
 enum ReadText {
@@ -251,7 +271,7 @@ impl SessionRecord {
             .manifest
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .current_cwd
+            .reported_folder()
             .is_some();
         TerminalSignals {
             size: Some(self.size()),
@@ -403,10 +423,8 @@ pub struct SessionHost {
     helper_dir: Option<PathBuf>,
     worker_lane: std::sync::OnceLock<Arc<dyn crate::worker_lane::WorkerLane>>,
     control_shared: std::sync::OnceLock<Arc<crate::server::api_lane::ControlShared>>,
-    pane_endpoints: crate::pane_endpoint::PaneEndpoints,
     agent_sockets: crate::agent_socket::Agents,
     genuine_callers: crate::genuine::GenuineCallers,
-    sandbox_helper: Mutex<Option<PathBuf>>,
     submit_paste_delay: std::time::Duration,
     spawn_settings: Mutex<SpawnSettings>,
     elevated: AtomicBool,
@@ -427,7 +445,7 @@ pub struct SessionHost {
     #[cfg(test)]
     checkpoint_estimate_floor: AtomicUsize,
     weak: Weak<Self>,
-    _owner: OwnerLock,
+    owner: Arc<OwnerLock>,
 }
 
 pub struct ForwardedSshAgent {
@@ -439,15 +457,6 @@ pub const INACTIVE_ROWS_PER_WORKSPACE: usize = 5;
 pub(crate) const FINISHED_RECORD_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 
 const INTERRUPTED_RECORD_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-
-const ENDING_PROGRAMS_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
-
-fn sandboxed_pane_is_open_in(folder: &Path) -> String {
-    format!(
-        "a sandboxed pane is open in {}; close it first",
-        folder.display()
-    )
-}
 
 fn record_max_age_ms(lifecycle: &SessionLifecycle) -> Option<u64> {
     match lifecycle {
@@ -613,7 +622,8 @@ impl SessionHost {
                 crate::program_resume::TOKEN_ENV
             );
         }
-        let persistence = Persistence::start(home).map_err(|error| {
+        let owner = Arc::new(owner);
+        let persistence = Persistence::start_owning(home, Arc::clone(&owner)).map_err(|error| {
             HostError::Storage(format!("cannot start the persistence service: {error}"))
         })?;
         let host = Arc::new_cyclic(|weak| Self {
@@ -628,7 +638,7 @@ impl SessionHost {
             announcements: Mutex::default(),
             resume_notices: resume_notices::ResumeNotices::default(),
             launch_slots: std::sync::Condvar::new(),
-            machines: crate::far::Machines::default(),
+            machines: crate::far::Machines::of(weak.clone()),
             transfers: crate::transfers::Transfers::new(home),
             completed_records: std::sync::Condvar::new(),
             shutdown_attempts: AtomicU64::new(0),
@@ -641,10 +651,8 @@ impl SessionHost {
             helper_dir,
             worker_lane: std::sync::OnceLock::new(),
             control_shared: std::sync::OnceLock::new(),
-            pane_endpoints: crate::pane_endpoint::PaneEndpoints::default(),
             agent_sockets: crate::agent_socket::Agents::new(),
             genuine_callers: crate::genuine::GenuineCallers::for_home(home),
-            sandbox_helper: Mutex::new(None),
             submit_paste_delay,
             spawn_settings: Mutex::new(SpawnSettings::default()),
             elevated: AtomicBool::new(elevated),
@@ -665,11 +673,9 @@ impl SessionHost {
             checkpoint_estimate_floor: AtomicUsize::new(0),
             port_watch: crate::port_watch::PortWatch::new(),
             weak: weak.clone(),
-            _owner: owner,
+            owner,
         });
-        crate::pane_endpoint::remove_stale_pane_dirs(home);
         host.adopt_previous_records(host.opens_by);
-        crate::sandbox::close_folders_soon(home, true);
         host.trim_terminated_records();
         host.write_instance_record(host.opens_by)?;
         crate::viewport_scan::spawn(&host);
@@ -730,37 +736,17 @@ impl SessionHost {
     }
 
     pub fn run_maintenance(&self) {
-        crate::sandbox::close_folders_soon(&self.home, false);
         self.trim_terminated_records();
         if let Some(shared) = self.control_shared.get() {
             shared.sweep_streams();
         }
-        let evicted = crate::cold_text::enforce_budget(
-            &self.home,
-            crate::cold_text::COLD_TEXT_BUDGET_BYTES,
-            |session| self.is_a_pane_without_a_sandbox(session),
-        );
+        let evicted =
+            crate::cold_text::enforce_budget(&self.home, crate::cold_text::COLD_TEXT_BUDGET_BYTES);
         if evicted > 0 {
             log::info!(
                 "paneflow-host: evicted {evicted} final output file(s) past the cold budget"
             );
         }
-    }
-
-    pub(crate) fn is_a_pane_without_a_sandbox(&self, session: &std::ffi::OsStr) -> bool {
-        session
-            .to_str()
-            .and_then(|name| SessionId::parse(name).ok())
-            .and_then(|session| {
-                let sessions = self.lock_sessions();
-                let manifest = Arc::clone(&sessions.get(&session)?.manifest);
-                drop(sessions);
-                let manifest = manifest
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                Some(!manifest.launch.sandbox)
-            })
-            .unwrap_or(false)
     }
 
     pub fn wake_followers(&self) {
@@ -945,7 +931,12 @@ impl SessionHost {
             .collect()
     }
 
+    pub fn own_home_until_this_process_ends(&self) {
+        std::mem::forget(Arc::clone(&self.owner));
+    }
+
     pub fn retire(&self) {
+        let write_by = Instant::now() + self.timings.critical_write_deadline;
         let path = paneflow_home::host_instance_record_path_in(&self.home);
         let removed =
             self.persistence
@@ -962,7 +953,15 @@ impl SessionHost {
         match removed {
             Ok(Ok(())) => {}
             Ok(Err(error)) => log::warn!("paneflow-host: {error}"),
+            Err(PersistError::Stopped) => {}
+            Err(PersistError::Timeout(waited)) => {
+                log::warn!("paneflow-host: instance record not removed within {waited:?}");
+            }
             Err(error) => log::warn!("paneflow-host: instance record not retired: {error}"),
+        }
+        let left = write_by.saturating_duration_since(Instant::now());
+        if let Err(error) = self.persistence.end_within(left) {
+            log::warn!("paneflow-host: the last writes did not all end: {error}");
         }
         if let Some(room) = &self.sleep_room {
             room.empty_within(self.timings.critical_write_deadline);
@@ -1032,7 +1031,8 @@ impl SessionHost {
     }
 
     pub fn declare_hosts(&self, declared: crate::server::DeclaredHosts) -> std::io::Result<()> {
-        self.control_shared().declare_hosts(self.home(), declared)
+        self.control_shared()
+            .declare_hosts(self.home(), declared, &self.machines)
     }
 
     pub fn speak(&self, history: paneflow_api::history::History) -> bool {
@@ -1122,61 +1122,10 @@ impl SessionHost {
         }
     }
 
-    pub fn trust_folder(&self, folder: &Path) -> Result<(), HostError> {
-        Self::refuse_while_a_sandboxed_pane_is_open_in(folder, &self.lock_sessions())?;
-        let _no_pane_starts_there = crate::folder_claims::claim_folders(
-            &self.home,
-            paneflow_home::Claimant::GitAction,
-            &[folder.to_path_buf()],
-            ENDING_PROGRAMS_PATIENCE,
-        )
-        .map_err(|error| {
-            HostError::InvalidRequest(match error {
-                paneflow_home::ClaimError::Held(opened) => sandboxed_pane_is_open_in(&opened),
-                paneflow_home::ClaimError::LeftBehind(left) => left.to_string(),
-                paneflow_home::ClaimError::Io(error) => error.to_string(),
-            })
-        })?;
-        let sessions = self.lock_sessions();
-        Self::refuse_while_a_sandboxed_pane_is_open_in(folder, &sessions)?;
-        paneflow_home::trust_sandboxed_folder(&self.home, folder)
-            .map_err(|error| HostError::InvalidRequest(error.to_string()))
-    }
-
-    fn refuse_while_a_sandboxed_pane_is_open_in(
-        folder: &Path,
-        sessions: &BTreeMap<SessionId, SessionRecord>,
-    ) -> Result<(), HostError> {
-        for record in sessions.values().filter(|record| record.owns_process()) {
-            let launch = record
-                .manifest
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .launch
-                .clone();
-            if !launch.sandbox {
-                continue;
-            }
-            if record.launch.is_some() {
-                return Err(HostError::InvalidRequest(
-                    "a sandboxed pane is starting; try again once it is open".into(),
-                ));
-            }
-            let elsewhere = launch
-                .sandbox_folder
-                .is_some_and(|opened| !crate::folder_claims::folders_overlap(folder, &opened));
-            if !elsewhere {
-                return Err(HostError::InvalidRequest(sandboxed_pane_is_open_in(folder)));
-            }
-        }
-        Ok(())
-    }
-
     fn take_over_record(
         &self,
         manifest: &mut SessionManifest,
     ) -> (bool, Vec<resume::UntakenAttempt>) {
-        crate::manifest::keep_folder_of_a_sandboxed_pane(&self.home, manifest);
         let mut rewrite = false;
         if manifest.lifecycle.holds_ownership() {
             manifest.lifecycle = SessionLifecycle::Lost;
@@ -1199,12 +1148,6 @@ impl SessionHost {
     }
 
     fn adopt_previous_records(&self, serve_by: Instant) {
-        let saved = paneflow_home::saved_sessions_dir_in(&self.home);
-        if paneflow_home::host_sessions_dir_in(&self.home) != saved
-            && let Err(error) = crate::manifest::keep_folders_of_saved_sandboxed_panes(&self.home)
-        {
-            log::warn!("paneflow-host: cannot read {}: {error}", saved.display());
-        }
         let paths = match crate::manifest::list_manifest_paths(&self.home) {
             Ok(paths) => paths,
             Err(error) => {
@@ -1596,17 +1539,15 @@ impl SessionHost {
                     None => without_launch_environment(summary),
                 };
                 let [output_changed_at_ms, bell_at_ms, input_at_ms] = terminal_signals;
-                let sandboxed = summary.manifest.launch.sandbox;
                 let program_feed = only
                     .is_none()
                     .then(|| self.program_feed(&summary.manifest.session))
                     .flatten()
                     .map(Box::new);
+                let folder = summary.manifest.folder();
                 AgentSnapshotEntry {
                     read_order,
                     terminal,
-                    sandboxed,
-                    sandbox_unix_scope: sandboxed && summary.manifest.launch.sandbox_unix_scope,
                     output_changed_at_ms,
                     bell_at_ms,
                     input_at_ms,
@@ -1617,10 +1558,10 @@ impl SessionHost {
                     account_env: crate::agent::account_env(&summary.manifest.launch.env),
                     lifecycle: summary.manifest.lifecycle,
                     process: summary.manifest.process,
+                    cwd: Some(folder.into_shown()),
                     on_another_host: summary.manifest.launch.host.is_some(),
                     workspace: summary.manifest.workspace,
                     title: summary.manifest.title,
-                    cwd: Some(summary.manifest.current_cwd.unwrap_or(summary.manifest.cwd)),
                     last_hook: summary.manifest.last_hook,
                     generation_started_at_ms: summary.manifest.generation_started_at_ms,
                     declared_status: summary.manifest.declared_status,
@@ -1646,7 +1587,6 @@ impl SessionHost {
         generation: SessionGeneration,
         workspace: Option<&WorkspaceId>,
         user: &BTreeMap<String, String>,
-        sandbox: bool,
     ) -> BTreeMap<String, String> {
         let mut env = launch_env(
             session,
@@ -1657,28 +1597,24 @@ impl SessionHost {
             self.helper_dir.as_deref(),
             user,
         );
-        if sandbox {
-            sandbox_env(&mut env, &self.home, session);
-        } else {
-            env.insert("TERM".into(), crate::terminfo::terminal_name());
-            if workspace.is_some() && !user.contains_key("SSH_AUTH_SOCK") {
-                let weak = self.weak.clone();
-                let tracked = session.clone();
-                let path = self
-                    .agent_sockets
-                    .ensure(&self.home, session, generation, move || {
-                        let host = weak.upgrade()?;
-                        let sessions = host.lock_sessions();
-                        let manifest = sessions
-                            .get(&tracked)?
-                            .manifest
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        host.agent_sockets.target(manifest.workspace.as_ref())
-                    });
-                if let Ok(path) = path {
-                    env.insert("SSH_AUTH_SOCK".into(), path.to_string_lossy().into_owned());
-                }
+        env.insert("TERM".into(), crate::terminfo::terminal_name());
+        if workspace.is_some() && !user.contains_key("SSH_AUTH_SOCK") {
+            let weak = self.weak.clone();
+            let tracked = session.clone();
+            let path = self
+                .agent_sockets
+                .ensure(&self.home, session, generation, move || {
+                    let host = weak.upgrade()?;
+                    let sessions = host.lock_sessions();
+                    let manifest = sessions
+                        .get(&tracked)?
+                        .manifest
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    host.agent_sockets.target(manifest.workspace.as_ref())
+                });
+            if let Ok(path) = path {
+                env.insert("SSH_AUTH_SOCK".into(), path.to_string_lossy().into_owned());
             }
         }
         env
@@ -1694,180 +1630,6 @@ impl SessionHost {
             .map(|forwarded| ForwardedSshAgent {
                 _forwarded: forwarded,
             })
-    }
-
-    fn sandbox_plan(
-        &self,
-        session: &SessionId,
-        cwd: &Path,
-        user: &BTreeMap<String, String>,
-    ) -> crate::sandbox::SandboxPlan {
-        let mut plan = crate::sandbox::SandboxPlan::new(
-            &self.home,
-            session.as_str(),
-            cwd,
-            [PathBuf::from(&self.identity.endpoint)],
-        );
-        if let Some(sid) = test_sandbox_sid(user) {
-            plan.pane_sid.clone_from(sid);
-        }
-        if let Some(helper) = self
-            .sandbox_helper
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
-            plan.helper = Ok(helper);
-        }
-        plan
-    }
-
-    pub fn sandbox_inherited_from(
-        &self,
-        caller: &paneflow_api::Principal,
-    ) -> Option<InheritedSandbox> {
-        let paneflow_api::Principal::Pane { session, .. } = caller else {
-            return None;
-        };
-        Self::sandbox_of_pane(&self.lock_sessions(), session)
-    }
-
-    fn sandbox_of_pane(
-        sessions: &BTreeMap<SessionId, SessionRecord>,
-        session: &str,
-    ) -> Option<InheritedSandbox> {
-        let strictest = InheritedSandbox {
-            profile: paneflow_config::schema::ProfileSandbox { unix_scope: true },
-            folder: None,
-        };
-        let Some(record) = SessionId::parse(session)
-            .ok()
-            .and_then(|session| sessions.get(&session))
-        else {
-            return Some(strictest);
-        };
-        let manifest = record
-            .manifest
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        InheritedSandbox::of(&manifest.launch)
-    }
-
-    pub fn sandboxes_of(&self, sessions: &[SessionId]) -> HashMap<SessionId, InheritedSandbox> {
-        let known = self.lock_sessions();
-        sessions
-            .iter()
-            .filter_map(|session| {
-                let manifest = known
-                    .get(session)?
-                    .manifest
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let launch = &manifest.launch;
-                launch.sandbox.then(|| {
-                    let opened = || {
-                        (manifest.lifecycle != SessionLifecycle::Starting)
-                            .then(|| PathBuf::from(&manifest.cwd))
-                    };
-                    let sandbox = InheritedSandbox {
-                        profile: paneflow_config::schema::ProfileSandbox {
-                            unix_scope: launch.sandbox_unix_scope,
-                        },
-                        folder: launch.sandbox_folder.clone().or_else(opened),
-                    };
-                    (session.clone(), sandbox)
-                })
-            })
-            .collect()
-    }
-
-    pub fn confined_as(
-        &self,
-        caller: &paneflow_api::Principal,
-        mut request: CreateSession,
-    ) -> CreateSession {
-        if let Some(inherited) = self.sandbox_inherited_from(caller) {
-            request.sandbox = true;
-            request.sandbox_unix_scope |= inherited.profile.unix_scope;
-            if request
-                .cwd
-                .as_deref()
-                .is_none_or(|cwd| cwd.trim().is_empty())
-            {
-                request.cwd = inherited.default_cwd();
-            }
-            request.env.insert(
-                paneflow_config::schema::SANDBOX_FOLDER_ENV.into(),
-                inherited.folder_request(),
-            );
-        }
-        request
-    }
-
-    pub fn create_for(
-        &self,
-        caller: &paneflow_api::Principal,
-        request: CreateSession,
-    ) -> Result<SessionSummary, HostError> {
-        self.create(self.confined_as(caller, request))
-    }
-
-    pub fn restart_for(
-        &self,
-        caller: &paneflow_api::Principal,
-        session: &SessionId,
-        generation: Option<SessionGeneration>,
-        resume: Option<&ResumeRequest>,
-    ) -> Result<SessionSummary, HostError> {
-        let asked_from = self
-            .sandbox_inherited_from(caller)
-            .map(|inherited| PathBuf::from(inherited.folder_request()));
-        self.restart_staying_in(session, generation, resume, asked_from, None, None)
-    }
-
-    pub fn use_sandbox_helper(&self, helper: PathBuf) {
-        *self
-            .sandbox_helper
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(helper);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn share_one_pane_endpoint(&self, endpoint: PathBuf) {
-        self.pane_endpoints.share_one_endpoint(endpoint);
-    }
-
-    pub(crate) fn open_pane_endpoint(
-        &self,
-        session: &SessionId,
-        workspace: Option<&WorkspaceId>,
-        operation: OperationId,
-    ) -> std::io::Result<()> {
-        let weak = self.weak_self();
-        let serve: crate::pane_endpoint::ServeConnection =
-            std::sync::Arc::new(move |connection, principal| {
-                if let Some(host) = weak.upgrade() {
-                    crate::server::serve_pane_connection(host, connection, principal);
-                }
-            });
-        self.pane_endpoints.ensure(
-            &self.home,
-            crate::pane_endpoint::PaneIdentity {
-                session: session.to_string(),
-                workspace: workspace.map(ToString::to_string),
-            },
-            operation,
-            &serve,
-        )
-    }
-
-    pub fn close_pane_endpoint(&self, session: &SessionId) {
-        self.pane_endpoints.close(session.as_str());
-        self.agent_sockets.close(session);
-    }
-
-    pub fn pane_endpoint_open(&self, session: &SessionId) -> bool {
-        self.pane_endpoints.is_open(session.as_str())
     }
 
     pub fn attribute_agent_tool(&self, params: &Value) -> Result<Value, &'static str> {
@@ -2191,18 +1953,29 @@ impl SessionHost {
         self.control_shared().known_host(self.home(), id)
     }
 
+    pub(crate) fn lists_address(&self, address: &str) -> Result<bool, paneflow_wire::ApiError> {
+        self.control_shared().lists_address(self.home(), address)
+    }
+
     pub fn create_far(
         &self,
         host: &str,
         asked: &crate::far::FarRequest,
         session: SessionId,
         workspace: Option<WorkspaceId>,
+        panes_wait_for_it: bool,
     ) -> Result<crate::far::FarSession, crate::far::FarError> {
-        let record = self.known_server(host)?;
-        let opened = match crate::far::Far::open(&self.machines, &record, self.home(), asked)? {
+        let record = self.server_open_to(workspace.as_ref(), host)?;
+        let opening = crate::far::Far::open(
+            &self.machines,
+            &record,
+            self.home(),
+            asked,
+            panes_wait_for_it,
+        )?;
+        let opened = match opening {
             crate::far::FarOpening::Terminal(terminal) => terminal,
             crate::far::FarOpening::Block(block, variant) => {
-                block.shown_by(self.weak_self());
                 return Ok(crate::far::FarSession {
                     created: None,
                     types_its_command: true,
@@ -2225,6 +1998,7 @@ impl SessionHost {
             title: asked.label.clone(),
             ..CreateSession::default()
         };
+        let shown = request.session.clone();
         let mut created = None;
         self.create_with(
             request,
@@ -2234,6 +2008,9 @@ impl SessionHost {
             None,
         )
         .inspect_err(|_| opened.terminal.end())?;
+        if let Some((session, folder)) = shown.zip(opened.terminal.folder()) {
+            self.note_far_folder(&session, folder);
+        }
         Ok(crate::far::FarSession {
             created,
             types_its_command: opened.types_its_command,
@@ -2272,6 +2049,18 @@ impl SessionHost {
         }
     }
 
+    pub(crate) fn note_far_folder(&self, session: &SessionId, folder: String) {
+        let held = self
+            .lock_sessions()
+            .get(session)
+            .map(|record| (Arc::clone(&record.manifest), record.durability.clone()));
+        if let Some((manifest, durability)) = held {
+            self.commit(&manifest, &durability, None, WriteClass::Metadata, |held| {
+                held.folder_there = Some(FolderThere::named(folder));
+            });
+        }
+    }
+
     pub(crate) fn note_far_owner(&self, session: &SessionId, owner: Option<&str>) {
         let far = self
             .lock_sessions()
@@ -2293,25 +2082,6 @@ impl SessionHost {
         let requested = Instant::now();
         let respond_by = requested + self.timings.launch_response_budget;
         let write_by = requested + self.timings.launch_write_window();
-        if let Some(asked) = request
-            .env
-            .remove(paneflow_config::schema::SANDBOX_REQUEST_ENV)
-        {
-            let Some(sandbox) = paneflow_config::schema::ProfileSandbox::from_request(&asked)
-            else {
-                return Err(HostError::InvalidRequest(format!(
-                    "{} names an unknown sandbox {asked:?}; the pane does not start unsandboxed",
-                    paneflow_config::schema::SANDBOX_REQUEST_ENV
-                )));
-            };
-            request.sandbox = true;
-            request.sandbox_unix_scope |= sandbox.unix_scope;
-        }
-        let sandbox_folder = request
-            .env
-            .remove(paneflow_config::schema::SANDBOX_FOLDER_ENV)
-            .map(PathBuf::from)
-            .filter(|_| request.sandbox);
         if request.args.len() > MAX_LAUNCH_ARGS {
             return Err(HostError::InvalidRequest(format!(
                 "at most {MAX_LAUNCH_ARGS} launch arguments are accepted"
@@ -2344,7 +2114,7 @@ impl SessionHost {
             return Err(HostError::ShuttingDown);
         }
         let session = request.session.clone().unwrap_or_default();
-        let cwd = launch_cwd(request.cwd.as_deref(), request.sandbox);
+        let cwd = resolve_cwd(request.cwd.as_deref());
         if let Some(program) = &drawn {
             request.shell = Some(program.name.clone());
             request.args.clear();
@@ -2374,13 +2144,7 @@ impl SessionHost {
             SessionGeneration::FIRST,
             request.workspace.as_ref(),
             &request.env,
-            request.sandbox,
         );
-        let sandbox = request.sandbox.then(|| {
-            self.sandbox_plan(&session, &cwd, &request.env)
-                .with_pathname_unix_scope(request.sandbox_unix_scope)
-                .staying_in(sandbox_folder.clone())
-        });
         let launch = SessionLaunch {
             shell: shell.clone(),
             args: request.args.clone(),
@@ -2394,11 +2158,8 @@ impl SessionHost {
             unset_env: request.unset_env.clone(),
             cols,
             rows,
-            sandbox: request.sandbox,
-            sandbox_unix_scope: request.sandbox && request.sandbox_unix_scope,
-            sandbox_folder,
             drawn: drawn.is_some(),
-            host: far.as_ref().map(|far| far.record().to_owned()),
+            host: far.as_ref().map(|far| far.record()),
             profile: request.profile,
         };
         let created = now_ms();
@@ -2416,6 +2177,10 @@ impl SessionHost {
             name: request.title.clone(),
             title: request.title.clone(),
             current_cwd: None,
+            folder_there: far
+                .as_ref()
+                .and_then(|far| far.folder())
+                .map(FolderThere::named),
             last_hook: None,
             hook_revision: 0,
             generation_started_at_ms: Some(created),
@@ -2551,9 +2316,7 @@ impl SessionHost {
                         &mut env,
                     );
                     files.leave_to_the_launcher();
-                    if sandbox.is_none()
-                        && let Some(resumed) = plan.shell_cwd.clone()
-                    {
+                    if let Some(resumed) = plan.shell_cwd.clone() {
                         manifest
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2585,7 +2348,6 @@ impl SessionHost {
             cell: request.cell,
             xt_checksum: settings.xt_checksum,
             session: Some(session.clone()),
-            sandbox,
             program_resume: None,
             drawn: drawn.clone(),
             far,
@@ -2655,15 +2417,31 @@ impl SessionHost {
         generation: Option<SessionGeneration>,
         resume: Option<&ResumeRequest>,
     ) -> Result<SessionSummary, HostError> {
-        self.restart_staying_in(session, generation, resume, None, None, None)
+        self.restart_session(session, generation, resume, None, None)
     }
 
-    fn restart_staying_in(
+    pub(super) fn launch_to_restart(
+        &self,
+        session: &SessionId,
+        ran: &SessionLaunch,
+    ) -> SessionLaunch {
+        if ran.drawn || ran.host.is_some() {
+            return SessionLaunch {
+                args: Vec::new(),
+                ..ran.clone()
+            };
+        }
+        self.worker_lane
+            .get()
+            .and_then(|lane| lane.shell_to_reopen(session, ran))
+            .unwrap_or_else(|| crate::resume_launch::as_a_shell(ran, default_shell))
+    }
+
+    fn restart_session(
         &self,
         session: &SessionId,
         generation: Option<SessionGeneration>,
         resume: Option<&ResumeRequest>,
-        asked_from: Option<PathBuf>,
         far: Option<Arc<crate::far::Far>>,
         restore: Option<&RestoreTicket>,
     ) -> Result<SessionSummary, HostError> {
@@ -2714,6 +2492,7 @@ impl SessionHost {
         } else {
             None
         };
+        let launch = self.launch_to_restart(session, &prior.launch);
         let cwd = resume::restart_cwd(&prior);
         let next = prior.generation.next();
         let operation = self.next_operation();
@@ -2739,13 +2518,11 @@ impl SessionHost {
                 session_dir.display()
             ))
         })?;
-        let kept_args =
-            crate::resume_launch::integration_args(&prior.launch.shell, &prior.launch.args);
         let planned = resume.map(|request| {
             let view = resume::ShellView {
-                shell: &prior.launch.shell,
-                args: &kept_args,
-                env: &prior.launch.env,
+                shell: &launch.shell,
+                args: &launch.args,
+                env: &launch.env,
             };
             self.plan_resume(&view, &prior, request, false)
                 .and_then(|plan| {
@@ -2794,6 +2571,10 @@ impl SessionHost {
             guard.process = None;
             guard.process_session = None;
             guard.current_cwd = None;
+            guard.folder_there = far
+                .as_ref()
+                .and_then(|far| far.folder())
+                .map(FolderThere::named);
             guard.last_hook = None;
             guard.generation_started_at_ms = Some(now_ms());
             guard.declared_status = None;
@@ -2803,9 +2584,13 @@ impl SessionHost {
             guard.facts.program_records.clear();
             self.reset_program_records(session);
             guard.runtime = None;
+            guard.final_output = None;
+            self.completed_records.notify_all();
             guard.host_protocol_version = HOST_PROTOCOL_VERSION;
             guard.host_build_id = crate::protocol::host_build_id();
-            guard.launch.args.clone_from(&kept_args);
+            guard.launch.shell.clone_from(&launch.shell);
+            guard.launch.args.clone_from(&launch.args);
+            guard.launch.env.clone_from(&launch.env);
             let prior_attempt = record.resume_attempt.take();
             let mut refused_cwd = None;
             let resumed = match planned {
@@ -2857,7 +2642,7 @@ impl SessionHost {
                         refusal.reason()
                     );
                     refused_cwd = refused
-                        .filter(|_| !refusal.drops_the_record() && !guard.launch.sandbox)
+                        .filter(|_| !refusal.drops_the_record())
                         .map(|record| PathBuf::from(&record.cwd))
                         .filter(|cwd| cwd.is_dir());
                     if refusal == ResumeRefusal::SharedFolder
@@ -2885,20 +2670,13 @@ impl SessionHost {
                 .unwrap_or(cwd);
             guard.cwd = cwd.display().to_string();
             guard.updated_at_ms = now_ms();
-            let env = self.launch_env(
+            let mut env = self.launch_env(
                 &guard.session,
                 next,
                 guard.workspace.as_ref(),
                 &guard.launch.env,
-                guard.launch.sandbox,
             );
-            let sandbox = guard.launch.sandbox.then(|| {
-                self.sandbox_plan(&guard.session, &cwd, &guard.launch.env)
-                    .with_pathname_unix_scope(guard.launch.sandbox_unix_scope)
-                    .staying_in(guard.launch.sandbox_folder.clone().or(asked_from))
-            });
-            let mut env = env;
-            let mut args = kept_args.clone();
+            let mut args = launch.args.clone();
             if let Some((plan, files)) = &resumed {
                 crate::resume_launch::deliver(
                     plan.delivery,
@@ -2927,7 +2705,6 @@ impl SessionHost {
                 session: Some(guard.session.clone()),
                 program_resume: None,
                 far: far.clone(),
-                sandbox,
                 drawn: drawn.clone(),
                 timings: self.timings,
                 sleep_room: self.sleep_room.clone(),
@@ -3046,7 +2823,9 @@ impl SessionHost {
         if record.launch.is_some() {
             return Err(HostError::LaunchPending(session.clone()));
         }
-        if current.launch.host.as_deref() != far.map(crate::far::Far::record) && !record.is_live() {
+        if current.launch.host.as_deref() != far.map(crate::far::Far::record).as_deref()
+            && !record.is_live()
+        {
             return Err(HostError::InvalidRequest(
                 "a terminal of another machine does not start again here; create a new one".into(),
             ));
@@ -3107,21 +2886,6 @@ impl SessionHost {
                 .map(|record| Arc::clone(&record.durability))
                 .unwrap_or_default()
         };
-        if spec.sandbox.is_some() {
-            let workspace = manifest
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .workspace
-                .clone();
-            if let Err(error) = self.open_pane_endpoint(&session, workspace.as_ref(), operation) {
-                return Err(self.refuse_launch(
-                    &session,
-                    operation,
-                    format!("cannot create the sandboxed pane's endpoint: {error}"),
-                    respond_by,
-                ));
-            }
-        }
         let settings = self.current_spawn_settings();
         let token = (spec.far.is_none()
             && settings.advertises_program_resume
@@ -3132,13 +2896,7 @@ impl SessionHost {
         .then(crate::program_resume::PaneToken::generate)
         .flatten();
         spec.program_resume.clone_from(&token);
-        let observer = self.observer_for(
-            Arc::clone(&manifest),
-            durability,
-            generation,
-            operation,
-            token,
-        );
+        let observer = self.observer_for(Arc::clone(&manifest), durability, generation, token);
         let launched = SessionRuntime::launch_with_output(spec, generation, observer, output, gate);
         let handle = match launched {
             Ok(handle) => handle,
@@ -3419,8 +3177,6 @@ impl SessionHost {
         operation: OperationId,
         reason: &str,
     ) -> Option<(Arc<Mutex<SessionManifest>>, Durability)> {
-        self.pane_endpoints
-            .close_held_by(session.as_str(), operation);
         let snapshot = {
             let mut sessions = self.lock_sessions();
             let record = sessions.get_mut(session)?;
@@ -3819,8 +3575,10 @@ impl SessionHost {
                 .clone()
                 .filter(|runtime| runtime.owns_process() || runtime.unverified().is_some());
             let Some(runtime) = owned else {
-                if record.runtime.is_none()
-                    && record.far.is_none()
+                let shown_there = record.far.as_ref().filter(|far| !far.is_over());
+                if let Some(far) = shown_there {
+                    far.end();
+                } else if record.runtime.is_none()
                     && let Some(host) = &guard.launch.host
                     && self
                         .queue_saved_remote_close(session, host)
@@ -3911,7 +3669,7 @@ impl SessionHost {
     }
 
     pub fn remove(&self, session: &SessionId) -> Result<SessionManifest, HostError> {
-        let (removed, seed, durability, endpoint_holder) = {
+        let (removed, seed, durability) = {
             let mut sessions = self.lock_sessions();
             let record = sessions
                 .get(session)
@@ -3949,8 +3707,7 @@ impl SessionHost {
                 control.forget_launch_screen(session);
             }
             self.forget_program_feed(session);
-            let endpoint_holder = self.pane_endpoints.holder(session.as_str());
-            (manifest, seed, durability, endpoint_holder)
+            (manifest, seed, durability)
         };
         self.transfers.forget(session);
         self.launch_slots.notify_all();
@@ -3958,9 +3715,6 @@ impl SessionHost {
         seed.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .removed = true;
-        if let Some(holder) = endpoint_holder {
-            self.pane_endpoints.close_held_by(session.as_str(), holder);
-        }
         self.agent_sockets
             .close_generation(session, removed.generation);
         self.agent_bus
@@ -4016,6 +3770,13 @@ impl SessionHost {
             self.settle_started_attempt(&created.session);
         }
         Ok(())
+    }
+
+    pub fn is_still_launching(&self, created: &CreatedSession) -> bool {
+        matches!(
+            self.runtime_of_created(created),
+            Err(HostError::LaunchPending(_))
+        )
     }
 
     fn runtime_of_created(
@@ -4093,28 +3854,47 @@ impl SessionHost {
     pub fn text(&self, session: &SessionId) -> Result<SessionText, HostError> {
         let deadline = Instant::now() + FINAL_TEXT_SETTLE_DEADLINE;
         loop {
+            let generation = self
+                .lock_sessions()
+                .get(session)
+                .map(SessionRecord::generation);
             match self.text_now(session) {
                 Err(
-                    HostError::SessionNotLive(_)
-                    | HostError::Runtime(RuntimeError::NotLive | RuntimeError::Gone),
-                ) if self.final_text_settled(session, deadline) => {}
-                Ok(ReadText::BeforeItsEnd(_)) if self.final_text_settled(session, deadline) => {}
-                Ok(ReadText::BeforeItsEnd(text) | ReadText::Settled(text)) => return Ok(text),
+                    error @ (HostError::SessionNotLive(_)
+                    | HostError::Runtime(RuntimeError::NotLive | RuntimeError::Gone)),
+                ) => match self.await_final_text(session, generation, deadline) {
+                    AwaitedText::Recorded | AwaitedText::Replaced => {}
+                    AwaitedText::Late => {
+                        return Err(RuntimeError::Deadline(FINAL_TEXT_SETTLE_DEADLINE).into());
+                    }
+                    AwaitedText::Never => return Err(error),
+                },
+                Ok(ReadText::BeforeItsEnd(text)) => {
+                    match self.await_final_text(session, generation, deadline) {
+                        AwaitedText::Recorded | AwaitedText::Replaced => {}
+                        AwaitedText::Late | AwaitedText::Never => return Ok(text),
+                    }
+                }
+                Ok(ReadText::Settled(text)) => return Ok(text),
                 Err(error) => return Err(error),
             }
         }
     }
 
-    fn final_text_settled(&self, session: &SessionId, deadline: Instant) -> bool {
+    fn await_final_text(
+        &self,
+        session: &SessionId,
+        generation: Option<SessionGeneration>,
+        deadline: Instant,
+    ) -> AwaitedText {
         let mut sessions = self.lock_sessions();
         let mut waited = false;
-        while sessions
-            .get(session)
-            .is_some_and(SessionRecord::awaits_final_text)
-        {
+        while sessions.get(session).is_some_and(|record| {
+            Some(record.generation()) == generation && record.awaits_final_text()
+        }) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return false;
+                return AwaitedText::Late;
             }
             waited = true;
             sessions = self
@@ -4123,7 +3903,10 @@ impl SessionHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
-        waited
+        if sessions.get(session).map(SessionRecord::generation) != generation {
+            return AwaitedText::Replaced;
+        }
+        let recorded = waited
             || sessions.get(session).is_some_and(|record| {
                 record
                     .manifest
@@ -4131,7 +3914,12 @@ impl SessionHost {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .final_output
                     .is_some()
-            })
+            });
+        if recorded {
+            AwaitedText::Recorded
+        } else {
+            AwaitedText::Never
+        }
     }
 
     fn text_now(&self, session: &SessionId) -> Result<ReadText, HostError> {
@@ -4679,7 +4467,8 @@ impl SessionHost {
         use paneflow_peer::Membership;
         let deadline = Instant::now() + patience;
         let mut sessions = self.lock_sessions();
-        let may_have_started_the_caller = launches_with_a_child(&sessions);
+        let may_have_started_the_caller =
+            launches_that_may_have_started(&sessions, (pid, started_at));
         loop {
             let mut leaders = leaders_of(&sessions);
             leaders.extend(
@@ -4781,22 +4570,8 @@ impl SessionHost {
     }
 
     fn save_before_stopping(&self, deadline: Instant) -> Result<(), HostError> {
-        self.enter_shutdown_step(Some("saving the workspace layout".into()));
         #[cfg(test)]
         self.barrier(Barrier::ShutdownSave);
-        if let Some(worker) = self.worker_lane().map(Arc::clone) {
-            let (sender, saved) = std::sync::mpsc::sync_channel(1);
-            std::thread::Builder::new()
-                .name("paneflow-host-shutdown-save".into())
-                .spawn(move || {
-                    let _ = sender.send(worker.save_layout());
-                })
-                .map_err(|error| HostError::Storage(format!("cannot start the save: {error}")))?;
-            saved
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|_| self.nothing_stopped("the workspace layout is still being saved"))?
-                .map_err(|reason| self.nothing_stopped(&reason))?;
-        }
         for summary in self.owned_sessions() {
             let session = summary.manifest.session;
             self.enter_shutdown_step(Some(format!("saving the record of session {session}")));
@@ -5377,7 +5152,6 @@ impl SessionHost {
         manifest: Arc<Mutex<SessionManifest>>,
         durability: Durability,
         generation: SessionGeneration,
-        operation: OperationId,
         token: Option<crate::program_resume::PaneToken>,
     ) -> RuntimeObserver {
         let host = self.weak_self();
@@ -5392,26 +5166,16 @@ impl SessionHost {
                 return;
             }
             match notice {
-                RuntimeNotice::ChildStarting => {
+                RuntimeNotice::ChildStarting(bound) => {
                     #[cfg(test)]
                     host.barrier(Barrier::ChildNotStarted);
-                    host.record_launch_child(&manifest, generation, LaunchChild::Starting);
+                    host.record_launch_child(&manifest, generation, LaunchChild::Starting(bound));
                     #[cfg(test)]
                     host.barrier(Barrier::ChildStarting);
                     return;
                 }
                 RuntimeNotice::ChildStarted(leader) => {
                     host.record_launch_child(&manifest, generation, LaunchChild::Started(leader));
-                    return;
-                }
-                RuntimeNotice::SandboxFolderOpened(folder) => {
-                    host.commit(
-                        &manifest,
-                        &durability,
-                        Some(generation),
-                        WriteClass::Critical,
-                        |guard| guard.launch.sandbox_folder = Some(folder),
-                    );
                     return;
                 }
                 _ => {}
@@ -5459,7 +5223,7 @@ impl SessionHost {
                 class,
                 |guard| match notice {
                     RuntimeNotice::Title(title, owner) => {
-                        guard.title = Some(title);
+                        guard.title = Some(title).filter(|title| !title.is_empty());
                         guard.facts.title_owner = owner;
                     }
                     RuntimeNotice::WorkingDirectory(cwd, _) => guard.current_cwd = Some(cwd),
@@ -5473,8 +5237,7 @@ impl SessionHost {
                     RuntimeNotice::Unverified(reason) => {
                         guard.lifecycle = SessionLifecycle::Unverified { reason };
                     }
-                    RuntimeNotice::SandboxFolderOpened(_)
-                    | RuntimeNotice::ChildStarting
+                    RuntimeNotice::ChildStarting(_)
                     | RuntimeNotice::ChildStarted(_)
                     | RuntimeNotice::Completed(_)
                     | RuntimeNotice::ProgramResume(_)
@@ -5485,8 +5248,6 @@ impl SessionHost {
             if lifecycle_settled {
                 host.release_retired_runtime(&session, generation);
                 host.agent_sockets.close_generation(&session, generation);
-                host.pane_endpoints
-                    .close_held_by(session.as_str(), operation);
                 #[cfg(test)]
                 host.barrier(Barrier::ExitSettled);
             }
@@ -5535,14 +5296,24 @@ impl SessionHost {
             let withdrawn = Arc::clone(&text_withdrawn);
             let generation = record.generation;
             let text: Arc<str> = Arc::from(record.text);
+            let screen: Option<Arc<str>> = record.screen.map(Arc::from);
             *queued_slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(QueuedFinalText {
                 generation,
                 text: Arc::clone(&text),
+                screen: screen.clone(),
             });
             self.persistence.spawn_for(session, durability, move || {
                 let written = crate::cold_text::write(&home, &text_session, &text);
+                if let Some(screen) = screen
+                    && let Err(error) =
+                        crate::cold_text::write_screen(&home, &text_session, generation, &screen)
+                {
+                    log::warn!(
+                        "paneflow-host: the last screen of session {text_session} keeps only its text: {error}"
+                    );
+                }
                 let mut queued = queued_slot
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5844,21 +5615,14 @@ fn pending_launches(
         .filter_map(|record| record.launch.as_ref())
 }
 
-fn launches_with_a_child(sessions: &BTreeMap<SessionId, SessionRecord>) -> Vec<OperationId> {
+fn launches_that_may_have_started(
+    sessions: &BTreeMap<SessionId, SessionRecord>,
+    caller: (u32, u64),
+) -> Vec<OperationId> {
     pending_launches(sessions)
-        .filter(|launch| !matches!(launch.child, LaunchChild::NotStarted))
+        .filter(|launch| launch.child.may_have_started(caller))
         .map(|launch| launch.operation)
         .collect()
-}
-
-#[cfg(debug_assertions)]
-fn test_sandbox_sid(user: &BTreeMap<String, String>) -> Option<&String> {
-    user.get("PANEFLOW_TEST_SANDBOX_SID")
-}
-
-#[cfg(not(debug_assertions))]
-fn test_sandbox_sid(_user: &BTreeMap<String, String>) -> Option<&String> {
-    None
 }
 
 #[cfg(test)]

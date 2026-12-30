@@ -106,6 +106,7 @@ pub struct TerminalFacts {
     pub bell_at_ms: Option<u64>,
     pub bell_known: bool,
     pub running: bool,
+    unverified: bool,
     title_owner: Option<ProcessRef>,
     signals: TerminalSignals,
     foreground_changes: u64,
@@ -114,16 +115,12 @@ pub struct TerminalFacts {
 impl TerminalFacts {
     fn from_manifest(manifest: &SessionManifest) -> Self {
         Self {
-            cwd: Some(
-                manifest
-                    .current_cwd
-                    .clone()
-                    .unwrap_or_else(|| manifest.cwd.clone()),
-            ),
+            cwd: Some(manifest.folder().into_shown()),
             title: manifest.title.clone(),
             bell_at_ms: None,
             bell_known: false,
             running: manifest.lifecycle.is_running(),
+            unverified: is_unverified(&manifest.lifecycle),
             title_owner: manifest.facts.title_owner.clone(),
             signals: TerminalSignals::default(),
             foreground_changes: 0,
@@ -141,16 +138,16 @@ impl TerminalFacts {
                 .as_str()
                 .map(str::to_owned)
                 .or_else(|| held.and_then(|facts| facts.cwd.clone())),
-            title: raw["title"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| held.and_then(|facts| facts.title.clone())),
+            title: raw["title"].as_str().map(str::to_owned),
             bell_at_ms: raw["bell_at_ms"].as_u64(),
             bell_known: true,
             running: lifecycle.as_ref().map_or_else(
                 || held.is_some_and(|facts| facts.running),
                 SessionLifecycle::is_running,
             ),
+            unverified: lifecycle
+                .as_ref()
+                .map_or_else(|| held.is_some_and(|facts| facts.unverified), is_unverified),
             title_owner: serde_json::from_value(raw["facts"]["title_owner"].clone()).ok(),
             signals: serde_json::from_value(raw["terminal"].clone()).unwrap_or_default(),
             foreground_changes: held.map_or(0, |facts| facts.foreground_changes),
@@ -178,6 +175,10 @@ impl StateEvent {
     }
 }
 
+fn is_unverified(lifecycle: &SessionLifecycle) -> bool {
+    matches!(lifecycle, SessionLifecycle::Unverified { .. })
+}
+
 fn terminal_events(
     session: &SessionId,
     before: &TerminalFacts,
@@ -193,11 +194,9 @@ fn terminal_events(
             owner: after.signals.cwd_owner.clone(),
         }));
     }
-    if after.title != before.title
-        && let Some(title) = after.title.clone()
-    {
+    if after.title != before.title {
         events.push(EventData::TerminalTitleChanged(TerminalTitle {
-            title,
+            title: after.title.clone().unwrap_or_default(),
             owner: after.title_owner.clone(),
         }));
     }
@@ -212,8 +211,9 @@ fn terminal_events(
     {
         events.push(EventData::TerminalBell(TerminalBellRung { bell_at_ms }));
     }
-    if before.running
-        && !after.running
+    let just_ended = before.running && !after.running;
+    let end_just_known = before.unverified && !after.unverified && !after.running;
+    if (just_ended || end_just_known)
         && let Some(lifecycle) = lifecycle
     {
         let (exit_code, signal) = match lifecycle {
@@ -356,7 +356,7 @@ impl SessionEntry {
             unsettled_launch: unsettled_launch(&manifest.lifecycle),
             workspace: manifest.workspace,
             title: manifest.title,
-            cwd: Some(manifest.current_cwd.unwrap_or(manifest.cwd)),
+            cwd: terminal.cwd.clone(),
             lifecycle: manifest.lifecycle,
             process: manifest.process,
             drawn: manifest.launch.drawn,
@@ -1534,9 +1534,6 @@ mod tests {
                 unset_env: Vec::new(),
                 cols: 80,
                 rows: 24,
-                sandbox: false,
-                sandbox_unix_scope: false,
-                sandbox_folder: None,
                 drawn: false,
                 host: None,
                 profile: Default::default(),
@@ -1547,6 +1544,7 @@ mod tests {
             name: None,
             title: None,
             current_cwd: None,
+            folder_there: None,
             last_hook,
             hook_revision: 0,
             generation_started_at_ms: Some(LAUNCHED_AT),
@@ -2918,6 +2916,36 @@ mod tests {
     }
 
     #[test]
+    fn an_end_the_server_could_not_verify_is_announced_again_once_it_is_known() {
+        let home = tempfile::tempdir().unwrap();
+        let session = SessionId::new();
+        let mut state = WorkerState::new(home.path());
+        state.apply_core_snapshot(&[shell_row(&session, "/a", "sh", None)]);
+        let mut told_at = |lifecycle: SessionLifecycle| {
+            let mut row = exited(shell_row(&session, "/a", "sh", None));
+            row["lifecycle"] = json!(lifecycle);
+            state.apply_core_session(&row);
+            state
+                .drain_events()
+                .into_iter()
+                .filter(|event| event.kind() == TERMINAL_EXITED)
+                .map(|event| event.data.fields()["lifecycle"].clone())
+                .collect::<Vec<_>>()
+        };
+        let unverified = || SessionLifecycle::Unverified {
+            reason: "1 descendant process(es) remain unresolved".into(),
+        };
+        let exited = || SessionLifecycle::Exited {
+            code: 3,
+            signal: None,
+        };
+        assert_eq!(told_at(unverified()), ["unverified"]);
+        assert!(told_at(unverified()).is_empty());
+        assert_eq!(told_at(exited()), ["exited"]);
+        assert!(told_at(exited()).is_empty());
+    }
+
+    #[test]
     fn a_plain_shell_that_moves_retitles_rings_and_exits_appends_one_event_per_change() {
         let home = tempfile::tempdir().unwrap();
         let session = SessionId::new();
@@ -2938,6 +2966,15 @@ mod tests {
         let events = state.drain_events();
         assert_eq!(kinds(&events), [TERMINAL_TITLE_CHANGED]);
         assert_eq!(events[0].data.fields()["title"], "vim");
+
+        let mut untitled = shell_row(&session, "/b", "vim", None);
+        untitled.as_object_mut().unwrap().remove("title");
+        state.apply_core_session(&untitled);
+        let events = state.drain_events();
+        assert_eq!(kinds(&events), [TERMINAL_TITLE_CHANGED]);
+        assert_eq!(events[0].data.fields()["title"], "");
+        state.apply_core_session(&shell_row(&session, "/b", "vim", None));
+        assert_eq!(kinds(&state.drain_events()), [TERMINAL_TITLE_CHANGED]);
 
         state.apply_core_session(&shell_row(&session, "/b", "vim", Some(42)));
         let events = state.drain_events();

@@ -16,8 +16,14 @@ pub(crate) fn model_direction(direction: SplitDirection) -> Direction {
     }
 }
 
-fn terminal_definition_in(shell: Option<String>) -> SurfaceDefinition {
+fn terminal_definition_in(
+    folder: Option<std::path::PathBuf>,
+    shell: Option<String>,
+) -> SurfaceDefinition {
     SurfaceDefinition {
+        cwd: folder
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .map(|folder| folder.display().to_string()),
         shell,
         ..terminal_definition()
     }
@@ -122,20 +128,29 @@ impl PaneFlowApp {
         launch: SurfaceLaunch,
         cx: &mut Context<Self>,
     ) -> paneflow_layout::NewPane {
+        let beside = source
+            .filter(|_| launch.cwd.is_none())
+            .and_then(|source| super::shown_from_another_host(source, cx));
         let source_cwd = launch.cwd.or_else(|| {
             source?
                 .read(cx)
                 .active_terminal_opt()
-                .and_then(|tv| tv.read(cx).terminal.cwd_now())
+                .and_then(|tv| tv.read(cx).inherited_cwd())
         });
-        let spawn = self.new_terminal_cwd(source_cwd);
+        let mut spawn = self.new_terminal_cwd(source_cwd);
+        let beside = beside.filter(|_| spawn.confine_to.is_none());
+        if beside.is_some() {
+            spawn.cwd = dirs::home_dir();
+        }
+        let folder = spawn.recorded_folder().filter(|_| beside.is_none());
         let start = crate::terminal::view::SurfaceStart {
             env: launch.env,
             shell: launch.shell,
+            beside,
             ..Default::default()
         };
         self.layout.reserve_pane(
-            terminal_definition_in(start.shell.clone()),
+            terminal_definition_in(folder, start.shell.clone()),
             Box::new(move |_, ws_id, cx| {
                 super::subscribed_terminal(
                     cx.new(|cx| TerminalView::spawned(ws_id, spawn, start, profile, cx)),
@@ -243,6 +258,7 @@ impl PaneFlowApp {
         self.layout.app_tab_id(tab)
     }
 
+    #[cfg(test)]
     pub(crate) fn split_with_pane_through_model(
         &mut self,
         target: &Entity<PaneGroup>,
@@ -449,6 +465,7 @@ impl PaneFlowApp {
     pub(crate) fn add_surface_through_model(
         &mut self,
         pane: &Entity<PaneGroup>,
+        folder: Option<std::path::PathBuf>,
         shell: Option<String>,
         spawner: super::Spawner,
         cx: &mut Context<Self>,
@@ -457,7 +474,7 @@ impl PaneFlowApp {
         let pane = self.layout.pane_id(pane)?;
         let surface = self
             .layout
-            .reserve_surface(terminal_definition_in(shell), spawner);
+            .reserve_surface(terminal_definition_in(folder, shell), spawner);
         let id = surface.id;
         self.apply_layout_op(
             Op::AddSurface {
@@ -514,6 +531,58 @@ impl PaneFlowApp {
             },
             cx,
         );
+    }
+
+    pub(crate) fn bind_session_folder(
+        &mut self,
+        id: u64,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let folders = crate::fs_probe::probe_dirs(
+                vec![path],
+                crate::app::recents::RECENT_PROBE_TIMEOUT,
+                std::path::Path::is_dir,
+            )
+            .await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(session) = app
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.id == id && ws.cwd.is_empty())
+                else {
+                    return;
+                };
+                let [(path, crate::fs_probe::DirProbe::Dir)] = folders.as_slice() else {
+                    app.show_toast("The current folder is unavailable", cx);
+                    return;
+                };
+                let use_folder_name = session.has_session_name();
+                let Some(workspace) = app.layout.workspace_id(id) else {
+                    return;
+                };
+                let cwd = path.display().to_string();
+                if app
+                    .apply_layout_op(Op::SetWorkspaceCwd { workspace, cwd }, cx)
+                    .is_err()
+                {
+                    app.show_toast("Could not set the workspace folder", cx);
+                    return;
+                }
+                if use_folder_name {
+                    let _ = app.apply_layout_op(
+                        Op::RenameWorkspace {
+                            workspace,
+                            title: String::new(),
+                        },
+                        cx,
+                    );
+                }
+                app.record_recent_workspaces(std::slice::from_ref(path), cx);
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn close_workspace_through_model(

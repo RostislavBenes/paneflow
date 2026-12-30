@@ -401,7 +401,7 @@ fn capsule_button(
         .rounded_full()
         .bg(fill)
         .hover(move |style| style.bg(hover))
-        .cursor_pointer()
+        .cursor_default()
         .text_size(px(12.5))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(text)
@@ -680,7 +680,7 @@ impl PaneFlowApp {
                 .items_center()
                 .justify_center()
                 .rounded_full()
-                .cursor_pointer()
+                .cursor_default()
                 .hover(|style| style.bg(with_alpha(ui.overlay_tint_color, 0.08)))
                 .role(gpui::accesskit::Role::Button)
                 .aria_label("Cancel clone")
@@ -764,7 +764,7 @@ impl PaneFlowApp {
             .items_center()
             .gap(px(10.))
             .opacity(opacity)
-            .cursor_pointer()
+            .cursor_default()
             .role(gpui::accesskit::Role::Button)
             .aria_label("Show clone details")
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -849,7 +849,7 @@ impl PaneFlowApp {
                     .items_center()
                     .justify_center()
                     .rounded(crate::ui_primitives::icon_button_radius(px(24.)))
-                    .cursor_pointer()
+                    .cursor_default()
                     .hover(move |style| {
                         style.bg(crate::ui_primitives::icon_button_wash(ui.text_color))
                     })
@@ -1234,14 +1234,14 @@ pub(crate) fn remove_partial_clone(destination: &std::path::Path) -> Result<(), 
         if !destination.exists() {
             return Ok(());
         }
-        match paneflow_git::confinement::delete_canceled_clone(destination) {
+        match std::fs::remove_dir_all(destination) {
             Ok(()) => return Ok(()),
             Err(error) => {
                 log::debug!(
                     "retrying removal of the partial clone at {}: {error}",
                     destination.display()
                 );
-                reason = error;
+                reason = error.to_string();
                 std::thread::sleep(Duration::from_millis(REMOVE_RETRY_MS));
             }
         }
@@ -1255,26 +1255,6 @@ pub(crate) fn remove_partial_clone(destination: &std::path::Path) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_canceled_clone_deletes_nothing_behind_a_link_out_of_a_restricted_folder() {
-        let project = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        paneflow_git::hardening::read_sandboxed_folders_from(home.path());
-        paneflow_home::record_sandboxed_folder(home.path(), project.path()).unwrap();
-        std::fs::create_dir(outside.path().join("clone")).unwrap();
-        let link = project.path().join("link");
-        paneflow_git::fixture::link_directory(outside.path(), &link);
-        let made = project.path().join("clone");
-        std::fs::create_dir_all(made.join(".git")).unwrap();
-
-        assert!(remove_partial_clone(&link.join("clone")).is_err());
-        assert_eq!(remove_partial_clone(&made), Ok(()));
-
-        assert!(outside.path().join("clone").exists());
-        assert!(!made.exists());
-    }
 
     #[test]
     fn the_intro_flies_inside_the_content_and_lands_on_the_resting_pill() {

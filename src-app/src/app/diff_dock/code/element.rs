@@ -959,8 +959,9 @@ impl Element for CodeElement {
             self.h_offset,
         );
         let revealed = (h_offset != self.h_offset).then_some(h_offset);
+        let horizontal_size = crate::widgets::scrollbar::geometry::HORIZONTAL_SIZE;
         let scrollbar_h = if display.scrollbar && h_max > SCROLL_EPSILON {
-            SCROLLBAR_SIZE
+            horizontal_size
         } else {
             0.0
         };
@@ -995,9 +996,9 @@ impl Element for CodeElement {
                 Bounds::new(
                     point(
                         bounds.origin.x + px(gutter_w + CODE_PAD_L),
-                        bounds.bottom() - px(SCROLLBAR_SIZE),
+                        bounds.bottom() - px(horizontal_size),
                     ),
-                    size(px(text_viewport_w), px(SCROLLBAR_SIZE)),
+                    size(px(text_viewport_w), px(horizontal_size)),
                 ),
                 f64::from(text_viewport_w),
                 f64::from(text_viewport_w + h_max),
@@ -1493,7 +1494,7 @@ impl Element for CodeElement {
                     ));
                 }
                 if layout.marker_pointer {
-                    window.set_cursor_style(CursorStyle::PointingHand, &layout.marker_hitbox);
+                    window.set_cursor_style(CursorStyle::Arrow, &layout.marker_hitbox);
                 }
                 for g in layout.glyphs {
                     if let Some(clip) = g.clip {

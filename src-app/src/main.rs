@@ -14,7 +14,6 @@ use paneflow_agents::launcher as agent_launcher;
 #[path = "../../crates/test_support/administrator_files.rs"]
 mod administrator_files;
 mod agent_resume;
-mod agent_sessions;
 mod agent_updates;
 mod agents;
 use paneflow_agents::session as ai_types;
@@ -23,12 +22,9 @@ mod allocation_probe;
 mod app;
 mod app_icon;
 mod assets;
-mod claude_sessions;
-mod codex_sessions;
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod color_emoji_raster;
-mod command_sessions;
 mod config_snapshot;
 mod config_writer;
 mod control_link;
@@ -48,8 +44,6 @@ use paneflow_git::command as git_command;
 mod git_command_tests;
 #[cfg(test)]
 use paneflow_git::fixture as git_fixture;
-mod goose_sessions;
-mod grok_sessions;
 mod host_bootstrap;
 mod instance;
 mod keybindings;
@@ -61,19 +55,16 @@ mod layout_ids;
 mod limits;
 mod login_shell_env;
 mod markdown;
-mod opencode_sessions;
 mod pane;
 mod pane_drag;
 mod pane_group;
 mod pane_state;
 mod pane_text;
 mod perform_queue;
-mod pi_sessions;
 mod probe_log;
 #[cfg(test)]
 mod redraw_guard;
 mod runtime_paths;
-mod sandbox_panes;
 #[cfg(all(test, target_os = "linux"))]
 mod scene_export;
 #[cfg(debug_assertions)]
@@ -104,7 +95,6 @@ use paneflow_host::tmux_compat;
 mod ui_primitives;
 mod update;
 mod user_clipboard;
-mod vibe_sessions;
 mod widgets;
 mod window_chrome;
 mod window_state;
@@ -133,7 +123,7 @@ pub(crate) use app::bootstrap::warn_if_legacy_run_install;
 pub(crate) use app::constants::{
     CLOSED_SESSION_GRACE_MS, RESIZE_BORDER, SIDEBAR_WIDTH, TOAST_HOLD_MS,
 };
-pub(crate) use app::drag::{TabDrag, WorkspaceDrag, WorkspaceDragPreview};
+pub(crate) use app::drag::{TabDrag, WorkspaceDrag};
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use app::macos_menu::install_macos_menu_action_fallbacks;
 #[cfg(target_os = "macos")]
@@ -150,27 +140,14 @@ struct SelfUpdateState {
     self_update_status: update::SelfUpdateStatus,
     install_method: update::install_method::InstallMethod,
     update_attempt_count: u32,
+    last_failure: Option<update::UpdateError>,
+    version_refused_as_unsigned: Option<String>,
+    quiet_retry: bool,
+    quiet_retries: u32,
     download_generation: u64,
     dismissed_version: Option<String>,
     staged_msi: Option<update::windows::msi::StagedMsiUpdate>,
     restart_requested: bool,
-}
-
-struct AgentSessionsState {
-    sessions_sidebar_open: bool,
-    sessions_sidebar_animation: Option<SidebarWidthAnimation>,
-    sessions_by_agent: [Vec<agent_sessions::SessionMeta>; agent_sessions::SESSION_AGENT_COUNT],
-    sessions_omitted: [usize; agent_sessions::SESSION_AGENT_COUNT],
-    sessions_cwd: Option<String>,
-    sessions_surface_id: Option<u64>,
-    sessions_scroll: gpui::ScrollHandle,
-    sessions_scan_generation: u64,
-    sessions_selected: usize,
-    sessions_focus: FocusHandle,
-    sessions_group_collapsed: [bool; agent_sessions::SESSION_AGENT_COUNT],
-    sessions_group_show_all: [bool; agent_sessions::SESSION_AGENT_COUNT],
-    sessions_scanning: [bool; agent_sessions::SESSION_AGENT_COUNT],
-    sessions_in_flight: [Option<(String, u64)>; agent_sessions::SESSION_AGENT_COUNT],
 }
 
 struct DiffDockState {
@@ -197,6 +174,7 @@ struct DiffDockState {
     pub(crate) changes_tree_open: bool,
     pub(crate) changes_tree_folded: std::collections::HashSet<String>,
     pub(crate) changes_tree_selected: Option<String>,
+    pub(crate) changes_tree_bar: crate::widgets::editor_scrollbar::EditorScrollbar,
     pub(crate) changes_tree_scroll: gpui::ScrollHandle,
     pub(crate) owner: Option<u64>,
     pub(crate) parked: std::collections::HashMap<u64, crate::app::cli_diff_dock::DiffDockSlot>,
@@ -257,8 +235,6 @@ struct PaneFlowApp {
     title_bar: Entity<title_bar::TitleBar>,
     primary_sidebar_animation: Option<SidebarWidthAnimation>,
     sidebar_resize: app::sidebar::SidebarResize,
-    density_target: Option<layout::PaneDensity>,
-    density_animation: Option<SidebarWidthAnimation>,
     pane_rearrange: Option<app::pane_rearrange::PaneRearrange>,
     pane_motion: Option<app::pane_motion::PaneMotion>,
     floating_windows: app::floating_panes::FloatingWindows,
@@ -295,7 +271,6 @@ struct PaneFlowApp {
     agent_settings_dialog: Option<crate::agent_launcher::TerminalAgent>,
     agent_profile_menu: Option<crate::settings::tabs::agents::AgentProfileMenu>,
     worktree_snapshot_delete_armed: Option<String>,
-    folder_trust_armed: Option<std::path::PathBuf>,
     private_reveals: crate::settings::private_text::Reveals,
     agent_account_adding: Option<crate::agent_launcher::TerminalAgent>,
     agent_sign_in: Option<crate::settings::tabs::agents::AgentSignIn>,
@@ -367,7 +342,6 @@ struct PaneFlowApp {
     user_moved_focus: bool,
     window_touched: bool,
     window_size: Option<gpui::Size<gpui::Pixels>>,
-    agent_sessions: AgentSessionsState,
     files_sidebar_open: bool,
     files_sidebar_animation: Option<SidebarWidthAnimation>,
     files_tree_width: f32,

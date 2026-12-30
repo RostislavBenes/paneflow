@@ -456,7 +456,10 @@ fn each_client_is_told_once_that_a_plugin_was_replaced() {
 
 #[test]
 fn an_older_far_server_takes_calls_and_long_pastes_as_before() {
-    let older = Some(paneflow_api::history::API_REVISION - 1);
+    let aimed = json!({"surface_id": 1, "method": "increment", "run": "r"});
+    let aimed_since =
+        paneflow_api::history::History::shipped().request_since("surface.call", &aimed);
+    let older = Some(aimed_since - 1);
     let (_near, mut far, _wire, mut client, _, increment) = counter_there(older);
     restart_the_counter(&mut far);
     let answer = first_answer_of_the_far_plugin(&mut client, &increment);
@@ -472,29 +475,23 @@ fn an_older_far_server_takes_calls_and_long_pastes_as_before() {
 }
 
 #[test]
-fn a_plugin_closed_on_its_server_is_said_closed_and_not_tried_again() {
-    let (mut near, far, wire, client, workspace, increment) = counter_there(None);
-    let mut there = Client::of(&far);
-    let far_workspace = there.call("workspace.list", json!({}))["workspaces"][0]["workspace_id"]
-        .as_u64()
-        .unwrap();
-    let remote = there.surfaces(far_workspace)[0]["surface_id"].clone();
+fn a_plugin_its_server_cannot_create_again_closes_and_is_not_tried_again() {
+    let (mut near, mut far, wire, client, workspace, increment) = counter_there(None);
+    let listen = format!("tcp://{}", far.address());
     wire.cut();
-    there.call("surface.close", json!({"surface_id": remote}));
+    Client::of(&far).call("server.stop", json!({}));
+    let child = far.server.child.take().unwrap();
+    assert!(stop_child(far.home.path(), child));
+    let _without_the_plugin = Machine::start(&["--allow-anonymous", "--extra-listen", &listen]);
     let mut client = restarted_to_restore(&mut near, client, workspace);
     wire.repair();
     let surface = json!({"surface_id": increment["surface_id"]});
-    let shown = wait_for("the near server to say that the surface is closed", || {
-        let shown =
-            client.call("surface.describe", surface.clone())["surface"]["availability"].to_string();
-        shown.contains("closed on lab").then_some(shown)
+    wait_for("the pane of the lost surface to close", || {
+        let shown = client.try_call("surface.describe", surface.clone());
+        (shown["error"]["code"] == "not_found").then_some(())
     });
-    assert!(!shown.contains("retry_at"), "{shown}");
     let error = client.try_call("surface.call", increment)["error"].clone();
-    let message = error["message"].as_str().unwrap();
-    assert!(message.contains("closed on lab"), "{error}");
-    assert!(!message.contains("Next try"), "{error}");
-    client.call("surface.close", surface);
+    assert_eq!(error["code"], "not_found", "{error}");
 }
 
 #[test]

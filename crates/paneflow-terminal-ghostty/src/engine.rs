@@ -62,6 +62,7 @@ pub struct DisplayTerminal {
     pub(crate) output_marks: u64,
     pub(crate) output_search: Option<crate::output_search::OutputSearch>,
     pub(crate) search: Option<crate::native_search::NativeSearch>,
+    pub(crate) history_room: Option<crate::history_room::HistoryRoom>,
     pub(crate) terminal: OwnedHandle<sys::GhosttyTerminal>,
     pub(crate) snapshot_cache: SnapshotCache,
     pub(crate) mouse_encoder_modes: Option<MouseModes>,
@@ -109,7 +110,7 @@ impl DisplayTerminal {
             }
         }
         unsafe { sys::ghostty_terminal_vt_write(self.terminal.raw(), rest.as_ptr(), rest.len()) };
-        self.invalidate_search_rail();
+        self.note_changed_history();
         Ok(())
     }
 
@@ -125,7 +126,7 @@ impl DisplayTerminal {
         let (result, stop) = write_until(self.terminal.raw(), bytes, boundaries);
         self.clipboard_watch
             .note(bytes.get(..stop.consumed).unwrap_or(bytes));
-        self.invalidate_search_rail();
+        self.note_changed_history();
         if result != sys::GhosttyResult_GHOSTTY_NO_VALUE {
             check("terminal_vt_write_until", result)?;
         }
@@ -154,7 +155,7 @@ impl DisplayTerminal {
         let (result, consumed) = write_until_ground(self.terminal.raw(), bytes);
         self.clipboard_watch
             .note(bytes.get(..consumed).unwrap_or(bytes));
-        self.invalidate_search_rail();
+        self.note_changed_history();
         match result {
             sys::GhosttyResult_GHOSTTY_SUCCESS => {
                 if self.history_clear_pending {
@@ -270,7 +271,7 @@ impl DisplayTerminal {
         self.marked_output = None;
         self.clipboard_watch = crate::clipboard_watch::ClipboardWatch::default();
         self.history_clear_pending = false;
-        self.invalidate_search_rail();
+        self.note_changed_history();
         self.snapshot_cache.invalidate();
     }
 
@@ -315,7 +316,7 @@ impl DisplayTerminal {
         unsafe {
             sys::ghostty_terminal_vt_write(self.terminal.raw(), sequence.as_ptr(), sequence.len())
         };
-        self.invalidate_search_rail();
+        self.note_changed_history();
         self.snapshot_cache.invalidate();
         Ok(cleared)
     }
@@ -334,7 +335,7 @@ impl DisplayTerminal {
             self.callbacks.set_size(rows_first);
         }
         resize_terminal(self.terminal.raw(), size)?;
-        self.invalidate_search_rail();
+        self.note_changed_history();
         self.snapshot_cache.invalidate();
         self.callbacks.set_size(size);
         Ok(())

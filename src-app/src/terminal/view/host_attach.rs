@@ -91,6 +91,24 @@ enum AttachOutcome {
 
 const HOST_LINK_TEXT: &str = "host-link-text";
 
+fn host_link_button(
+    id: &'static str,
+    label: &'static str,
+    ui: crate::theme::ColorPalette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    use crate::settings::components::KeyboardStopExt as _;
+    use crate::ui_primitives::{AccessibleControlExt as _, TooltipDelayExt as _};
+
+    if crate::ui_primitives::interface_style::classic() {
+        return crate::settings::components::secondary_button(id, label, ui, on_click);
+    }
+    crate::app::notifications::rounded_toast_button(id, label, ui)
+        .keyboard_stop(gpui::px(13.))
+        .delayed_tooltip(crate::ui_primitives::text_tooltip(label))
+        .on_activate(on_click)
+}
+
 impl TerminalView {
     pub(crate) fn suspend_remote(&mut self, cx: &mut Context<Self>) {
         if self.terminal.remote && self.terminal.mark_control_cut(true) {
@@ -183,6 +201,7 @@ impl TerminalView {
             fallback_to: None,
             space_env: None,
             declared,
+            beside: None,
         };
         let (mut terminal, pending) = TerminalState::new_pending_with_shell_quoting(
             80,
@@ -225,11 +244,10 @@ impl TerminalView {
                 async |_| {
                     let (link, session) = (link.clone(), session.clone());
                     let shown_in = started_for.clone();
-                    executor
-                        .spawn(async move {
-                            host_link::resolve_remote(link, session, &|| shown_in.was_shut_down())
-                        })
-                        .await
+                    smol::unblock(move || {
+                        host_link::resolve_remote(link, session, &|| shown_in.was_shut_down())
+                    })
+                    .await
                 },
                 async |pause| Self::wait_before_retry(&this, epoch, pause, cx).await,
             )
@@ -392,15 +410,11 @@ impl TerminalView {
                 }),
             resume,
             surface: self.surface_to_start_in(intent),
+            beside: self.launch.beside.clone(),
         };
         let spawn_rule = crate::workspace::SpawnCwd {
             cwd: None,
-            confine_to: self
-                .launch
-                .saved_sandbox_folder()
-                .filter(|folder| !folder.is_empty())
-                .map(std::path::PathBuf::from)
-                .or_else(|| self.launch.confine_to.clone()),
+            confine_to: self.launch.confine_to.clone(),
             fallback: self.launch.fallback_to.clone(),
         };
         let max_scrollback = crate::config_snapshot::current(cx)
@@ -523,10 +537,10 @@ impl TerminalView {
                         AttachOutcome::Attached(hosted) => {
                             view.launches.shown = Some(hosted.attachment.generation);
                             view.replaces_its_session = false;
-                            if std::mem::take(&mut view.follows_the_layout) {
+                            let opened_beside = view.launch.beside.take().is_some();
+                            if std::mem::take(&mut view.follows_the_layout) || opened_beside {
                                 view.launch.cwd = Some(hosted.cwd.clone().into());
                             }
-                            view.launch.keep_sandbox(hosted.sandbox.as_ref());
                             view.saved_scrollback = None;
                             view.needs_initial_clear
                                 .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -541,7 +555,6 @@ impl TerminalView {
                             }
                         }
                         AttachOutcome::Ended(end, final_text) => {
-                            view.launch.keep_sandbox(end.sandbox());
                             view.launches.shown = view.launches.shown.max(end.ended_generation());
                             match final_text {
                                 Some(final_text)
@@ -685,6 +698,7 @@ impl TerminalView {
             return;
         }
         self.launch.cwd = Some(cwd);
+        self.launch.beside = None;
         self.launch.confine_to = None;
         self.launch.fallback_to = None;
         self.relaunch_pending = true;
@@ -710,19 +724,15 @@ impl TerminalView {
         self.pending_resume = None;
         self.saved_scrollback = None;
         self.replaces_its_session = false;
-        self.shows_an_earlier_session = true;
         self.follows_the_layout = true;
         self.launch.confine_to = None;
         self.launch.fallback_to = None;
-        self.launch.forget_sandbox_folder();
         self.start_hosted_session(SessionIntent::Reattach, false, cx);
     }
 
     pub(super) fn relaunch_when_ended(&mut self, cx: &mut Context<Self>) {
         if self.relaunch_pending && matches!(self.terminal.host_link, HostLinkState::Ended(_)) {
             self.relaunch_pending = false;
-            self.launch.forget_sandbox_folder();
-            self.shows_an_earlier_session = false;
             self.start_hosted_session(SessionIntent::Create, true, cx);
         }
     }
@@ -821,9 +831,6 @@ impl TerminalView {
         if self.terminal.remote {
             return;
         }
-        if intent == SessionIntent::Create && self.shows_an_earlier_session {
-            self.launch.refuse_a_sandbox_without_a_known_folder();
-        }
         if fresh_identity {
             self.launches = Launches::default();
             self.replaces_its_session = !self.outside_the_layout;
@@ -910,24 +917,27 @@ impl TerminalView {
             _ => false,
         };
 
+        let glass = crate::config_snapshot::current(cx).glass_panes_enabled();
+        let (left, right, vertical) = crate::app::notifications::toast_padding(action.is_some());
         let mut bar = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(gpui::px(10.0))
-            .px(gpui::px(12.0))
-            .py(gpui::px(7.0))
+            .pl(gpui::px(left))
+            .pr(gpui::px(right))
+            .py(gpui::px(vertical))
             .child(
                 div()
                     .min_w_0()
-                    .text_xs()
-                    .text_color(ui.text_muted_color)
+                    .text_size(gpui::px(12.5))
+                    .when(wraps, |text| text.text_center())
                     .when(!wraps, |text| text.truncate())
                     .debug_selector(|| HOST_LINK_TEXT.into())
                     .child(text),
             );
         if let Some(label) = action {
-            bar = bar.child(crate::settings::components::secondary_button(
+            bar = bar.child(host_link_button(
                 "host-link-action",
                 label,
                 ui,
@@ -938,7 +948,7 @@ impl TerminalView {
         }
         if let Some(label) = secondary {
             bar = bar.child(
-                crate::settings::components::secondary_button(
+                host_link_button(
                     "host-link-secondary-action",
                     label,
                     ui,
@@ -963,12 +973,14 @@ impl TerminalView {
                 .justify_center()
                 .pb(gpui::px(10.0))
                 .child(
-                    crate::ui_primitives::squircle_skin(
-                        div().id("host-link-bar").min_w_0().max_w(gpui::px(420.0)),
-                        "host-link-bar",
-                        crate::ui_primitives::ROW_RADIUS,
-                        Some(ui.chrome_color),
-                        None,
+                    crate::app::notifications::toast_surface(
+                        div()
+                            .id("host-link-bar")
+                            .debug_selector(|| "host-link-bar".into())
+                            .min_w_0()
+                            .max_w(gpui::px(420.0)),
+                        ui,
+                        glass,
                     )
                     .child(bar),
                 )
@@ -1164,8 +1176,15 @@ mod tests {
                 }
             })
         });
-        cx.run_until_parked();
-        assert!(notified.get());
+        let deadline = Instant::now() + wait;
+        while !notified.get() {
+            assert!(
+                Instant::now() < deadline,
+                "nothing says the session is missing"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
         missing.update(cx, |v, cx| {
             v.resume_hosted_session(cx);
             assert!(v.remote_missing());
@@ -1181,141 +1200,6 @@ mod tests {
         }
         a.link.close();
         b.link.close();
-    }
-
-    #[cfg(windows)]
-    struct SavedSandboxedPane {
-        root: tempfile::TempDir,
-        host: Arc<paneflow_host::SessionHost>,
-        server: paneflow_host::ServerHandle,
-        view: gpui::Entity<TerminalView>,
-    }
-
-    #[cfg(windows)]
-    impl SavedSandboxedPane {
-        fn restore(reported: &str, cx: &mut gpui::TestAppContext) -> Self {
-            use paneflow_config::schema::{
-                SANDBOX_FOLDER_ENV, SANDBOX_REQUEST_ENV, SANDBOX_REQUEST_PANEFLOW, SessionId,
-            };
-            cx.executor().allow_parking();
-            let root = tempfile::tempdir().unwrap();
-            for folder in ["home", "worktree/src", "repository"] {
-                std::fs::create_dir_all(root.path().join(folder)).unwrap();
-            }
-            let home = root.path().join("home");
-            std::fs::write(
-                home.join("paneflow.json"),
-                r#"{"default_shell": "cmd.exe", "shell_integration": false}"#,
-            )
-            .unwrap();
-            unsafe {
-                std::env::set_var(paneflow_home::HOME_ENV, &home);
-            }
-            let endpoint = paneflow_home::host_endpoint_path(&home);
-            let host =
-                paneflow_host::SessionHost::open(&home, &endpoint, Default::default()).unwrap();
-            host.use_sandbox_helper(std::env::var_os("ComSpec").unwrap().into());
-            let server = paneflow_host::ServerHandle::spawn(Arc::clone(&host), endpoint).unwrap();
-            let saved = std::collections::HashMap::from([
-                (
-                    SANDBOX_REQUEST_ENV.to_string(),
-                    SANDBOX_REQUEST_PANEFLOW.to_string(),
-                ),
-                (
-                    SANDBOX_FOLDER_ENV.to_string(),
-                    real(&root.path().join("worktree")).display().to_string(),
-                ),
-            ]);
-            let reported = root.path().join(reported);
-            let view = cx.new(|cx| {
-                let mut view = TerminalView::attach_restored(
-                    1,
-                    Some(reported),
-                    Some(saved),
-                    SessionId::new(),
-                    cx,
-                );
-                view.recover_when_restored();
-                view
-            });
-            Self {
-                root,
-                host,
-                server,
-                view,
-            }
-        }
-
-        fn launched(&self, count: usize, cx: &mut gpui::TestAppContext) -> std::path::PathBuf {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            loop {
-                cx.run_until_parked();
-                let mut known = self.host.list(None);
-                known.sort_by_key(|summary| summary.manifest.created_at_ms);
-                let link = self
-                    .view
-                    .read_with(cx, |view, _| view.terminal.host_link.clone());
-                assert!(
-                    !matches!(link, HostLinkState::Unavailable(_)),
-                    "the pane does not come back: {link:?}"
-                );
-                if known.len() == count && link == HostLinkState::Attached {
-                    let launched = known.pop().unwrap().manifest;
-                    assert!(launched.launch.sandbox, "the pane left its sandbox");
-                    return real(std::path::Path::new(&launched.cwd));
-                }
-                assert!(std::time::Instant::now() < deadline, "{link:?}: {known:?}");
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                cx.executor()
-                    .advance_clock(std::time::Duration::from_millis(25));
-            }
-        }
-
-        fn folder(&self, name: &str) -> std::path::PathBuf {
-            real(&self.root.path().join(name))
-        }
-
-        fn close(self, cx: &mut gpui::TestAppContext) {
-            drop(self.view);
-            cx.run_until_parked();
-            let _ = self.host.request_shutdown(true);
-            self.server.stop().unwrap();
-        }
-    }
-
-    #[cfg(windows)]
-    fn real(folder: &std::path::Path) -> std::path::PathBuf {
-        paneflow_launch::cwd::strip_verbatim_prefix(folder.canonicalize().unwrap())
-    }
-
-    #[cfg(windows)]
-    #[gpui::test]
-    fn a_saved_sandboxed_pane_ignores_a_reported_folder_outside_its_own(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        for (reported, expected) in [("repository", "worktree"), ("worktree/src", "worktree/src")] {
-            let pane = SavedSandboxedPane::restore(reported, cx);
-            assert_eq!(pane.launched(1, cx), pane.folder(expected));
-            pane.close(cx);
-        }
-    }
-
-    #[cfg(windows)]
-    #[gpui::test]
-    fn a_sandboxed_pane_moves_to_the_repository_when_the_user_removes_its_worktree(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let pane = SavedSandboxedPane::restore("worktree", cx);
-        pane.launched(1, cx);
-        let repository = pane.folder("repository");
-        pane.view
-            .update(cx, |view, cx| view.relaunch_in(repository.clone(), cx));
-        let session = pane
-            .view
-            .read_with(cx, |view, _| view.terminal.session_id.clone());
-        pane.host.stop(&session, None).unwrap();
-        assert_eq!(pane.launched(2, cx), repository);
-        pane.close(cx);
     }
 
     #[gpui::test]
@@ -1411,15 +1295,28 @@ mod tests {
             view
         });
         let quiet = |cx: &mut gpui::TestAppContext| {
+            let answered = |cx: &mut gpui::TestAppContext| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                loop {
+                    cx.run_until_parked();
+                    let shown = view.read_with(cx, |view, _| view.terminal.host_link.clone());
+                    if shown != HostLinkState::Attaching {
+                        return shown;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "no answer came");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
             for _ in 0..25 {
-                cx.run_until_parked();
+                answered(cx);
                 cx.executor().advance_clock(FOLLOW_AGAIN_AFTER);
                 std::thread::sleep(Duration::from_millis(20));
             }
-            cx.run_until_parked();
-            view.read_with(cx, |view, _| {
-                (view.attaches_for_test(), view.terminal.host_link.clone())
-            })
+            let shown = answered(cx);
+            (
+                view.read_with(cx, |view, _| view.attaches_for_test()),
+                shown,
+            )
         };
         let (attaches, shown) = quiet(cx);
         assert!(matches!(shown, HostLinkState::Ended(_)), "{shown:?}");
@@ -1712,10 +1609,16 @@ mod tests {
         let another = remote.is_some().then(live);
         let gate = home.join("slow-pane");
         let slow = launch(
-            [(
-                "PANEFLOW_TEST_CHILD_START_GATE".to_string(),
-                gate.display().to_string(),
-            )]
+            [
+                (
+                    "PANEFLOW_TEST_CHILD_START_GATE".to_string(),
+                    gate.display().to_string(),
+                ),
+                (
+                    "PANEFLOW_TEST_CHILD_START_UNDATED".to_string(),
+                    "1".to_string(),
+                ),
+            ]
             .into(),
         );
         let shown = std::thread::scope(|scope| {
@@ -1930,6 +1833,390 @@ mod tests {
         server.stop();
     }
 
+    #[gpui::test]
+    fn a_pane_cut_at_any_step_of_its_attach_waits_then_attaches_by_itself(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if !crate::app::layout_pins::ran_in_its_own_home(
+            a_pane_cut_at_any_step_of_its_attach_waits_then_attaches_by_itself,
+        ) {
+            a_pane_waits_out_a_cut_at_each_step(false, cx);
+        }
+    }
+
+    #[gpui::test]
+    fn a_remote_pane_cut_at_any_step_of_its_attach_waits_then_attaches_by_itself(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if !crate::app::layout_pins::ran_in_its_own_home(
+            a_remote_pane_cut_at_any_step_of_its_attach_waits_then_attaches_by_itself,
+        ) {
+            a_pane_waits_out_a_cut_at_each_step(true, cx);
+        }
+    }
+
+    fn a_pane_waits_out_a_cut_at_each_step(remote: bool, cx: &mut gpui::TestAppContext) {
+        use crate::test_server::{AnswerCuts, TestServer, call, frame_content};
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        fn names(sent: &[u8], method: &str) -> bool {
+            String::from_utf8_lossy(&frame_content(sent).1).contains(&format!("\"{method}\""))
+        }
+
+        cx.executor().allow_parking();
+        let patience = Duration::from_secs(60);
+        let home = paneflow_home::paneflow_home().unwrap();
+        let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+        let config = json!({"default_shell": shell, "shell_integration": false});
+        std::fs::write(home.join("paneflow.json"), config.to_string()).unwrap();
+        let config = serde_json::from_value(config).unwrap();
+        cx.update(|cx| crate::config_snapshot::publish(&config, cx));
+        let server = TestServer::start(&home);
+        let made = call(
+            &server.endpoint,
+            "workspace.create",
+            json!({"name": "w", "cwd": home}),
+            patience,
+        );
+        assert!(made.is_object(), "{made}");
+        let deadline = Instant::now() + patience;
+        let session = loop {
+            if let Some(row) = server.host().list(None).into_iter().find(|row| row.live) {
+                break row.manifest.session;
+            }
+            assert!(Instant::now() < deadline, "the first terminal never ran");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let settle = |view: &gpui::Entity<TerminalView>,
+                      cx: &mut gpui::TestAppContext,
+                      done: fn(&HostLinkState) -> bool| {
+            let deadline = Instant::now() + patience;
+            loop {
+                cx.run_until_parked();
+                let shown = view.read_with(cx, |view, _| view.terminal.host_link.clone());
+                if done(&shown) || Instant::now() >= deadline {
+                    break shown;
+                }
+                let step = Duration::from_millis(20);
+                std::thread::sleep(step);
+                cx.executor().advance_clock(step);
+            }
+        };
+        let through = |cuts: &Arc<AnswerCuts>| {
+            let endpoint = cuts.endpoint(&server.endpoint);
+            if !remote {
+                crate::control_link::forget(&server.endpoint);
+                return crate::control_link::adopt_for_test(&server.endpoint, endpoint);
+            }
+            let hello = paneflow_wire::link::LinkHello::new("app", host_link::CLIENT_NAME, "1");
+            let link = paneflow_wire::link::Link::open(endpoint, hello, |_, _| {}).unwrap();
+            link.call("workspace.attach_all", json!({}), patience)
+                .unwrap();
+            link
+        };
+        let shown_over = |link: &paneflow_wire::link::Link, cx: &mut gpui::TestAppContext| {
+            let reached = remote.then(|| (1, link.clone()));
+            cx.new(|cx| match reached {
+                Some(_) => {
+                    TerminalView::attach_existing(1, None, None, session.clone(), reached, cx)
+                }
+                None => TerminalView::attach_restored(1, None, None, session.clone(), cx),
+            })
+        };
+
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Pane {
+            Running,
+            New,
+            Restarted,
+            Ended,
+        }
+        type Step = (&'static str, Pane, fn(&[u8]) -> bool, &'static [usize]);
+        let steps: [Step; 9] = [
+            (
+                "greet",
+                Pane::Running,
+                |sent| names(sent, "host.hello"),
+                &[0],
+            ),
+            (
+                "inspect",
+                Pane::Running,
+                |sent| names(sent, "session.inspect"),
+                &[0],
+            ),
+            (
+                "ticket",
+                Pane::Running,
+                |sent| names(sent, "data.connect"),
+                &[0],
+            ),
+            (
+                "take",
+                Pane::Running,
+                |sent| names(sent, "workspace.attach"),
+                &[0],
+            ),
+            (
+                "follow",
+                Pane::Running,
+                |sent| sent.starts_with(b"GET /api/data "),
+                &[0, 60],
+            ),
+            (
+                "saved state",
+                Pane::Running,
+                |sent| sent.starts_with(b"GET /api/data "),
+                &[200, 240, 280, 400],
+            ),
+            (
+                "launch",
+                Pane::New,
+                |sent| names(sent, "session.create"),
+                &[0],
+            ),
+            (
+                "last lines",
+                Pane::Ended,
+                |sent| names(sent, "session.text"),
+                &[0],
+            ),
+            (
+                "restart",
+                Pane::Restarted,
+                |sent| names(sent, "session.restart"),
+                &[0],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (step, pane, asks, bytes_let_through) in steps {
+            if remote && matches!(pane, Pane::New | Pane::Restarted) {
+                continue;
+            }
+            if pane == Pane::Ended {
+                server.host().stop(&session, None).unwrap();
+            }
+            let cuts = AnswerCuts::to_what(asks);
+            let link = through(&cuts);
+            let programs = || {
+                let known = server.host().list(None);
+                let generation = server.host().inspect(&session).unwrap().manifest.generation;
+                (known.len(), generation.get())
+            };
+            let (sessions, generation) = programs();
+            let once = match pane {
+                Pane::New => (sessions + 1, generation),
+                Pane::Restarted => (sessions, generation + 1),
+                Pane::Running | Pane::Ended => (sessions, generation),
+            };
+            cuts.plan(bytes_let_through);
+            cuts.refuse_past_the_plan(true);
+            let view = match pane {
+                Pane::New => cx.new(|cx| TerminalView::with_cwd(1, Some(home.clone()), None, cx)),
+                Pane::Running | Pane::Ended | Pane::Restarted => shown_over(&link, cx),
+            };
+            if pane == Pane::Restarted {
+                view.update(cx, |view, _| view.outside_the_layout = true);
+                let ended = settle(&view, cx, |link| matches!(link, HostLinkState::Ended(_)));
+                assert!(
+                    matches!(ended, HostLinkState::Ended(_)),
+                    "{step}: {ended:?}"
+                );
+                view.update(cx, |view, cx| {
+                    let generation = server.host().inspect(&session).unwrap().manifest.generation;
+                    let intent = SessionIntent::Restart {
+                        expected: Some(generation),
+                    };
+                    view.start_hosted_session(intent, false, cx);
+                });
+            }
+            let cut = settle(&view, cx, |link| *link != HostLinkState::Attaching);
+            let deadline = Instant::now() + patience;
+            while !cuts.is_plan_done() && cut == HostLinkState::Reconnecting {
+                assert!(Instant::now() < deadline, "{step}: not every cut was made");
+                settle(&view, cx, |_| true);
+                std::thread::sleep(Duration::from_millis(20));
+                cx.executor().advance_clock(Duration::from_millis(20));
+            }
+            let still = settle(&view, cx, |_| true);
+            let after_the_cut_request = programs();
+            cuts.refuse_past_the_plan(false);
+            let settled = settle(&view, cx, |link| {
+                matches!(
+                    link,
+                    HostLinkState::Attached
+                        | HostLinkState::Ended(_)
+                        | HostLinkState::Unavailable(_)
+                )
+            });
+            let settles = match &settled {
+                HostLinkState::Ended(end) => {
+                    pane == Pane::Ended
+                        && matches!(end.kind, host_link::HostLinkEndKind::Exited { .. })
+                        && !end.detail.contains("no longer available")
+                }
+                settled => pane != Pane::Ended && *settled == HostLinkState::Attached,
+            };
+            assert_eq!(after_the_cut_request, once, "{step}: the cut request ran");
+            assert_eq!(programs(), once, "{step}: it ran only once");
+            let waits = [&cut, &still].map(|shown| *shown == HostLinkState::Reconnecting);
+            if !settles || waits != [true, true] {
+                wrong.push((step, cut, still, settled));
+            }
+            view.update(cx, |view, _| view.terminal.ghostty_session().shutdown());
+            if remote {
+                link.close();
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        if remote {
+            server.host().restart(&session, None).unwrap();
+        }
+
+        let cuts = AnswerCuts::to_what(|sent| names(sent, "session.inspect"));
+        let link = through(&cuts);
+        cuts.plan(&[0]);
+        cuts.refuse_past_the_plan(true);
+        let view = shown_over(&link, cx);
+        let cut = settle(&view, cx, |link| *link != HostLinkState::Attaching);
+        assert_eq!(cut, HostLinkState::Reconnecting);
+        server.stop();
+        cuts.refuse_past_the_plan(false);
+        if !remote {
+            settle(&view, cx, |link| *link != HostLinkState::Reconnecting);
+        }
+        for _ in 0..50 {
+            let waiting = settle(&view, cx, |_| true);
+            assert!(
+                matches!(
+                    waiting,
+                    HostLinkState::Reconnecting | HostLinkState::WaitingForTheSavedState(_)
+                ),
+                "{waiting:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            cx.executor().advance_clock(Duration::from_millis(20));
+        }
+        let server = TestServer::start(&home);
+        server.restore_every_terminal();
+        let settled = settle(&view, cx, |link| {
+            matches!(
+                link,
+                HostLinkState::Attached | HostLinkState::Ended(_) | HostLinkState::Unavailable(_)
+            )
+        });
+        assert_eq!(settled, HostLinkState::Attached);
+        view.update(cx, |view, _| view.terminal.ghostty_session().shutdown());
+        link.close();
+        server.stop();
+    }
+
+    #[gpui::test]
+    fn a_pane_waiting_for_its_server_says_at_once_that_an_old_one_took_its_place(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::test_server::{OldServer, TestServer};
+        use paneflow_wire::transport::{RecvHalf, RemoteStream, SendHalf};
+        use std::io;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct Current(paneflow_wire::Peer, Mutex<RecvHalf>, Mutex<SendHalf>);
+
+        enum Reached {
+            Current(Current),
+            Old(OldServer),
+        }
+
+        impl RemoteStream for Reached {
+            fn recv(&self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+                match self {
+                    Self::Current(to) => {
+                        to.1.lock().unwrap().recv(buffer, Instant::now() + timeout)
+                    }
+                    Self::Old(old) => old.recv(buffer, timeout),
+                }
+            }
+
+            fn send_all(&self, payload: &[u8], timeout: Duration) -> io::Result<()> {
+                match self {
+                    Self::Current(to) => to.2.lock().unwrap().send_all(payload, timeout),
+                    Self::Old(old) => old.send_all(payload, timeout),
+                }
+            }
+
+            fn break_off(&self) {
+                if let Self::Current(to) = self {
+                    to.0.break_off();
+                }
+            }
+        }
+
+        const CURRENT: usize = 0;
+        const NONE: usize = 1;
+        const OLD: usize = 2;
+        cx.executor().allow_parking();
+        let home = tempfile::tempdir().unwrap();
+        let server = TestServer::start(home.path());
+        let session = paneflow_config::schema::SessionId::new();
+        let running = Arc::new(AtomicUsize::new(CURRENT));
+        let (dialed, path) = (Arc::clone(&running), server.endpoint.clone());
+        let endpoint = paneflow_wire::Endpoint::remote("lab", move |timeout| {
+            Ok(match dialed.load(Ordering::Acquire) {
+                CURRENT => {
+                    let duplex = paneflow_wire::Duplex::connect(&path, timeout)?;
+                    let peer = duplex.peer();
+                    let (reader, writer) = duplex.split();
+                    Reached::Current(Current(peer, Mutex::new(reader), Mutex::new(writer)))
+                }
+                OLD => Reached::Old(OldServer::default()),
+                _ => return Err(io::ErrorKind::ConnectionRefused.into()),
+            })
+        })
+        .unwrap();
+        let hello = paneflow_wire::link::LinkHello::new("app", host_link::CLIENT_NAME, "1");
+        let link = paneflow_wire::link::Link::open(endpoint, hello, |_, _| {}).unwrap();
+        running.store(NONE, Ordering::Release);
+        link.drop_connection_for_test();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while link.is_connected() {
+            assert!(Instant::now() < deadline, "the connection is never lost");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let view = cx.new(|cx| {
+            TerminalView::attach_existing(1, None, None, session, Some((1, link.clone())), cx)
+        });
+        let shows = |wanted: fn(&HostLinkState) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                cx.run_until_parked();
+                let shown = view.read_with(cx, |view, _| view.terminal.host_link.clone());
+                if wanted(&shown) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{shown:?}");
+                std::thread::sleep(Duration::from_millis(20));
+                cx.executor().advance_clock(Duration::from_millis(20));
+            }
+        };
+        cx.run_until_parked();
+        let shown = view.read_with(cx, |view, _| view.terminal.host_link.clone());
+        assert_eq!(
+            shown,
+            HostLinkState::Attaching,
+            "an attempt on a link that is down holds a thread of the background executor"
+        );
+        shows(|shown| *shown == HostLinkState::Reconnecting);
+        running.store(OLD, Ordering::Release);
+        shows(
+            |shown| matches!(shown, HostLinkState::Unavailable(why) if why.contains("refused its control connection")),
+        );
+        view.update(cx, |view, _| view.terminal.ghostty_session().shutdown());
+        link.close();
+        server.stop();
+    }
+
     #[test]
     fn a_ghostty_start_error_reports_the_initialization_phase_and_os_error() {
         let os_error = anyhow::Error::new(std::io::Error::from_raw_os_error(5));
@@ -2117,6 +2404,69 @@ mod tests {
             view.update(cx, |view, _| view.terminal.ghostty_session().shutdown());
         }
         server.stop();
+    }
+
+    #[gpui::test]
+    fn pane_notices_follow_the_toast_shape_and_glass(cx: &mut gpui::TestAppContext) {
+        use gpui::{px, size};
+        use paneflow_config::schema::InterfaceStyle::{Classic, Rounded};
+
+        let (view, cx) = cx.add_window_view(|_, cx| TerminalView::display_only_for_test(1, cx));
+        cx.simulate_resize(size(px(600.), px(400.)));
+        for (style, glass, link) in [
+            (Rounded, false, HostLinkState::WaitingForAnotherPane),
+            (Rounded, true, HostLinkState::Reconnecting),
+            (
+                Classic,
+                true,
+                HostLinkState::Unavailable("Server unavailable".into()),
+            ),
+            (
+                Classic,
+                false,
+                HostLinkState::Ended(HostLinkEnd::exited(1, None)),
+            ),
+        ] {
+            view.update(cx, |view, cx| {
+                crate::config_snapshot::publish(
+                    &paneflow_config::schema::PaneFlowConfig {
+                        interface_style: Some(style),
+                        glass_panes: Some(glass),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                crate::ui_primitives::interface_style::set_interface_style(style, cx);
+                view.terminal.host_link = link;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let frame = cx.debug_bounds("host-link-bar").expect("pane notice");
+            assert!((frame.center().x - px(300.)).abs() <= px(0.5));
+            let radius = match style {
+                Rounded => frame.size.height / 2.,
+                Classic => px(12.),
+            };
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let scale = window.scale_factor();
+                let bounds = frame.scale(scale);
+                let quads = window.painted_quads();
+                let mut layers = quads.iter().filter(|q| {
+                    q.bounds == bounds && q.corner_radii.top_left.0 == radius.as_f32() * scale
+                });
+                assert!(
+                    layers.clone().any(|q| q.background.as_solid().is_some()),
+                    "{style:?} fill"
+                );
+                assert_eq!(
+                    layers.any(|q| q.background.as_solid().is_none()),
+                    glass,
+                    "{style:?} glass"
+                );
+            });
+        }
     }
 
     #[gpui::test]

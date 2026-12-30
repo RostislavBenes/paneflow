@@ -125,7 +125,7 @@ pub(crate) fn hash_worktree_files(
     ];
     let mut attribute_dirs: BTreeSet<&[u8]> = BTreeSet::new();
     for (index, path) in paths.iter().enumerate() {
-        if !crate::work_tree::is_a_plain_name(&String::from_utf8_lossy(path)) {
+        if !crate::paths::is_a_plain_name(&String::from_utf8_lossy(path)) {
             continue;
         }
         let relative = path_from_bytes(path);
@@ -204,7 +204,7 @@ fn run_hash_object(
         command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &location.objects);
     }
     if conversion == Conversion::Filtered {
-        snapshot.neutralize_filters(&mut command)?;
+        snapshot.remember_the_filters_in(&mut command)?;
     }
     let mut stdin = Vec::new();
     for member in members {

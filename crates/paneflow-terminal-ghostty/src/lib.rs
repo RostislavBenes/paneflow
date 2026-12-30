@@ -51,6 +51,7 @@ native_modules!(
     grid,
     handles,
     hibernation,
+    history_room,
     html_output,
     input_options,
     kitty,

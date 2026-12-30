@@ -29,6 +29,7 @@ use super::projection;
 pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_GRACE: Duration = Duration::from_secs(5);
+const CRASH_GRACE: Duration = Duration::from_secs(2);
 const MAX_PENDING: usize = CONTROL_PENDING_REQUESTS;
 const MAX_DELEGATED_REQUESTS: u8 = 8;
 const NO_API_GRANT: &str = "this plugin connection grants no server API permissions";
@@ -173,10 +174,104 @@ struct CallScope {
     departure: Option<Arc<Departure>>,
 }
 
+#[derive(Debug)]
+pub(super) enum StartFailure {
+    Refused(Option<String>),
+    OtherRevision(String),
+    Missing(String),
+    NotRun(String),
+    Crashed(String),
+    Other(String),
+}
+
+impl StartFailure {
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Refused(_) => "The plugin refused to start.",
+            Self::OtherRevision(_) => {
+                "The plugin asked for an API revision that this server does not support, so the plugin and Paneflow are probably different versions."
+            }
+            Self::Missing(_) => "The plugin's program could not be started, because it is missing.",
+            Self::NotRun(_) => "The plugin's program could not be started.",
+            Self::Crashed(ended) => return format!("The plugin crashed ({ended})."),
+            Self::Other(_) => "The plugin could not start.",
+        }
+        .into()
+    }
+
+    pub const fn is_tried_again(&self) -> bool {
+        matches!(self, Self::Missing(_) | Self::NotRun(_) | Self::Crashed(_))
+    }
+
+    pub fn said(self) -> Option<String> {
+        match self {
+            Self::Refused(said) => said,
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for StartFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(Some(said)) => write!(formatter, "the plugin refused to start: {said}"),
+            Self::Refused(None) => formatter.write_str("the plugin refused to start"),
+            Self::Crashed(ended) => write!(formatter, "the plugin crashed ({ended})"),
+            Self::OtherRevision(detail)
+            | Self::Missing(detail)
+            | Self::NotRun(detail)
+            | Self::Other(detail) => formatter.write_str(detail),
+        }
+    }
+}
+
+impl From<String> for StartFailure {
+    fn from(detail: String) -> Self {
+        Self::Other(detail)
+    }
+}
+
+impl From<&str> for StartFailure {
+    fn from(detail: &str) -> Self {
+        Self::Other(detail.to_owned())
+    }
+}
+
 #[derive(Clone)]
-pub(super) struct Failure {
-    pub message: String,
-    pub voluntary: bool,
+pub(super) enum Failure {
+    Left(String),
+    Crashed(String),
+    Broken(String),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Crashed(ended) => write!(formatter, "the plugin crashed ({ended})"),
+            Self::Left(detail) | Self::Broken(detail) => formatter.write_str(detail),
+        }
+    }
+}
+
+impl From<Failure> for StartFailure {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Crashed(ended) => Self::Crashed(ended),
+            Failure::Left(detail) | Failure::Broken(detail) => Self::Other(detail),
+        }
+    }
+}
+
+fn ended(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return format!("signal {signal}");
+    }
+    match status.code() {
+        Some(code) if (0..0x1_0000).contains(&code) => format!("exit status {code}"),
+        Some(code) => format!("exit status {code:#x}"),
+        None => status.to_string(),
+    }
 }
 
 struct Tracked {
@@ -257,7 +352,7 @@ impl Connection {
         scratch: tempfile::TempDir,
         declaration: &Declaration,
         starting: impl FnOnce(&Arc<Self>) -> Result<(), String>,
-    ) -> Result<(Arc<Self>, Welcome), String> {
+    ) -> Result<(Arc<Self>, Welcome), StartFailure> {
         let data = Data::listen().map_err(|error| error.to_string())?;
         hello.data_endpoint = Some(data.address());
         let PipedSession {
@@ -295,7 +390,7 @@ impl Connection {
                 if let Err(error) = write_frames(stdin, &frames)
                     && let Some(link) = owner.upgrade()
                 {
-                    link.fail(error.to_string());
+                    link.broke(error.to_string());
                 }
             })
             .map_err(|error| error.to_string())?;
@@ -309,17 +404,22 @@ impl Connection {
         link.send(&hello)?;
         let frame = welcome
             .recv_timeout(START_TIMEOUT)
-            .map_err(|_| "the plugin did not answer hello".to_string())??;
+            .map_err(|_| "the plugin did not answer hello".to_string())?
+            .map_err(|detail| link.failure().map_or(detail.into(), StartFailure::from))?;
+        if frame["type"] == "bye" {
+            let said = frame["reason"].as_str().and_then(super::plugin_text);
+            return Err(StartFailure::Refused(said));
+        }
         if frame["type"] != "welcome" {
             return Err("the plugin's first message must be welcome".into());
         }
         let welcome: Welcome = serde_json::from_value(frame)
             .map_err(|_| "the plugin sent an invalid welcome".to_string())?;
         if !(API_MIN..=API_MAX).contains(&welcome.api_revision) {
-            return Err(format!(
+            return Err(StartFailure::OtherRevision(format!(
                 "the plugin chose API revision {}, outside the server's range {API_MIN} through {API_MAX}",
                 welcome.api_revision
-            ));
+            )));
         }
         link.revision.store(welcome.api_revision, Ordering::Release);
         Ok((link, welcome))
@@ -390,7 +490,7 @@ impl Connection {
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(reason) = &state.closed {
-                return Err(reason.message.clone().into());
+                return Err(reason.to_string().into());
             }
             if state.pending.len() >= MAX_PENDING {
                 return Err(String::from("too many plugin requests are pending").into());
@@ -480,7 +580,7 @@ impl Connection {
     pub fn track(&self, id: String, handle: SurfaceHandle) -> Result<(), ServeError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(reason) = &state.closed {
-            return Err(ServeError::internal(reason.message.clone()));
+            return Err(ServeError::internal(reason.to_string()));
         }
         let sent = state
             .scoped_window
@@ -611,7 +711,7 @@ impl Connection {
     pub fn event(&self, id: &str, body: Value) -> Result<(), ServeError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(reason) = &state.closed {
-            return Err(ServeError::internal(reason.message.clone()));
+            return Err(ServeError::internal(reason.to_string()));
         }
         let State {
             surfaces,
@@ -872,7 +972,6 @@ impl Connection {
         crate::registry::registry()
             .and_then(|registry| {
                 registry.authorize_stream(
-                    &worker,
                     "events.follow",
                     &json!({"types":["surface.renamed"]}),
                     &caller.principal,
@@ -1188,7 +1287,7 @@ impl Connection {
         if let Err(error) =
             self.send(&json!({"type": "ping", "id": id, "timeout_ms": PING_TIMEOUT.as_millis()}))
         {
-            self.fail(error);
+            self.broke(error);
         }
     }
 
@@ -1284,10 +1383,7 @@ impl Connection {
                     .as_str()
                     .filter(|reason| !reason.is_empty())
                     .unwrap_or("the plugin stopped");
-                self.closed(Failure {
-                    message: reason.to_string(),
-                    voluntary: true,
-                });
+                self.closed(Failure::Left(reason.to_string()));
                 return Err(reason.to_string());
             }
             Some(_) => {
@@ -1317,14 +1413,14 @@ impl Connection {
         Ok(())
     }
 
-    fn welcome(&self, frame: Result<Value, String>) -> bool {
+    fn welcome(&self, frame: Value) -> bool {
         let reply = self
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .welcome
             .take();
-        reply.is_some_and(|reply| reply.send(frame).is_ok())
+        reply.is_some_and(|reply| reply.send(Ok(frame)).is_ok())
     }
 
     fn closed(&self, reason: Failure) {
@@ -1334,28 +1430,37 @@ impl Connection {
             return;
         }
         if let Some(welcome) = state.welcome.take() {
-            let _ = welcome.send(Err(reason.message.clone()));
+            let _ = welcome.send(Err(reason.to_string()));
         }
         for (_, pending) in state.pending.drain() {
-            let _ = pending.ready.send(Err(reason.message.clone().into()));
+            let _ = pending.ready.send(Err(reason.to_string().into()));
         }
         state.scoped_window = None;
         state.closed = Some(reason);
     }
 
     fn fail(&self, reason: String) {
-        self.closed(Failure {
-            message: reason,
-            voluntary: false,
-        });
-        if let Some(mut session) = self
-            .session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
+        let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        self.closed(Failure::Broken(reason));
+        if let Some(mut session) = session.take() {
             session.kill();
         }
+    }
+
+    fn broke(&self, reason: String) {
+        let mut held = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(session) = held.as_mut() else {
+            self.closed(Failure::Broken(reason));
+            return;
+        };
+        let failure = session
+            .wait_for_exit(CRASH_GRACE)
+            .map_or(Failure::Broken(reason), |status| {
+                Failure::Crashed(ended(status))
+            });
+        self.closed(failure);
+        session.kill();
+        *held = None;
     }
 
     pub fn cancel_start(&self) {
@@ -1373,10 +1478,7 @@ impl Connection {
             let _ = session.wait_for_exit(EXIT_GRACE);
             session.kill();
         }
-        self.closed(Failure {
-            message: "the server stopped the plugin".into(),
-            voluntary: true,
-        });
+        self.closed(Failure::Left("the server stopped the plugin".into()));
     }
 }
 
@@ -1425,16 +1527,21 @@ fn read_frame(reader: &mut impl std::io::BufRead, buffer: &mut Vec<u8>) -> Resul
 fn read_frames(stdout: impl Read, owner: &Weak<Connection>) {
     let mut reader = BufReader::new(stdout);
     let mut buffer = Vec::new();
-    let welcome = read_frame(&mut reader, &mut buffer);
-    if !owner.upgrade().is_some_and(|link| link.welcome(welcome)) {
-        return;
-    }
+    let mut welcomed = false;
     loop {
         let frame = read_frame(&mut reader, &mut buffer);
         let Some(link) = owner.upgrade() else { return };
-        if let Err(error) = frame.and_then(|frame| link.receive(frame)) {
-            link.fail(error);
-            return;
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(error) => return link.broke(error),
+        };
+        if !welcomed {
+            if !link.welcome(frame) {
+                return;
+            }
+            welcomed = true;
+        } else if let Err(error) = link.receive(frame) {
+            return link.fail(error);
         }
     }
 }

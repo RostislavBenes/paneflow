@@ -1,6 +1,7 @@
 use super::set_aside::spoil;
 use super::undo::{idle, live_pid, undo, wait_for_end};
 use super::*;
+use crate::remote_surfaces::{Machine, line_that_reports};
 use paneflow_api::methods::config::WORKTREE_REPLY_DEADLINE;
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -190,6 +191,16 @@ fn a_window_that_closes_undoes_and_closes_again_keeps_the_worktree_until_the_las
 }
 
 #[test]
+fn a_closed_worktree_on_a_branch_without_a_commit_is_removed() {
+    let bench = Bench::start();
+    git(&bench.path, &["switch", "-q", "--orphan", "empty"]);
+    bench.close(&bench.link, bench.feature, 0);
+    bench.is_removed();
+    assert_eq!(bench.recorded(), None);
+    assert_eq!(bench.snapshots(), Vec::<String>::new());
+}
+
+#[test]
 fn a_window_that_leaves_before_its_time_ends_leaves_no_worktree_behind() {
     let bench = Bench::start();
     let (window, _events) = open_link(&bench.server, "app");
@@ -214,6 +225,53 @@ fn a_program_of_another_workspace_keeps_the_worktree_until_it_is_no_longer_neede
     bench.close(&bench.link, bench.stays, 0);
     wait_for_end(&bench.link, &session);
     bench.is_removed();
+}
+
+#[test]
+fn a_program_of_another_server_in_a_folder_of_the_same_name_keeps_no_worktree() {
+    let bench = Bench::start();
+    let far = Machine::listening();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let moves = line_that_reports(elsewhere.path(), &bench.path);
+    let address = format!("ws://{}", far.address());
+    let known = call(
+        &bench.link,
+        "hosts.put",
+        json!({"host": {"label": "lab", "endpoints": [address]}}),
+    );
+    let made = call(
+        &bench.link,
+        "surface.create",
+        json!({"variant": "terminal.shell", "host": known["host"]["id"],
+            "workspace_id": bench.stays, "detached": true,
+            "options": {"cwd": elsewhere.path()}}),
+    );
+    call(
+        &bench.link,
+        "terminal.input",
+        json!({"session": made["session"], "parts": [{"text": format!("{moves}\r")}]}),
+    );
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let listed = call(&bench.link, "session.list", json!({}));
+        let rows = listed["sessions"].as_array().unwrap();
+        if rows
+            .iter()
+            .any(|row| row["session"] == made["session"] && row["cwd"] == json!(bench.path))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{listed}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    bench.close(&bench.link, bench.feature, 0);
+    let deadline = Instant::now() + WORKTREE_REPLY_DEADLINE;
+    while bench.path.exists() {
+        assert_eq!(bench.recorded(), None, "no other workspace takes it");
+        assert!(Instant::now() < deadline, "the folder is never removed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(bench.recorded(), None);
 }
 
 #[test]
@@ -565,7 +623,7 @@ fn a_server_killed_between_the_snapshot_and_the_deletion_loses_nothing_and_ends_
     let held = bench.path.join("held");
     std::fs::create_dir(&held).unwrap();
     std::fs::write(held.join("file"), "x\n").unwrap();
-    let blocked = Blocked::from_deletion(&held);
+    let blocked = Blocked::from_deletion(&bench.path, &held);
     bench.close(&bench.link, bench.feature, 0);
     let deadline = Instant::now() + WORKTREE_REPLY_DEADLINE;
     while bench.snapshots().is_empty() {
@@ -591,7 +649,7 @@ struct Blocked(#[expect(dead_code, reason = "held open")] std::fs::File);
 
 #[cfg(windows)]
 impl Blocked {
-    fn from_deletion(folder: &Path) -> Self {
+    fn from_deletion(_worktree: &Path, folder: &Path) -> Self {
         use std::os::windows::fs::OpenOptionsExt as _;
         let mut options = std::fs::OpenOptions::new();
         let file = options.read(true).share_mode(3).open(folder.join("file"));
@@ -604,7 +662,8 @@ struct Blocked(PathBuf);
 
 #[cfg(unix)]
 impl Blocked {
-    fn from_deletion(folder: &Path) -> Self {
+    fn from_deletion(worktree: &Path, _folder: &Path) -> Self {
+        let folder = worktree.parent().unwrap();
         set_mode(folder, 0o500);
         Self(folder.to_path_buf())
     }

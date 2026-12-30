@@ -24,6 +24,7 @@ actions!(
         FocusBack,
         FocusForward,
         JumpNextWaiting,
+        NewSession,
         NewWorkspace,
         CloseWorkspace,
         CopyWorkspacePath,

@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::any::Any;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -7,11 +8,21 @@ use paneflow_api::methods::availability::{
 };
 use paneflow_config::schema::SessionId;
 use paneflow_host::far::FarVariant;
-use paneflow_host::host::{RestoreEnd, RestoreTicket};
+use paneflow_host::host::{HostError, RestoreEnd, RestoreTicket};
 use paneflow_host::protocol::ERR_SURFACE_GONE;
+use paneflow_host::worker_lane::{ERR_NOT_FOUND, LostRemote};
 
 use super::availability::{Outage, TRIES, next_try, next_try_after};
 use super::{RemoteBlock, Surfaces, Worker};
+
+const REMOTE_RETRY_FIRST: Duration = Duration::from_secs(1);
+const REMOTE_RETRY_CEILING: Duration = Duration::from_secs(30);
+
+fn next_remote_try(delay: &mut Duration) -> SystemTime {
+    let at = next_try_after(*delay);
+    *delay = (*delay * 2).min(REMOTE_RETRY_CEILING);
+    at
+}
 
 pub(super) struct UnfinishedRestore {
     session: SessionId,
@@ -23,6 +34,7 @@ pub enum Restored {
     Everything,
     DrawnByTheServer,
     Nothing,
+    LostThere,
 }
 
 struct WhenOver<F: FnOnce()>(Option<F>);
@@ -49,6 +61,8 @@ struct Waiting {
     session: SessionId,
     ticket: RestoreTicket,
     failures: u32,
+    remote_delay: Duration,
+    over: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl Surfaces {
@@ -81,6 +95,20 @@ impl Surfaces {
 }
 
 impl Worker {
+    pub(super) fn panes_wait_for(&self, server: &str) -> bool {
+        let waiting: HashSet<u64> = self
+            .surfaces
+            .unfinished_restores()
+            .iter()
+            .filter(|(_, unfinished)| unfinished.availability.comes_back())
+            .map(|(surface, _)| *surface)
+            .collect();
+        self.surfaces.waits_for_blocks_of(server)
+            || self.layout.terminals().iter().any(|(surface, session)| {
+                waiting.contains(surface) && self.core.host().awaits_restore_on(server, session)
+            })
+    }
+
     pub fn restore_sessions(
         self: &Arc<Self>,
         restored: Restored,
@@ -89,13 +117,26 @@ impl Worker {
         let over = Arc::new(WhenOver(Some(over)));
         if self.surfaces.restored.set(restored).is_ok() {
             self.restore_remote_surfaces(restored);
-            self.core.host().resume_remote_closures();
+            self.close_what_was_asked_before();
         }
         for (surface, session) in self.layout.terminals() {
             self.start_restoring(restored, surface, session, &over);
         }
         if restored != Restored::Nothing {
             self.start_the_drawings_without_a_record(&over);
+        }
+    }
+
+    fn close_what_was_asked_before(self: &Arc<Self>) {
+        let worker = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("paneflow-remote-close-first".into())
+            .spawn(move || {
+                worker.config.wait_for_the_first_load();
+                worker.core.host().resume_remote_closures();
+            });
+        if let Err(error) = spawned {
+            log::warn!("paneflow-serve: saved remote closings wait for the next one: {error}");
         }
     }
 
@@ -204,7 +245,10 @@ impl Worker {
         let started = std::thread::Builder::new()
             .name("paneflow-remote-surface-restore".into())
             .spawn(move || {
-                let mut delay = Duration::from_secs(1);
+                if let Some(worker) = owner.upgrade() {
+                    worker.config.wait_for_the_first_load();
+                }
+                let mut delay = REMOTE_RETRY_FIRST;
                 while let Some(worker) = owner.upgrade() {
                     if worker.core.host().is_shutting_down()
                         || !worker.surfaces.remote_blocks().contains_key(&surface)
@@ -222,7 +266,7 @@ impl Worker {
                                 let Some(held) = blocks.get_mut(&surface) else {
                                     return;
                                 };
-                                held.block = Some(Arc::new(block));
+                                held.block = Some(block);
                                 held.variant = variant;
                             }
                             worker.surfaces.set_remote_outage(surface, None);
@@ -233,7 +277,14 @@ impl Worker {
                             if !worker.surfaces.remote_blocks().contains_key(&surface) {
                                 return;
                             }
-                            if error.code == ERR_SURFACE_GONE {
+                            if matches!(error.code, ERR_NOT_FOUND | ERR_SURFACE_GONE) {
+                                log::warn!(
+                                    "paneflow-serve: remote surface {surface} is closed: {}",
+                                    error.message
+                                );
+                                if worker.close_lost_surface(surface) {
+                                    return;
+                                }
                                 worker.surfaces.set_remote_outage(
                                     surface,
                                     Some(Availability::unavailable(
@@ -247,7 +298,7 @@ impl Worker {
                                 worker.show_availability();
                                 return;
                             }
-                            let next_try = next_try_after(delay);
+                            let next_try = next_remote_try(&mut delay);
                             let outage = Outage {
                                 reason: RESTORE_FAILED.into(),
                                 message: format!(
@@ -271,7 +322,6 @@ impl Worker {
                             .duration_since(SystemTime::now())
                             .unwrap_or_default(),
                     );
-                    delay = (delay * 2).min(Duration::from_secs(30));
                 }
             });
         if let Err(error) = started {
@@ -300,6 +350,25 @@ impl Worker {
             });
         if is_remote && !starts {
             self.no_longer_waits(surface);
+        }
+    }
+
+    pub(crate) fn close_lost_remote(self: &Arc<Self>, shown: LostRemote<'_>) {
+        let surface = match shown {
+            LostRemote::Session(session) => self
+                .layout
+                .terminal_address(session.as_str())
+                .map(|(_, surface)| surface),
+            LostRemote::Surface(surface) => Some(surface),
+        };
+        if let Some(surface) = surface {
+            self.close_lost_surface(surface);
+        }
+    }
+
+    pub(crate) fn start_remote_again(self: &Arc<Self>, session: &SessionId) {
+        if let Some((_, surface)) = self.layout.terminal_address(session.as_str()) {
+            self.start_restoring(Restored::LostThere, surface, session.clone(), &Arc::new(()));
         }
     }
 
@@ -341,11 +410,12 @@ impl Worker {
             return false;
         };
         let wanted = match restored {
-            Restored::Everything => true,
+            Restored::Everything | Restored::LostThere => true,
             Restored::DrawnByTheServer => known.manifest.launch.drawn,
             Restored::Nothing => false,
         };
-        if known.owned || known.live || !wanted {
+        let runs_here = known.owned && restored != Restored::LostThere;
+        if runs_here || known.live || !wanted {
             return false;
         }
         if let Some(folder) = self.layout.folder_of_its_conversation(surface) {
@@ -369,14 +439,13 @@ impl Worker {
             session: session.clone(),
             ticket: ticket.clone(),
             failures: 0,
+            remote_delay: REMOTE_RETRY_FIRST,
+            over: Some(Arc::clone(over) as _),
         };
-        let (worker, over) = (Arc::clone(self), Arc::clone(over));
+        let worker = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("paneflow-restore".into())
-            .spawn(move || {
-                worker.restore(&mut waiting);
-                drop(over);
-            });
+            .spawn(move || worker.restore(&mut waiting));
         if let Err(error) = spawned {
             log::warn!("paneflow-serve: session {session} waits for its window: {error}");
             host.end_restore(&ticket);
@@ -389,6 +458,9 @@ impl Worker {
     }
 
     fn restore(self: &Arc<Self>, waiting: &mut Waiting) {
+        if self.is_a_remote_terminal(&waiting.session) {
+            self.config.wait_for_the_first_load();
+        }
         while let Some(at) = self.restore_one(waiting) {
             let pause = at.duration_since(SystemTime::now()).unwrap_or_default();
             if !self.core.host().still_awaited_after(&waiting.ticket, pause) {
@@ -435,14 +507,33 @@ impl Worker {
             self.show_availability();
             return None;
         }
-        waiting.failures += 1;
-        log::warn!(
-            "paneflow-serve: session {session} did not start again (try {} of {TRIES}): {error}",
-            waiting.failures
-        );
-        let at = (waiting.failures < TRIES).then(next_try);
+        if matches!(error, HostError::RemoteLost { .. }) {
+            log::warn!("paneflow-serve: the terminal is closed: {error}");
+            host.end_restore(ticket);
+            if self.close_lost_surface(surface) {
+                return None;
+            }
+        }
+        let is_lost = matches!(error, HostError::RemoteLost { .. });
+        let at = if is_lost {
+            None
+        } else if matches!(error, HostError::RemoteUnreachable { .. }) {
+            log::warn!("paneflow-serve: {error}");
+            waiting.over = None;
+            Some(next_remote_try(&mut waiting.remote_delay))
+        } else {
+            waiting.failures += 1;
+            log::warn!(
+                "paneflow-serve: session {session} did not start again (try {} of {TRIES}): {error}",
+                waiting.failures
+            );
+            (waiting.failures < TRIES).then(next_try)
+        };
         let message = match at {
             Some(_) => format!("The terminal could not start again: {error}."),
+            None if self.is_a_remote_terminal(session) => {
+                format!("The terminal could not start again: {error}.")
+            }
             None => {
                 format!("The terminal could not start again: {error}. Restart it to try once more.")
             }

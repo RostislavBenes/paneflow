@@ -1,19 +1,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use paneflow_api::methods::facts::{exit_code_text, signed_exit_code};
+use paneflow_api::methods::layout::SHUTTING_DOWN;
 use paneflow_config::schema::{HostInstanceToken, SessionGeneration, SessionId, WorkspaceId};
 use paneflow_host::data_stream::StreamOpenError;
 use paneflow_host::protocol::{
-    ClientHello, ERR_GENERATION_MISMATCH, ERR_LAUNCH_PENDING, ERR_OWNERSHIP_UNRESOLVED,
-    ERR_SESSION_NOT_FOUND, ERR_SESSION_NOT_LIVE,
+    ClientHello, ERR_DEADLINE, ERR_GENERATION_MISMATCH, ERR_LAUNCH_PENDING,
+    ERR_OWNERSHIP_UNRESOLVED, ERR_SESSION_NOT_FOUND, ERR_SESSION_NOT_LIVE,
 };
 use paneflow_host::{
     BootstrapError, CellSize, CreateSession, HostClient, HostClientError, SessionAppearance,
-    SessionReconnection, SessionRow, SessionSummary,
+    SessionReconnection, SessionRow, SessionSummary, SessionTextReply,
 };
 
 use super::pty_session::SpawnParams;
-use crate::sandbox_panes::SandboxRequest;
 use paneflow_wire::link::Link;
 
 pub(crate) const CLIENT_NAME: &str = "paneflow-desktop";
@@ -41,6 +42,7 @@ pub(crate) enum HostLinkError {
     Bootstrap(BootstrapError),
     Client(HostClientError),
     Stream(paneflow_host::data_stream::StreamOpenError),
+    Reconnecting(Box<HostLinkError>),
 }
 
 impl std::fmt::Display for HostLinkError {
@@ -52,6 +54,7 @@ impl std::fmt::Display for HostLinkError {
             Self::Bootstrap(error) => write!(formatter, "{error}"),
             Self::Client(error) => write!(formatter, "{error}"),
             Self::Stream(error) => write!(formatter, "{error}"),
+            Self::Reconnecting(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -71,8 +74,20 @@ impl From<HostClientError> for HostLinkError {
 }
 
 impl HostLinkError {
+    fn is_connection_lost(&self) -> bool {
+        match self {
+            Self::NoHome | Self::Bootstrap(_) => false,
+            Self::Client(error) => error.is_server_leaving(),
+            Self::Stream(error) => error.is_connection_lost(),
+            Self::Reconnecting(_) => true,
+        }
+    }
+
     pub(crate) fn user_message(&self) -> String {
         match self {
+            lost if lost.is_connection_lost() => {
+                format!("The connection to the local host keeps dropping: {lost}")
+            }
             Self::NoHome => self.to_string(),
             Self::Bootstrap(error) => format!("The local host could not be started: {error}"),
             Self::Client(HostClientError::Incompatible(message)) => {
@@ -87,6 +102,7 @@ impl HostLinkError {
             Self::Stream(error) => {
                 format!("The local host could not stream this terminal: {error}")
             }
+            Self::Reconnecting(error) => error.user_message(),
         }
     }
 }
@@ -95,8 +111,14 @@ pub(crate) fn connect(endpoint: &Path) -> Result<HostClient, HostClientError> {
     crate::control_link::client(endpoint, &hello())
 }
 
-pub(crate) fn connect_or_start(target: &HostEndpoint) -> Result<HostClient, HostLinkError> {
+fn connect_or_start(
+    target: &HostEndpoint,
+    abandoned: &dyn Fn() -> bool,
+) -> Result<HostClient, HostLinkError> {
     connect_or(target, || {
+        if abandoned() {
+            return Err(HostLinkError::Stream(StreamOpenError::Abandoned));
+        }
         let controller = std::env::current_exe().map_err(|source| {
             HostLinkError::Client(HostClientError::Unreachable {
                 endpoint: target.endpoint.display().to_string(),
@@ -257,10 +279,9 @@ pub(crate) struct HostLinkEnd {
     pub(crate) detail: String,
     observed_generation: Option<SessionGeneration>,
     resume_candidate: Option<Box<paneflow_host::host::ResumeCandidate>>,
-    sandbox: Option<Box<SandboxRequest>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FinalText {
     pub(crate) text: String,
     pub(crate) available: bool,
@@ -331,7 +352,9 @@ impl HostLinkEnd {
     pub(crate) fn exited(code: i32, signal: Option<String>) -> Self {
         let detail = match &signal {
             Some(signal) => format!("Session ended ({signal})"),
-            None if code != 0 => format!("Session ended (exit {code})"),
+            None if code != 0 => {
+                format!("Session ended (exit {})", exit_code_text(i64::from(code)))
+            }
             None => "Session ended".to_string(),
         };
         Self {
@@ -339,7 +362,6 @@ impl HostLinkEnd {
             detail,
             observed_generation: None,
             resume_candidate: None,
-            sandbox: None,
         }
     }
 
@@ -348,7 +370,6 @@ impl HostLinkEnd {
             kind: HostLinkEndKind::Missing,
             observed_generation: None,
             resume_candidate: None,
-            sandbox: None,
             detail: "Session ended: the local host has no record of it".to_string(),
         }
     }
@@ -358,7 +379,6 @@ impl HostLinkEnd {
             kind: HostLinkEndKind::Incompatible,
             observed_generation: None,
             resume_candidate: None,
-            sandbox: None,
             detail: format!(
                 "The running local host is incompatible with this build and keeps its sessions: {message}"
             ),
@@ -370,7 +390,6 @@ impl HostLinkEnd {
             kind: HostLinkEndKind::Starting,
             observed_generation: None,
             resume_candidate: None,
-            sandbox: None,
             detail: "The local host is still checking the process of this session".to_string(),
         }
     }
@@ -380,7 +399,6 @@ impl HostLinkEnd {
             kind: HostLinkEndKind::Unverified,
             observed_generation: None,
             resume_candidate: None,
-            sandbox: None,
             detail: format!(
                 "The local host still owns this process but could not verify it: {reason}"
             ),
@@ -392,7 +410,6 @@ impl HostLinkEnd {
             kind: HostLinkEndKind::AttachRefused,
             observed_generation: None,
             resume_candidate: None,
-            sandbox: None,
             detail: format!("The local host refused the attachment: {message}"),
         }
     }
@@ -402,7 +419,6 @@ impl HostLinkEnd {
             kind: HostLinkEndKind::AccessRemoved,
             observed_generation: None,
             resume_candidate: None,
-            sandbox: None,
             detail: ACCESS_REMOVED.to_string(),
         }
     }
@@ -412,7 +428,6 @@ impl HostLinkEnd {
             kind: HostLinkEndKind::HostReplaced,
             observed_generation: None,
             resume_candidate: None,
-            sandbox: None,
             detail: "A new local host owns this state home; the process of this session did not survive."
                 .to_string(),
         }
@@ -427,19 +442,17 @@ impl HostLinkEnd {
                 kind: HostLinkEndKind::Restarted { generation },
                 observed_generation: None,
                 resume_candidate: None,
-                sandbox: None,
                 detail: "This session was restarted elsewhere".to_string(),
             },
             SessionReconnection::Starting => Self::starting(),
             SessionReconnection::Unverified { reason } => Self::unverified(reason),
             SessionReconnection::Exited { code, signal } => {
-                Self::exited(i32::try_from(code).unwrap_or(-1), signal)
+                Self::exited(signed_exit_code(code).unwrap_or(-1), signal)
             }
             SessionReconnection::Failed { reason } => Self {
                 kind: HostLinkEndKind::Failed,
                 observed_generation: None,
                 resume_candidate: None,
-                sandbox: None,
                 detail: format!("The session failed to start: {reason}"),
             },
             SessionReconnection::HostReplaced { .. } => Self::host_replaced(),
@@ -447,7 +460,6 @@ impl HostLinkEnd {
                 kind: HostLinkEndKind::Lost,
                 observed_generation: None,
                 resume_candidate: None,
-                sandbox: None,
                 detail: "Session lost: its process did not survive".to_string(),
             },
         };
@@ -468,18 +480,6 @@ impl HostLinkEnd {
         candidate: Option<paneflow_host::host::ResumeCandidate>,
     ) -> Self {
         self.resume_candidate = candidate.map(Box::new);
-        self
-    }
-
-    pub(crate) fn sandbox(&self) -> Option<&SandboxRequest> {
-        self.sandbox.as_deref()
-    }
-
-    fn of_a_pane_launched_as(
-        mut self,
-        launched: &paneflow_host::manifest::SessionManifest,
-    ) -> Self {
-        self.sandbox = SandboxRequest::of(launched).map(Box::new);
         self
     }
 
@@ -610,6 +610,34 @@ impl HostRoute {
         }
     }
 
+    fn waits_while_it_reconnects<T>(
+        &self,
+        resolved: Result<T, HostLinkError>,
+    ) -> Result<T, HostLinkError> {
+        resolved.map_err(|error| {
+            let link = match self {
+                Self::Local(path) => crate::control_link::known_link(path),
+                Self::Remote(link) => Some(link.latest()),
+            };
+            let Some(link) =
+                link.filter(|link| error.is_connection_lost() && link.is_reconnecting())
+            else {
+                return error;
+            };
+            match link.refusal_while_reconnecting() {
+                Some(refusal) if refusal.code == paneflow_wire::link::NO_COMMON_REVISION => {
+                    HostClientError::Incompatible(refusal.message).into()
+                }
+                Some(refusal) => HostClientError::Protocol(format!(
+                    "the Paneflow server on {} refused its control connection: {refusal}",
+                    link.endpoint()
+                ))
+                .into(),
+                None => HostLinkError::Reconnecting(Box::new(error)),
+            }
+        })
+    }
+
     pub(super) fn access_was_removed(&self) -> bool {
         match self {
             Self::Local(_) => false,
@@ -692,6 +720,23 @@ fn open_stream_on(
     session: &SessionId,
     behind: Option<paneflow_host::data_stream::Token>,
     abandoned: &dyn Fn() -> bool,
+) -> Result<HostStream, StreamOpenError> {
+    let connections = link.connections();
+    open_stream_over(link, session, behind, abandoned).map_err(|error| {
+        let same_connection = link.is_connected() && link.connections() == connections;
+        if same_connection || matches!(error, StreamOpenError::Abandoned) {
+            error
+        } else {
+            StreamOpenError::Disconnected(error.to_string())
+        }
+    })
+}
+
+fn open_stream_over(
+    link: &Link,
+    session: &SessionId,
+    behind: Option<paneflow_host::data_stream::Token>,
+    abandoned: &dyn Fn() -> bool,
 ) -> Result<HostStream, paneflow_host::data_stream::StreamOpenError> {
     use paneflow_host::data_stream::{
         CLOSE_STREAM_ENDED, DataStream, StreamOpenError, TERMINAL_SUBPROTOCOL, Ticket,
@@ -699,7 +744,9 @@ fn open_stream_on(
     };
     use serde_json::json;
     let fail = |e: paneflow_wire::link::LinkError| {
-        if e.code == "not_found" {
+        if e.is_disconnection() || e.reason() == Some(SHUTTING_DOWN) {
+            StreamOpenError::Disconnected(e.to_string())
+        } else if e.code == "not_found" {
             StreamOpenError::SessionGone(e.to_string())
         } else if e.is_caller_undecided() {
             StreamOpenError::Undecided(e.to_string())
@@ -760,7 +807,17 @@ pub(crate) struct HostedAttachment {
     pub(crate) pid: u32,
     pub(crate) cwd: String,
     pub(crate) resume_attempt: Option<paneflow_host::host::ResumeAttemptReport>,
-    pub(crate) sandbox: Option<SandboxRequest>,
+}
+
+impl HostedAttachment {
+    pub(crate) fn of(attachment: HostAttachment, live: SessionSummary) -> Self {
+        Self {
+            attachment,
+            pid: live.manifest.process.map(|p| p.pid).unwrap_or(0),
+            cwd: live.manifest.folder_here(),
+            resume_attempt: live.resume_attempt,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -773,6 +830,7 @@ pub(super) struct AttachRequest {
     pub(super) cell: Option<CellSize>,
     pub(super) resume: Option<paneflow_host::host::ResumeRequest>,
     pub(super) surface: Option<u64>,
+    pub(super) beside: Option<SessionId>,
 }
 
 pub(crate) enum ResolveOutcome {
@@ -782,25 +840,85 @@ pub(crate) enum ResolveOutcome {
     ShowsAnother(SessionId),
 }
 
-fn final_text_of(client: &mut HostClient, session: &SessionId) -> Option<FinalText> {
-    let reply = client.text(session).ok()?;
-    Some(FinalText {
-        text: reply.text,
-        available: reply.available,
-        complete: reply.complete,
-    })
+const FINAL_TEXT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+const FINAL_TEXT_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn final_text_from(
+    mut read: impl FnMut() -> Result<SessionTextReply, HostClientError>,
+    patience: std::time::Duration,
+    abandoned: &dyn Fn() -> bool,
+) -> Result<Option<FinalText>, HostClientError> {
+    let deadline = std::time::Instant::now() + patience;
+    let mut so_far = None;
+    loop {
+        match read() {
+            Ok(reply) => {
+                let still_recorded = reply.live;
+                so_far = Some(FinalText {
+                    text: reply.text,
+                    available: reply.available,
+                    complete: reply.complete,
+                });
+                if !still_recorded {
+                    return Ok(so_far);
+                }
+            }
+            Err(error) if error.code() == Some(ERR_DEADLINE) => {}
+            Err(error) if error.is_server_leaving() => return Err(error),
+            Err(_) => return Ok(so_far),
+        }
+        if abandoned() || std::time::Instant::now() >= deadline {
+            return Ok(so_far);
+        }
+        std::thread::sleep(FINAL_TEXT_RETRY);
+    }
+}
+
+fn in_color(
+    client: &mut HostClient,
+    session: &SessionId,
+    ended: SessionTextReply,
+) -> Result<SessionTextReply, HostClientError> {
+    if ended.live || !ended.available {
+        return Ok(ended);
+    }
+    match client.last_screen(session) {
+        Ok(Some(text)) => Ok(SessionTextReply { text, ..ended }),
+        Err(error) if error.is_server_leaving() => Err(error),
+        Ok(None) | Err(_) => Ok(ended),
+    }
 }
 
 fn ended_with_final_text(
     client: &mut HostClient,
     session: &SessionId,
     mut end: HostLinkEnd,
-) -> ResolveOutcome {
+    abandoned: &dyn Fn() -> bool,
+) -> Result<ResolveOutcome, HostLinkError> {
+    let ended = end.observed_generation;
+    let started_again = std::cell::Cell::new(false);
+    let mut read = || {
+        let reply = client
+            .text(session)
+            .and_then(|text| in_color(client, session, text));
+        started_again.set(client.inspect(session).is_ok_and(|now| {
+            now.pending_launch || ended.is_some_and(|ended| ended != now.manifest.generation)
+        }));
+        reply
+    };
     let final_text = matches!(end.kind, HostLinkEndKind::Exited { .. })
-        .then(|| final_text_of(client, session))
-        .flatten();
+        .then(|| {
+            final_text_from(&mut read, FINAL_TEXT_PATIENCE, &|| {
+                started_again.get() || abandoned()
+            })
+        })
+        .transpose()?
+        .map(|text| text.unwrap_or_default());
+    if started_again.get() {
+        return Ok(ResolveOutcome::Starting);
+    }
     end.note_final_output(final_text.as_ref());
-    ResolveOutcome::Ended(end, final_text)
+    Ok(ResolveOutcome::Ended(end, final_text))
 }
 
 pub(in crate::terminal) fn create_request(request: &AttachRequest) -> CreateSession {
@@ -835,6 +953,17 @@ fn create_for(
     }
 }
 
+fn folder_beside(client: &mut HostClient, source: &SessionId) -> Option<std::path::PathBuf> {
+    let there = inspect_optional(client, source)
+        .inspect_err(|error| log::warn!("paneflow: the folder beside {source}: {error}"))
+        .ok()??
+        .manifest
+        .folder_there?;
+    paneflow_launch::cwd::run_bounded(crate::workspace::CONFINE_TIMEOUT, move || {
+        there.existing_here()
+    })?
+}
+
 fn inspect_optional(
     client: &mut HostClient,
     session: &SessionId,
@@ -850,7 +979,6 @@ fn end_of(client: &HostClient, summary: &SessionSummary) -> HostLinkEnd {
     let owner = client.identity().host_instance.clone();
     HostLinkEnd::from_reconnection(summary.reconnection(&owner), summary.manifest.generation)
         .with_resume_candidate(summary.resume_candidate.clone())
-        .of_a_pane_launched_as(&summary.manifest)
 }
 
 #[cfg(test)]
@@ -905,47 +1033,66 @@ fn resolve_unless(
     server: ResolveServer,
     abandoned: &dyn Fn() -> bool,
 ) -> Result<ResolveOutcome, HostLinkError> {
+    let resolved = HostRoute::Local(target.endpoint.clone())
+        .waits_while_it_reconnects(resolve_at_home(request, target, server, abandoned));
+    match resolved {
+        Err(
+            HostLinkError::Client(HostClientError::Incompatible(message))
+            | HostLinkError::Bootstrap(BootstrapError::Incompatible(_, message)),
+        ) => Ok(ResolveOutcome::Ended(
+            HostLinkEnd::incompatible(message),
+            None,
+        )),
+        resolved => resolved,
+    }
+}
+
+fn resolve_at_home(
+    mut request: AttachRequest,
+    target: HostEndpoint,
+    server: ResolveServer,
+    abandoned: &dyn Fn() -> bool,
+) -> Result<ResolveOutcome, HostLinkError> {
     let connected = match server {
-        ResolveServer::StartIfNeeded => connect_or_start(&target),
+        ResolveServer::StartIfNeeded => connect_or_start(&target, abandoned),
         ResolveServer::AlreadyRunning => connect_to_home(&target),
     };
-    let mut client = match connected {
-        Ok(client) => client,
-        Err(HostLinkError::Client(HostClientError::Incompatible(message)))
-        | Err(HostLinkError::Bootstrap(BootstrapError::Incompatible(_, message))) => {
-            return Ok(ResolveOutcome::Ended(
-                HostLinkEnd::incompatible(message),
-                None,
-            ));
-        }
-        Err(error) => return Err(error),
-    };
+    let mut client = connected?;
     if server == ResolveServer::AlreadyRunning && client.found_stopping() {
         return Ok(ResolveOutcome::Starting);
     }
     let existing = inspect_optional(&mut client, &request.session)?;
+    if abandoned() {
+        return Err(HostLinkError::Stream(StreamOpenError::Abandoned));
+    }
     let live = match (request.intent, existing) {
         (_, Some(summary)) if summary.live && summary.owned => summary,
         (_, Some(summary)) if summary.owned && summary.pending_launch => {
             return Ok(ResolveOutcome::Starting);
         }
-        (SessionIntent::Create, None) => match create_for(&mut client, &request) {
-            Ok(created) => created,
-            Err(error) if error.code() == Some(ERR_LAUNCH_PENDING) => {
-                return Ok(ResolveOutcome::Starting);
+        (SessionIntent::Create, None) => {
+            let beside = request.beside.take();
+            if let Some(folder) = beside.and_then(|source| folder_beside(&mut client, &source)) {
+                request.params.cwd = folder;
             }
-            Err(error) => return refused_start(error),
-        },
+            match create_for(&mut client, &request) {
+                Ok(created) => created,
+                Err(error) if error.code() == Some(ERR_LAUNCH_PENDING) => {
+                    return Ok(ResolveOutcome::Starting);
+                }
+                Err(error) => return refused_start(error),
+            }
+        }
         (SessionIntent::Create, Some(summary)) => {
             let end = end_of(&client, &summary);
-            return Ok(ended_with_final_text(&mut client, &request.session, end));
+            return ended_with_final_text(&mut client, &request.session, end, abandoned);
         }
         (SessionIntent::Reattach, None) => {
             return Ok(ResolveOutcome::Ended(HostLinkEnd::missing(), None));
         }
         (SessionIntent::Reattach, Some(summary)) => {
             let end = end_of(&client, &summary);
-            return Ok(ended_with_final_text(&mut client, &request.session, end));
+            return ended_with_final_text(&mut client, &request.session, end, abandoned);
         }
         (SessionIntent::Restart { .. }, None) => {
             return Ok(ResolveOutcome::Ended(HostLinkEnd::missing(), None));
@@ -953,7 +1100,7 @@ fn resolve_unless(
         (SessionIntent::Restart { expected }, Some(summary)) => {
             let end = end_of(&client, &summary);
             if !end.restartable() || expected.is_none() {
-                return Ok(ended_with_final_text(&mut client, &request.session, end));
+                return ended_with_final_text(&mut client, &request.session, end, abandoned);
             }
             let restarted = client.restart_in_surface(
                 &request.session,
@@ -971,7 +1118,12 @@ fn resolve_unless(
                         }
                         Some(current) => {
                             let end = end_of(&client, &current);
-                            return Ok(ended_with_final_text(&mut client, &request.session, end));
+                            return ended_with_final_text(
+                                &mut client,
+                                &request.session,
+                                end,
+                                abandoned,
+                            );
                         }
                         None => return Ok(ResolveOutcome::Ended(HostLinkEnd::missing(), None)),
                     }
@@ -1032,7 +1184,7 @@ pub(super) fn resolve_remote(
         Err(_) if route.access_was_removed() => {
             Ok(ResolveOutcome::Ended(HostLinkEnd::access_removed(), None))
         }
-        resolved => resolved,
+        resolved => route.waits_while_it_reconnects(resolved),
     }
 }
 
@@ -1051,7 +1203,7 @@ fn resolve_on(
         }
         Ok(Some(summary)) => {
             let end = end_of(&client, &summary);
-            Ok(ended_with_final_text(&mut client, &session, end))
+            ended_with_final_text(&mut client, &session, end, abandoned)
         }
         Ok(None) => Ok(ResolveOutcome::Ended(HostLinkEnd::missing(), None)),
         Err(error) if error.code() == Some(paneflow_host::worker_lane::ERR_NOT_FOUND) => {
@@ -1085,9 +1237,9 @@ fn attach_live(
                     return Ok(ResolveOutcome::Starting);
                 }
                 let end = end_of(client, &current);
-                return Ok(ended_with_final_text(client, &session, end));
+                return ended_with_final_text(client, &session, end, abandoned);
             }
-            let end = HostLinkEnd::missing().of_a_pane_launched_as(&live.manifest);
+            let end = HostLinkEnd::missing();
             return Ok(ResolveOutcome::Ended(end, None));
         }
         Err(error) => return Err(HostLinkError::Stream(error)),
@@ -1100,17 +1252,7 @@ fn attach_live(
         host_instance: client.identity().host_instance.clone(),
     };
     Ok(ResolveOutcome::Attached(
-        Box::new(HostedAttachment {
-            attachment,
-            sandbox: SandboxRequest::of(&live.manifest),
-            pid: live.manifest.process.map(|p| p.pid).unwrap_or(0),
-            cwd: live
-                .manifest
-                .current_cwd
-                .clone()
-                .unwrap_or(live.manifest.cwd),
-            resume_attempt: live.resume_attempt,
-        }),
+        Box::new(HostedAttachment::of(attachment, live)),
         Box::new(stream),
     ))
 }
@@ -1139,6 +1281,7 @@ pub(crate) fn is_transient(result: &Result<ResolveOutcome, HostLinkError>) -> bo
         Ok(ResolveOutcome::Starting) => true,
         Err(HostLinkError::Client(error)) if error.is_capacity_refusal() => true,
         Err(HostLinkError::Stream(error)) if error.reconnect_required() => true,
+        Err(error) if error.is_connection_lost() => true,
         _ => waits_for_another_pane(result),
     }
 }
@@ -1181,10 +1324,30 @@ impl TransientRetry {
         }
     }
 
+    fn is_spent(&self, now: std::time::Instant) -> bool {
+        self.first
+            .is_some_and(|first| now.saturating_duration_since(first) >= TRANSIENT_RETRY_BUDGET)
+    }
+
+    fn next_pause_of_a_link_that_reconnects(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<RetryPause> {
+        self.first = None;
+        let pause = self.next_pause(now);
+        self.first = None;
+        pause.map(|pause| RetryPause {
+            quiet: std::time::Duration::ZERO,
+            announce: true,
+            visible: pause.quiet + pause.visible,
+            ..pause
+        })
+    }
+
     pub(crate) fn next_pause(&mut self, now: std::time::Instant) -> Option<RetryPause> {
         let first = *self.first.get_or_insert(now);
         let elapsed = now.saturating_duration_since(first);
-        if elapsed >= TRANSIENT_RETRY_BUDGET {
+        if self.is_spent(now) {
             return None;
         }
         let delay = transient_retry_delay(&self.session, self.attempt);
@@ -1241,7 +1404,15 @@ pub(super) async fn resolve_until_settled(
         if !is_transient(&resolved) {
             return Some(resolved);
         }
-        let Some(mut next) = retry.next_pause(std::time::Instant::now()) else {
+        if matches!(&resolved, Err(error) if error.is_connection_lost()) {
+            server = ResolveServer::AlreadyRunning;
+        }
+        let now = std::time::Instant::now();
+        let next = match &resolved {
+            Err(HostLinkError::Reconnecting(_)) => retry.next_pause_of_a_link_that_reconnects(now),
+            _ => retry.next_pause(now),
+        };
+        let Some(mut next) = next else {
             return Some(resolved);
         };
         if waits_for_another_pane(&resolved) {
@@ -1653,18 +1824,19 @@ pub(crate) enum LiveSessionProbe {
     Unknown(String),
 }
 
-fn live_session_row(row: SessionRow) -> LiveSession {
+fn live_session_here(row: SessionRow) -> Option<LiveSession> {
+    let cwd = PathBuf::from(row.folder.here()?);
     let title = row
         .title
         .clone()
         .filter(|title| !title.trim().is_empty())
         .or_else(|| row.agent.clone())
         .unwrap_or_else(|| row.session.to_string());
-    LiveSession {
+    Some(LiveSession {
         session: row.session,
         title,
-        cwd: PathBuf::from(row.cwd),
-    }
+        cwd,
+    })
 }
 
 pub(crate) fn live_sessions() -> LiveSessionProbe {
@@ -1673,7 +1845,7 @@ pub(crate) fn live_sessions() -> LiveSessionProbe {
             sessions
                 .into_iter()
                 .filter(|row| row.live)
-                .map(live_session_row)
+                .filter_map(live_session_here)
                 .collect(),
         ),
         Err(HostLinkError::NoHome) => LiveSessionProbe::NoHost,
@@ -1766,6 +1938,109 @@ mod tests {
         assert_eq!(workspace_to_assign(None, Some(&layout)), Some(&layout));
         assert_eq!(workspace_to_assign(Some(&layout), Some(&layout)), None);
         assert_eq!(workspace_to_assign(Some(&stale), None), None);
+    }
+
+    #[test]
+    fn a_program_that_crashed_on_windows_ends_with_the_code_windows_gave_it() {
+        let end = |code| {
+            HostLinkEnd::from_reconnection(
+                SessionReconnection::Exited { code, signal: None },
+                SessionGeneration::FIRST,
+            )
+            .detail
+        };
+        assert_eq!(end(0xC000_0005), "Session ended (exit 0xC0000005)");
+        assert_eq!(end(0xC000_013A), "Session ended (exit 0xC000013A)");
+        assert_eq!(end(0xFFFF_FFFF), "Session ended (exit -1)");
+        assert_eq!(end(3), "Session ended (exit 3)");
+    }
+
+    fn read_of(text: &str, live: bool) -> Result<SessionTextReply, HostClientError> {
+        Ok(SessionTextReply {
+            text: text.to_owned(),
+            live,
+            available: true,
+            complete: !live,
+        })
+    }
+
+    #[test]
+    fn a_window_waits_for_the_last_lines_the_server_still_records() {
+        let late = Err(HostClientError::Rpc {
+            code: ERR_DEADLINE,
+            message: "still recording".to_owned(),
+            data: None,
+        });
+        let mut answers = vec![late, read_of("cut", true), read_of("whole", false)].into_iter();
+        let shown = final_text_from(
+            || answers.next().expect("no read after the recorded text"),
+            std::time::Duration::from_secs(30),
+            &|| false,
+        );
+        assert_eq!(
+            shown.unwrap().map(|shown| shown.text).as_deref(),
+            Some("whole")
+        );
+        assert_eq!(answers.count(), 0);
+    }
+
+    #[test]
+    fn a_window_closed_while_it_waits_for_the_last_lines_asks_no_more() {
+        let mut asked = 0;
+        let shown = final_text_from(
+            || {
+                asked += 1;
+                read_of("cut", true)
+            },
+            std::time::Duration::from_secs(30),
+            &|| true,
+        );
+        assert_eq!(
+            shown.unwrap().map(|shown| shown.text).as_deref(),
+            Some("cut")
+        );
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn a_program_restarted_before_its_last_lines_are_read_is_looked_at_again() {
+        let home = tempfile::tempdir().unwrap();
+        let endpoint = paneflow_host::endpoint::host_endpoint_path(home.path());
+        let host = paneflow_host::SessionHost::open(
+            home.path(),
+            &endpoint,
+            paneflow_host::HostTimings::default(),
+        )
+        .unwrap();
+        let session = host
+            .create(CreateSession {
+                shell: Some(TEST_SHELL.into()),
+                cwd: Some(home.path().display().to_string()),
+                ..CreateSession::default()
+            })
+            .unwrap()
+            .manifest
+            .session;
+        let server =
+            paneflow_host::ServerHandle::spawn(std::sync::Arc::clone(&host), endpoint.clone())
+                .unwrap();
+        let mut client = connect_to_home(&HostEndpoint {
+            home: home.path().to_path_buf(),
+            endpoint,
+        })
+        .map_err(|error| error.to_string())
+        .unwrap();
+        host.stop(&session, None).unwrap();
+        let summary = inspect_optional(&mut client, &session).unwrap().unwrap();
+        let end = end_of(&client, &summary);
+        assert!(matches!(end.kind, HostLinkEndKind::Exited { .. }));
+        host.restart(&session, None).unwrap();
+        let while_it_runs = ended_with_final_text(&mut client, &session, end.clone(), &|| false);
+        host.stop(&session, None).unwrap();
+        let once_it_ended = ended_with_final_text(&mut client, &session, end, &|| false);
+        server.stop().unwrap();
+        assert!(matches!(while_it_runs, Ok(ResolveOutcome::Starting)));
+        assert!(matches!(once_it_ended, Ok(ResolveOutcome::Starting)));
     }
 
     #[test]
@@ -1959,7 +2234,7 @@ mod tests {
         let listed = serde_json::json!({"sessions": [broken, good]});
         let rows = parse_session_rows(&listed);
         assert_eq!(rows.len(), 1, "one unreadable record never hides the rest");
-        assert_eq!(rows[0].cwd, "/repo");
+        assert_eq!(rows[0].folder.here(), Some("/repo"));
         assert!(parse_session_rows(&serde_json::json!({})).is_empty());
     }
 
@@ -1990,6 +2265,7 @@ mod tests {
             }),
             resume: None,
             surface: None,
+            beside: None,
         };
         let created = create_request(&request);
         assert_eq!(created.session, Some(session));
@@ -2073,6 +2349,7 @@ mod tests {
                     cell: None,
                     resume: None,
                     surface: None,
+                    beside: None,
                 },
                 target.clone(),
             )
@@ -2159,6 +2436,7 @@ mod tests {
                         cell: None,
                         resume: None,
                         surface: None,
+                        beside: None,
                     },
                     HostEndpoint {
                         home: home.path().into(),
@@ -2383,7 +2661,89 @@ mod tests {
             cell: None,
             resume: None,
             surface: None,
+            beside: None,
         }
+    }
+
+    #[test]
+    fn a_pane_beside_another_host_starts_in_the_folder_announced_there_when_it_exists_here() {
+        use paneflow_host::manifest::{SessionManifest, write_manifest};
+        let home = tempfile::tempdir().unwrap();
+        let endpoint = paneflow_host::endpoint::host_endpoint_path(home.path());
+        let open = || {
+            paneflow_host::SessionHost::open(
+                home.path(),
+                &endpoint,
+                paneflow_host::HostTimings::default(),
+            )
+            .unwrap()
+        };
+        let host = open();
+        let failed = SessionId::new();
+        assert!(
+            host.create(CreateSession {
+                session: Some(failed.clone()),
+                shell: Some(home.path().join("absent").display().to_string()),
+                ..CreateSession::default()
+            })
+            .is_err()
+        );
+        let template = serde_json::to_value(host.inspect(&failed).unwrap().manifest).unwrap();
+        drop(host);
+        let both = tempfile::tempdir().unwrap();
+        let both = both.path().display().to_string();
+        let usual = std::env::temp_dir().display().to_string();
+        let absent = home.path().join("absent").display().to_string();
+        let share = if cfg!(windows) {
+            r"\\192.0.2.1\share"
+        } else {
+            "/net/192.0.2.1"
+        };
+        let cases = [
+            (Some(both.as_str()), &both),
+            (Some(absent.as_str()), &usual),
+            (Some(share), &usual),
+            (Some("//192.0.2.1/share"), &usual),
+            (None, &usual),
+        ]
+        .map(|(announced, expected)| {
+            let source = SessionId::new();
+            let mut manifest = template.clone();
+            manifest["session"] = serde_json::json!(source);
+            manifest["launch"]["host"] = "lab".into();
+            manifest["folder_there"] = announced.into();
+            let manifest: SessionManifest = serde_json::from_value(manifest).unwrap();
+            write_manifest(home.path(), &manifest).unwrap();
+            (source, announced, expected)
+        });
+        let host = open();
+        let server =
+            paneflow_host::ServerHandle::spawn(std::sync::Arc::clone(&host), endpoint.clone())
+                .unwrap();
+        for (source, announced, expected) in cases {
+            let session = SessionId::new();
+            let outcome = resolve_at(
+                AttachRequest {
+                    beside: Some(source),
+                    ..shell_request(SessionIntent::Create, session.clone())
+                },
+                HostEndpoint {
+                    home: home.path().into(),
+                    endpoint: endpoint.clone(),
+                },
+            )
+            .unwrap();
+            assert!(matches!(outcome, ResolveOutcome::Attached(..)));
+            let folder = host.inspect(&session).unwrap().manifest.folder_here();
+            assert_eq!(
+                std::fs::canonicalize(folder).unwrap(),
+                std::fs::canonicalize(expected).unwrap(),
+                "{announced:?}"
+            );
+            drop(outcome);
+            host.stop(&session, None).unwrap();
+        }
+        server.stop().unwrap();
     }
 
     #[test]
@@ -2564,7 +2924,85 @@ mod tests {
     }
 
     #[test]
-    fn only_capacity_refusals_undecided_callers_and_pending_launches_are_transient() {
+    fn waiting_for_a_link_leaves_the_whole_budget_to_the_server_that_comes_back() {
+        let start = std::time::Instant::now();
+        let mut retry = TransientRetry::new(SessionId::new());
+        for second in [0, 30, 59, 61] {
+            let now = start + std::time::Duration::from_secs(second);
+            assert!(retry.next_pause_of_a_link_that_reconnects(now).is_some());
+        }
+        let back = start + std::time::Duration::from_secs(130);
+        assert!(retry.next_pause(back).is_some());
+        assert_eq!(retry.next_pause(back + TRANSIENT_RETRY_BUDGET), None);
+    }
+
+    #[test]
+    fn a_closed_pane_starts_no_server_and_creates_or_restarts_no_program() {
+        let home = tempfile::tempdir().unwrap();
+        let endpoint = paneflow_host::endpoint::host_endpoint_path(home.path());
+        let target = HostEndpoint {
+            home: home.path().to_path_buf(),
+            endpoint: endpoint.clone(),
+        };
+        let closed = |intent, session: &SessionId| {
+            let request = shell_request(intent, session.clone());
+            let server = ResolveServer::StartIfNeeded;
+            resolve_unless(request, target.clone(), server, &|| true).err()
+        };
+        let abandoned = |refused: &Option<HostLinkError>| {
+            matches!(
+                refused,
+                Some(HostLinkError::Stream(StreamOpenError::Abandoned))
+            )
+        };
+        let session = SessionId::new();
+        let without_a_server = closed(SessionIntent::Create, &session);
+        assert!(abandoned(&without_a_server), "{without_a_server:?}");
+
+        let host = paneflow_host::SessionHost::open(
+            home.path(),
+            &endpoint,
+            paneflow_host::HostTimings::default(),
+        )
+        .unwrap();
+        let server =
+            paneflow_host::ServerHandle::spawn(std::sync::Arc::clone(&host), endpoint.clone())
+                .unwrap();
+        let created = closed(SessionIntent::Create, &session);
+        assert_eq!(host.list(None).len(), 0, "{created:?}");
+        assert!(abandoned(&created), "{created:?}");
+
+        let request = shell_request(SessionIntent::Create, session.clone());
+        assert!(resolve_at(request, target.clone()).is_ok());
+        host.stop(&session, None).unwrap();
+        let expected = Some(SessionGeneration::FIRST);
+        let restarted = closed(SessionIntent::Restart { expected }, &session);
+        let known = host.inspect(&session).unwrap();
+        assert!(!known.live, "{restarted:?}");
+        assert_eq!(known.manifest.generation, SessionGeneration::FIRST);
+        assert!(abandoned(&restarted), "{restarted:?}");
+        crate::control_link::forget(&endpoint);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn a_pane_waits_past_the_budget_only_while_its_link_reconnects() {
+        let start = std::time::Instant::now();
+        let later = start + 10 * TRANSIENT_RETRY_BUDGET;
+        let mut retry = TransientRetry::new(SessionId::new());
+        for now in [start, later] {
+            let pause = retry.next_pause_of_a_link_that_reconnects(now).unwrap();
+            assert!(pause.announce && pause.quiet.is_zero() && !pause.visible.is_zero());
+            assert_eq!(pause.shown, HostLinkState::Reconnecting);
+        }
+        let mut retry = TransientRetry::new(SessionId::new());
+        assert!(retry.next_pause(start).is_some());
+        assert_eq!(retry.next_pause(later), None);
+    }
+
+    #[test]
+    fn only_lost_connections_capacity_refusals_undecided_callers_and_pending_launches_are_transient()
+     {
         let unverified = |data: serde_json::Value| {
             Err(HostLinkError::Client(HostClientError::Rpc {
                 code: paneflow_api::principal::ERR_PRINCIPAL_REFUSED,
@@ -2594,6 +3032,31 @@ mod tests {
         ))));
         assert!(is_transient(&busy()));
         assert!(is_transient(&Ok(ResolveOutcome::Starting)));
+        for lost in [
+            stream(StreamOpenError::Disconnected("fixture".into())),
+            stream(StreamOpenError::Closed(None)),
+            stream(StreamOpenError::Closed(Some((
+                1001,
+                "server stopped".into(),
+            )))),
+            Err(HostLinkError::Client(HostClientError::Io(
+                std::io::ErrorKind::ConnectionReset.into(),
+            ))),
+            Err(HostLinkError::Client(HostClientError::Rpc {
+                code: paneflow_host::protocol::ERR_SHUTTING_DOWN,
+                message: "fixture".into(),
+                data: None,
+            })),
+        ] {
+            assert!(is_transient(&lost));
+        }
+        assert!(!is_transient(&stream(StreamOpenError::Closed(Some((
+            1011,
+            "data provider failed".into()
+        ))))));
+        assert!(!is_transient(&Err(HostLinkError::Client(
+            HostClientError::Protocol("fixture".into())
+        ))));
         assert!(!is_transient(&failed_launch()));
         for error in [
             HostLinkError::NoHome,
@@ -2779,7 +3242,6 @@ mod tests {
             detail: String::new(),
             observed_generation: None,
             resume_candidate: None,
-            sandbox: None,
         };
         assert_eq!(unobserved.restore_recovery(None), None);
         for (code, signal) in [

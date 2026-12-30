@@ -1,7 +1,9 @@
 use crate::ui_primitives::TooltipDelayExt;
 
 mod appearance;
-pub(crate) use appearance::pane_edge_color;
+pub(crate) use appearance::{
+    PaneAppearance, glass_card_edge, glass_squircle_edge, pane_edge_color,
+};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -10,22 +12,19 @@ use gpui::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, Context, DragMoveEvent, Entity,
     EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, Pixels, Point, Render, SharedString, Size, Styled, Window, deferred, div,
-    ease_out_quint, prelude::*, px, rgb, svg,
+    ease_out_quint, prelude::*, px, svg,
 };
 
 use paneflow_api::methods::availability::Availability;
 use paneflow_config::schema::PaneButton;
 
 use crate::ui_primitives::action_menu::{ActionMenu, MenuHandlers, MenuItem};
-use crate::ui_primitives::squircle::{
-    squircle_border, squircle_corners_border, squircle_corners_fill,
-    squircle_corners_fill_beneath_border, squircle_fill, squircle_fill_beneath_border,
-};
+use crate::ui_primitives::squircle::{squircle_border, squircle_fill_beneath_border};
 use crate::ui_primitives::{AccessibleControlExt, squircle_skin};
 
 use crate::pane::{Pane, PaneSurface, truncate_surface_title};
 use crate::pane_drag::{
-    DragPreview, DropEdge, PaneDrag, PaneDragCarrier, SPLIT_EDGE_BAND, SessionDrag, SurfaceDrag,
+    DragPreview, DropEdge, PaneDrag, PaneDragCarrier, SPLIT_EDGE_BAND, SurfaceDrag,
     compute_drop_edge, split_rect,
 };
 use crate::pane_text::PaneText;
@@ -73,45 +72,24 @@ pub(crate) fn pane_card_background(
 pub(crate) enum CardShape {
     Squircle(Pixels),
     Flush(gpui::Edges<bool>),
-    Morph {
-        radii: gpui::Corners<Pixels>,
-        comfort: f32,
-    },
 }
 
 impl From<crate::layout::CardFrame> for CardShape {
     fn from(frame: crate::layout::CardFrame) -> Self {
         match frame {
-            crate::layout::CardFrame::Card => Self::Squircle(crate::app::constants::PANE_RADIUS),
+            crate::layout::CardFrame::Floating => {
+                Self::Squircle(crate::app::constants::PANE_RADIUS)
+            }
             crate::layout::CardFrame::Flush(edges) => Self::Flush(edges),
-            crate::layout::CardFrame::Morph { outer, comfort } => Self::Morph {
-                radii: crate::layout::morph_corners(outer, comfort),
-                comfort,
-            },
         }
     }
 }
 
 impl CardShape {
-    fn overlay(self, color: Hsla) -> AnyElement {
-        match self {
-            Self::Squircle(radius) => squircle_fill(radius, color),
-            Self::Flush(edges) => crate::layout::flush_fill(edges, color).into_any_element(),
-            Self::Morph { radii, .. } => squircle_corners_fill(radii, color),
-        }
-    }
-
     pub(crate) fn background(self, color: Hsla, border: Option<Hsla>) -> AnyElement {
-        let (border_width, border_color) = card_border_edge(border);
         match self {
             Self::Squircle(radius) => pane_card_fill(radius, color, border),
             Self::Flush(edges) => crate::layout::flush_fill(edges, color).into_any_element(),
-            Self::Morph { radii, .. } if card_paints_quads(color) => {
-                squircle_corners_fill(radii, color)
-            }
-            Self::Morph { radii, .. } => {
-                squircle_corners_fill_beneath_border(radii, color, border_width, border_color)
-            }
         }
     }
 
@@ -131,19 +109,6 @@ impl CardShape {
                 crate::layout::flush_outline(edges, color).into_any_element()
             }
             Self::Flush(edges) => crate::layout::flush_border(edges, color).into_any_element(),
-            Self::Morph { radii, .. } if card_paints_quads(background) => div()
-                .absolute()
-                .inset_0()
-                .rounded_tl(radii.top_left)
-                .rounded_tr(radii.top_right)
-                .rounded_br(radii.bottom_right)
-                .rounded_bl(radii.bottom_left)
-                .border_1()
-                .border_color(color)
-                .into_any_element(),
-            Self::Morph { radii, .. } => {
-                squircle_corners_border(radii, CARD_BORDER_WIDTH, color).into_any_element()
-            }
         }
     }
 
@@ -153,7 +118,7 @@ impl CardShape {
                 (radius - px(OVERLAY_MARGIN)).max(px(OVERLAY_RADIUS)),
                 px(OVERLAY_RADIUS),
             ),
-            Self::Flush(_) | Self::Morph { .. } => px(OVERLAY_RADIUS),
+            Self::Flush(_) => px(OVERLAY_RADIUS),
         }
     }
 
@@ -165,9 +130,6 @@ impl CardShape {
         match self {
             Self::Squircle(_) => None,
             Self::Flush(_) => Some(compact),
-            Self::Morph { comfort, .. } => {
-                Some(compact + (px(unified_tab_height() / 2.) - compact) * comfort)
-            }
         }
     }
 
@@ -229,9 +191,7 @@ const ACTION_GAP: f32 = 0.;
 
 const HEADER_GROUP: &str = "pane-header-group";
 const HEADER_HOVER_MS: u64 = 120;
-const PANE_DIM_FADE_MS: u64 = 130;
 const UNFOCUSED_PANE_TITLE_ALPHA: f32 = 0.65;
-const PANE_DIM_EPSILON: f32 = 0.002;
 const OVERLAY_MARGIN: f32 = 8.0;
 const UNIFIED_TAB_BAR_INSET: f32 = 6.0;
 pub(crate) const ROUNDED_TAB_VERTICAL_INSET: f32 = 3.0;
@@ -294,8 +254,6 @@ const TAB_BAR_DIVIDER_WIDTH: f32 = 1.0;
 const TAB_BAR_DIVIDER_MARGIN: f32 = 6.0;
 pub(crate) const UNIFIED_TAB_CLOSE_GLYPH_SIZE: f32 = 12.0;
 const OVERLAY_RADIUS: f32 = 8.0;
-const DROP_OVERLAY_BLUE: u32 = 0x007aff;
-const DROP_OVERLAY_BACKGROUND_ALPHA: f32 = 0.10;
 
 const SWAP_OVERLAY_FILL_ALPHA: f32 = 0.10;
 const SWAP_OVERLAY_BORDER_ALPHA: f32 = 0.22;
@@ -609,19 +567,6 @@ const CLOSE_REVEAL_START_SCALE: f32 = 0.5;
 
 pub(crate) const PANE_TAB_CLOSE_SLOT: &str = "pane-tab-close-slot";
 
-const SANDBOXED_TAB_TOOLTIP: &str = "Sandboxed: Paneflow and other panes are out of reach";
-
-const SANDBOX_TAB_MARKER_SIZE: f32 = 12.;
-
-pub(crate) fn sandbox_tab_marker(color: Hsla) -> AnyElement {
-    svg()
-        .size(px(SANDBOX_TAB_MARKER_SIZE))
-        .flex_none()
-        .path("icons/shield-sandbox.svg")
-        .text_color(color)
-        .into_any_element()
-}
-
 pub(crate) fn unified_tab_icon(path: &'static str, color: Hsla) -> AnyElement {
     svg()
         .w(px(20.))
@@ -868,15 +813,8 @@ pub enum PaneEvent {
     CloseViewRequested(gpui::EntityId),
     Split(crate::layout::SplitDirection),
     ToggleZoom,
-    ToggleAgentSessions,
     OpenPaneMenu {
         position: Point<Pixels>,
-    },
-    DropSessionSplit {
-        edge: Option<DropEdge>,
-        agent: crate::agent_sessions::SessionAgent,
-        session_id: String,
-        cwd: String,
     },
     DropSurfaceOnTab {
         source_pane_id: u64,
@@ -937,9 +875,6 @@ pub struct PaneGroup {
     overlay_pane_size: Size<Pixels>,
     header_pressed_at: Option<Point<Pixels>>,
     split_focus: SplitFocus,
-    dim_from: f32,
-    dim_alpha: Rc<Cell<f32>>,
-    dim_seq: usize,
     card_frame: crate::layout::CardFrame,
     grid_edges: gpui::Edges<bool>,
     floating_header_slot: Option<crate::window_chrome::title_band::HeaderSlot>,
@@ -994,10 +929,7 @@ impl PaneGroup {
             overlay_pane_size: Size::default(),
             header_pressed_at: None,
             split_focus: SplitFocus::Alone,
-            dim_from: 0.0,
-            dim_alpha: Rc::new(Cell::new(0.0)),
-            dim_seq: 0,
-            card_frame: crate::layout::CardFrame::Card,
+            card_frame: crate::layout::CardFrame::Flush(crate::layout::grid_edges(true)),
             grid_edges: gpui::Edges::default(),
             floating_header_slot: None,
             shimmer_drawn: Cell::new(false),
@@ -1179,10 +1111,6 @@ impl PaneGroup {
         if self.split_focus == focus {
             return;
         }
-        if self.split_focus.dims() != focus.dims() {
-            self.dim_from = self.dim_alpha.get();
-            self.dim_seq = self.dim_seq.wrapping_add(1);
-        }
         self.split_focus = focus;
         cx.notify();
     }
@@ -1224,12 +1152,7 @@ impl PaneGroup {
         if self.place.floating {
             return self.floating_header_slot;
         }
-        let outer = match self.card_frame {
-            crate::layout::CardFrame::Card
-            | crate::layout::CardFrame::Flush(_)
-            | crate::layout::CardFrame::Morph { .. } => self.grid_edges,
-        };
-        crate::window_chrome::title_band::active().map(|band| band.header_slot(outer))
+        crate::window_chrome::title_band::active().map(|band| band.header_slot(self.grid_edges))
     }
 
     fn header_moves_the_window(&self) -> bool {
@@ -1919,10 +1842,6 @@ impl PaneGroup {
         for (index, pane) in self.panes.iter().enumerate() {
             let surface = pane.surface();
             let active = index == self.active;
-            let sandboxed = match surface {
-                PaneSurface::Terminal(terminal) => terminal.read(cx).sandbox_request().is_some(),
-                _ => false,
-            };
             let PaneText {
                 text: title,
                 directory_start,
@@ -1931,11 +1850,6 @@ impl PaneGroup {
                 .host_label
                 .as_ref()
                 .map_or_else(|| title.clone(), |host| format!("{title} on {host}"));
-            let full_title = if sandboxed {
-                format!("{named_title}\n{SANDBOXED_TAB_TOOLTIP}")
-            } else {
-                named_title.clone()
-            };
             let label = truncate_surface_title(&title);
             let (resting, hovered) = if active {
                 (Some(rail_active), None)
@@ -1999,16 +1913,13 @@ impl PaneGroup {
             };
             let chip = expose_tab(
                 chip,
-                named_title,
+                named_title.clone(),
                 TabPlace {
                     index,
                     count,
                     selected: active,
                 },
-            )
-            .when(sandboxed, |chip| {
-                chip.aria_description(SANDBOXED_TAB_TOOLTIP)
-            });
+            );
             let chip = if count == 1 && self.place.floating {
                 chip
             } else if count == 1 {
@@ -2035,7 +1946,7 @@ impl PaneGroup {
                     |drag, _, _, cx| {
                         cx.new(|_| DragPreview {
                             title: drag.title.clone(),
-                            icon: crate::pane_drag::DragIcon::Path(drag.icon.clone()),
+                            icon: drag.icon.clone(),
                         })
                     },
                 )
@@ -2072,7 +1983,7 @@ impl PaneGroup {
                     this.focus_handle(cx).focus(window, cx);
                     cx.stop_propagation();
                 }))
-                .delayed_tooltip(crate::ui_primitives::text_tooltip(full_title))
+                .delayed_tooltip(crate::ui_primitives::text_tooltip(named_title))
                 .child({
                     let icon = match (unified, surface) {
                         (true, PaneSurface::Terminal(terminal)) => div()
@@ -2128,12 +2039,6 @@ impl PaneGroup {
                                 ui.text_muted_color,
                             ))
                     }
-                }))
-                .children((fit.label && sandboxed).then(|| {
-                    div()
-                        .flex_none()
-                        .when(reveal_close, |marker| marker.ml(px(ROUNDED_TAB_GAP)))
-                        .child(sandbox_tab_marker(ui.text_muted_color))
                 }));
             let close_id = SharedString::from(format!("pane-{pane_id}-tab-close-{index}"));
             let close_pill = unified && chip_radius.is_none();
@@ -2492,61 +2397,26 @@ impl Render for PaneGroup {
         if !cx.has_active_drag() {
             self.tab_under_drag = None;
         }
-        let terminal_selected = matches!(self.surface(), PaneSurface::Terminal(_));
+        let terminal = self.surface().as_terminal();
+        if let Some(view) = terminal {
+            let amount = if self.dimmed() {
+                self.cached_config.resolved_unfocused_pane_dim_alpha()
+            } else {
+                0.0
+            };
+            view.update(cx, |view, cx| view.set_pane_dim(amount, cx));
+        }
+        let terminal_selected = terminal.is_some();
         let body = self.active_pane().render_content(cx);
         let theme = crate::theme::active_palette();
-        let card_shape = self.card_shape();
-        let appearance = appearance::PaneAppearance {
-            style: self.cached_config.resolved_interface_style(),
-            glass: self.cached_config.glass_panes_enabled(),
-            shape: card_shape,
-            light: theme.appearance == crate::theme::PaletteAppearance::Light,
-            floating: self.place.floating,
-        };
+        let appearance = PaneAppearance::new(
+            &self.cached_config,
+            self.card_shape(),
+            &theme,
+            self.place.floating,
+        );
+        let card_shape = appearance.shape;
         let card_background = pane_card_background(&theme, self.backdrop, terminal_selected);
-
-        let dim_target = if self.dimmed() {
-            self.cached_config.resolved_unfocused_pane_dim_alpha()
-        } else {
-            0.0
-        };
-        let dim_fill = theme.background;
-        let dim_from = self.dim_from;
-        let dim_live = self.dim_alpha.clone();
-        let dim_layer = (dim_target > PANE_DIM_EPSILON || self.dim_alpha.get() > PANE_DIM_EPSILON)
-            .then(|| {
-                let distance = (dim_target - dim_from).abs();
-                if self.dim_seq == 0 || distance <= f32::EPSILON {
-                    dim_live.set(dim_target);
-                    return appearance
-                        .shape_scope(|| card_shape.overlay(dim_fill.opacity(dim_target)));
-                }
-                let anim_id = SharedString::from(format!(
-                    "pane-dim-{}-{}",
-                    cx.entity().entity_id().as_u64(),
-                    self.dim_seq
-                ));
-                let duration = Duration::from_secs_f32(
-                    Duration::from_millis(PANE_DIM_FADE_MS).as_secs_f32() * distance,
-                );
-                div()
-                    .absolute()
-                    .inset_0()
-                    .with_animation(
-                        anim_id,
-                        Animation::new(duration).with_easing(ease_out_quint()),
-                        move |layer, delta| {
-                            let alpha =
-                                (dim_from + (dim_target - dim_from) * delta).clamp(0.0, 1.0);
-                            dim_live.set(alpha);
-                            layer.child(
-                                appearance
-                                    .shape_scope(|| card_shape.overlay(dim_fill.opacity(alpha))),
-                            )
-                        },
-                    )
-                    .into_any_element()
-            });
 
         let group_name =
             SharedString::from(format!("pane-content-{}", cx.entity().entity_id().as_u64()));
@@ -2564,28 +2434,7 @@ impl Render for PaneGroup {
             self.overlay_seq
         ));
 
-        let overlay_blue = Hsla::from(rgb(DROP_OVERLAY_BLUE));
         let swap_tint = pane_colors().text_color;
-        let session_veil = div()
-            .absolute()
-            .inset_0()
-            .invisible()
-            .group_drag_over::<SessionDrag>(group_name.clone(), |s| s.visible())
-            .child(card_shape.drop_veil(
-                card_background,
-                overlay_blue.opacity(DROP_OVERLAY_BACKGROUND_ALPHA),
-                overlay_blue,
-            ))
-            .on_drop(cx.listener(move |this, drag: &SessionDrag, _window, cx| {
-                let edge = this.drag_split_direction.take();
-                cx.emit(PaneEvent::DropSessionSplit {
-                    edge,
-                    agent: drag.agent,
-                    session_id: drag.session_id.clone(),
-                    cwd: drag.cwd.clone(),
-                });
-                cx.notify();
-            }));
         let move_veil = div()
             .absolute()
             .inset_0()
@@ -2606,7 +2455,6 @@ impl Render for PaneGroup {
             }));
         let overlay = div()
             .absolute()
-            .child(session_veil)
             .children(self.tab_under_drag.is_none().then_some(move_veil))
             .with_animation(
                 overlay_anim_id,
@@ -2644,11 +2492,6 @@ impl Render for PaneGroup {
             .flex_1()
             .size_full()
             .overflow_hidden()
-            .on_drag_move::<SessionDrag>(cx.listener(
-                |this, e: &DragMoveEvent<SessionDrag>, _window, cx| {
-                    this.apply_drag_edge(e.bounds, e.event.position, cx);
-                },
-            ))
             .on_drag_move::<SurfaceDrag>(cx.listener(
                 |this, e: &DragMoveEvent<SurfaceDrag>, _, cx| {
                     this.apply_drag_edge(e.bounds, e.event.position, cx);
@@ -2656,7 +2499,6 @@ impl Render for PaneGroup {
             ))
             .children(self.render_tab_bar(Some(card_background), cx))
             .child(div().flex_1().min_h_0().w_full().child(body))
-            .children(dim_layer)
             .child(overlay);
 
         let has_attention = self.attention;
@@ -3298,18 +3140,16 @@ mod tests {
     }
 
     #[test]
-    fn a_comfortable_pane_card_rounds_its_corners_at_eight_pixels() {
-        let shape = super::CardShape::from(crate::layout::CardFrame::Card);
+    fn a_floating_pane_card_rounds_its_corners_at_eight_pixels() {
+        let shape = super::CardShape::from(crate::layout::CardFrame::Floating);
         assert!(
             matches!(shape, super::CardShape::Squircle(radius) if radius == gpui::px(8.)),
             "a pane card keeps a tight corner"
         );
-        let morph = crate::layout::morph_corners(gpui::Edges::default(), 1.0);
-        assert_eq!(morph, gpui::Corners::all(gpui::px(8.)));
     }
 
     #[test]
-    fn the_drop_veil_nests_concentrically_inside_a_comfortable_card() {
+    fn the_drop_veil_nests_concentrically_inside_a_floating_card() {
         let card = super::CardShape::Squircle(crate::app::constants::PANE_CARD_RADIUS);
         assert_eq!(
             card.drop_veil_radius() + gpui::px(super::OVERLAY_MARGIN),
@@ -3347,10 +3187,6 @@ mod tests {
             for shape in [
                 super::CardShape::Flush(gpui::Edges::default()),
                 super::CardShape::Squircle(crate::app::constants::PANE_CARD_RADIUS),
-                super::CardShape::Morph {
-                    radii: gpui::Corners::default(),
-                    comfort: 0.5,
-                },
             ] {
                 assert_eq!(
                     shape.tab_chip_radius(),

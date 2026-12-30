@@ -67,16 +67,6 @@ impl PaneFlowApp {
         crate::instance::claim_or_exit();
         crate::startup_trace::mark("instance_claimed");
         let requests = perform_queue::start();
-        let (restricted, restricted_changes) = super::wake::AppWake::channel();
-        crate::sandbox_panes::start(restricted);
-        cx.spawn(
-            async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                while restricted_changes.recv().await.is_ok()
-                    && this.update(cx, |_, cx| cx.notify()).is_ok()
-                {}
-            },
-        )
-        .detach();
         cx.on_app_quit(|_, cx| {
             let language_servers =
                 crate::app::diff_dock::code::language_server::client_for_quit(cx);
@@ -381,8 +371,6 @@ impl PaneFlowApp {
                 crate::window_state::sidebar_width(),
                 crate::window_state::sidebar_collapsed(),
             ),
-            density_target: None,
-            density_animation: None,
             pane_rearrange: None,
             pane_motion: None,
             floating_windows: Default::default(),
@@ -419,7 +407,6 @@ impl PaneFlowApp {
             agent_settings_dialog: None,
             agent_profile_menu: None,
             worktree_snapshot_delete_armed: None,
-            folder_trust_armed: None,
             private_reveals: Default::default(),
             agent_account_adding: None,
             agent_sign_in: None,
@@ -485,22 +472,6 @@ impl PaneFlowApp {
             user_moved_focus: false,
             window_touched: false,
             window_size: None,
-            agent_sessions: crate::AgentSessionsState {
-                sessions_sidebar_open: false,
-                sessions_sidebar_animation: None,
-                sessions_by_agent: std::array::from_fn(|_| Vec::new()),
-                sessions_omitted: [0; crate::agent_sessions::SESSION_AGENT_COUNT],
-                sessions_cwd: None,
-                sessions_surface_id: None,
-                sessions_scroll: gpui::ScrollHandle::new(),
-                sessions_scan_generation: 0,
-                sessions_selected: 0,
-                sessions_focus: cx.focus_handle(),
-                sessions_group_collapsed: [false; crate::agent_sessions::SESSION_AGENT_COUNT],
-                sessions_group_show_all: [false; crate::agent_sessions::SESSION_AGENT_COUNT],
-                sessions_scanning: [false; crate::agent_sessions::SESSION_AGENT_COUNT],
-                sessions_in_flight: std::array::from_fn(|_| None),
-            },
             files_sidebar_open: false,
             files_tree_width: crate::window_state::files_tree_width()
                 .unwrap_or(crate::app::files_sidebar::FILES_TREE_DEFAULT_WIDTH),
@@ -590,6 +561,10 @@ impl PaneFlowApp {
                 self_update_status: update::SelfUpdateStatus::default(),
                 install_method,
                 update_attempt_count: 0,
+                last_failure: None,
+                version_refused_as_unsigned: None,
+                quiet_retry: false,
+                quiet_retries: 0,
                 download_generation: 0,
                 dismissed_version: None,
                 staged_msi: None,
@@ -625,6 +600,7 @@ impl PaneFlowApp {
                 changes_tree_open: false,
                 changes_tree_folded: std::collections::HashSet::new(),
                 changes_tree_selected: None,
+                changes_tree_bar: Default::default(),
                 changes_tree_scroll: gpui::ScrollHandle::new(),
                 owner: None,
                 parked: std::collections::HashMap::new(),
@@ -661,7 +637,6 @@ impl PaneFlowApp {
         };
 
         if startup.runs_desktop_services() {
-            app.report_an_unreadable_sandbox_list(cx);
             app.spawn_recents_prune(cx);
             app.refresh_owned_sessions(cx);
             app.refresh_space_integrations_at_launch(cx);

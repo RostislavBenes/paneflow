@@ -10,7 +10,7 @@ use paneflow_host::manifest::{manifest_path, now_ms, read_manifest, write_manife
 use paneflow_host::{ClientHello, CreateSession, HostClient, SessionId, SessionSummary};
 use paneflow_program_resume::rules::{Fact, OwnerFacts, ParentKind};
 use paneflow_program_resume::{
-    Action, Admission, AttemptId, CwdSource, Outcome, RecordCwd, RecordId, Report,
+    Action, Admission, AttemptId, CwdSource, Outcome, ProcessStamp, RecordCwd, RecordId, Report,
 };
 
 use crate::resumed::accepted_resume;
@@ -40,6 +40,7 @@ fn trusting_rules(work: &Path) -> String {
                 "rules": {
                     "argv-dump": { "command": command, "env": {KEPT_VARIABLE: "keep", "ABSENT": "keep"} },
                     "again": { "command": [FIXTURE_NAME, "argv-dump", "again"] },
+                    "itself": { "command": [FIXTURE_NAME, "resume-report", "report-itself"] },
                     "missing": { "command": ["paneflow-missing-program", "x"] }
                 }
             }
@@ -245,6 +246,27 @@ impl Bench {
         session
     }
 
+    fn create_powershell(&self, shell: &Path) -> SessionId {
+        let session = self
+            .client()
+            .create(&CreateSession {
+                shell: Some(shell.display().to_string()),
+                args: vec!["-NoLogo".into(), "-NoProfile".into()],
+                env: BTreeMap::from([("PATH".to_owned(), self.search_path())]),
+                cwd: Some(self.work.display().to_string()),
+                cols: Some(200),
+                rows: Some(50),
+                ..CreateSession::default()
+            })
+            .unwrap()
+            .manifest
+            .session;
+        self.summary_until(&session, "the PowerShell pane going live", |summary| {
+            summary.live
+        });
+        session
+    }
+
     fn summary(&self, session: &SessionId) -> SessionSummary {
         self.client().inspect(session).unwrap()
     }
@@ -307,7 +329,6 @@ impl Bench {
                 path: cwd.display().to_string(),
                 source: CwdSource::Spawn,
             },
-            sandbox: None,
             facts: OwnerFacts {
                 executable: Fact::Known(
                     self.tools
@@ -459,19 +480,18 @@ fn failed_restore_keeps_the_trusted_record_for_a_repaired_retry() {
     let second = bench.create_cmd();
     let record = bench.lose_with_record(&first, &bench.trusted_argv());
     bench.kill_host();
+    let own_shell = bench.home.join("cmd.exe");
+    std::fs::write(&own_shell, "not a program").unwrap();
     let layout = serde_json::json!({
         "version":3, "active_workspace":0,
         "workspaces":[{"title":"restore","cwd":bench.work,"tabs":[
-            {"layout":{"type":"pane","surfaces":[{"surface_type":"terminal","session":first}]}},
+            {"layout":{"type":"pane","surfaces":[
+                {"surface_type":"terminal","session":first,"shell":own_shell}]}},
             {"layout":{"type":"pane","surfaces":[{"surface_type":"terminal","session":second}]}}
         ]}]
     });
     save_layout(&bench.home, &layout);
     let path = manifest_path(&bench.home, &first);
-    let repaired = read_manifest(&path).unwrap();
-    let mut broken = repaired.clone();
-    broken.launch.shell = bench.work.join("missing-shell.exe").display().to_string();
-    write_manifest(&bench.home, &broken).unwrap();
     paneflow_host::cold_text::write(&bench.home, &first, "prior output").unwrap();
     let mut restore = std::process::Command::new(env!("CARGO_BIN_EXE_paneflow-server"));
     restore
@@ -503,7 +523,7 @@ fn failed_restore_keeps_the_trusted_record_for_a_repaired_retry() {
         Some("prior output")
     );
     assert!(!bench.work.join("argv.pid").exists());
-    write_manifest(&bench.home, &repaired).unwrap();
+    std::fs::copy(std::env::var("ComSpec").unwrap(), &own_shell).unwrap();
     bench.host = Some(restore.spawn().unwrap());
     for session in [&first, &second] {
         bench.summary_until(session, "the repaired pane going live", |summary| {
@@ -568,6 +588,30 @@ fn a_lost_cmd_pane_resumes_its_record_through_a_script_with_its_exact_argv() {
     wait_for("the started attempt's script leaving the session", || {
         bench.cmd_scripts(&session).is_empty().then_some(())
     });
+}
+
+#[test]
+fn an_agent_comes_back_when_the_default_shell_was_one_that_cannot_resume_it() {
+    for former_shell in ["nu.exe", "sh.exe"] {
+        let mut bench = Bench::new();
+        let session = bench.create_cmd();
+        bench.lose_with_record(&session, &bench.trusted_argv());
+        bench.kill_host();
+        let path = manifest_path(&bench.home, &session);
+        let mut manifest = read_manifest(&path).unwrap();
+        former_shell.clone_into(&mut manifest.launch.shell);
+        write_manifest(&bench.home, &manifest).unwrap();
+        let config = paneflow_home::config_path_in(&bench.home);
+        let mut settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        settings["default_shell"] = "cmd.exe".into();
+        std::fs::write(&config, settings.to_string()).unwrap();
+
+        bench.restore(&session);
+
+        let (dump, _) = bench.dump();
+        assert_exact_dump(&dump, &bench.trusted_argv());
+    }
 }
 
 #[test]
@@ -1028,6 +1072,101 @@ fn a_child_that_reports_before_the_start_notice_is_the_program_the_next_server_r
     bench.restore(&session);
     let (dump, _) = bench.dump();
     assert_exact_dump(&dump, &[FIXTURE_NAME, "argv-dump", "again"]);
+}
+
+fn store_powershell() -> Option<PathBuf> {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    Some(local.join(r"Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe"))
+        .filter(|alias| std::fs::symlink_metadata(alias).is_ok())
+}
+
+#[test]
+fn a_program_of_the_store_powershell_comes_back_after_every_lost_server() {
+    let Some(shell) = store_powershell() else {
+        println!("skipped: the Microsoft Store PowerShell is not installed on this machine");
+        return;
+    };
+    let mut bench = Bench::new();
+    let home = bench.home.clone();
+    let session = bench.create_powershell(&shell);
+    bench.type_line(
+        &session,
+        &format!("{FIXTURE_NAME} resume-report report-itself"),
+    );
+    let reported_by_another = |former: Option<ProcessStamp>| {
+        wait_for("the report of the program in its pane", || {
+            let saved = read_manifest(&manifest_path(&home, &session)).ok()?;
+            let [record] = saved.program_resume.records() else {
+                return None;
+            };
+            (Some(record.owner) != former && record.settled()).then_some(record.owner)
+        })
+    };
+    let mut program = reported_by_another(None);
+
+    for _ in 0..3 {
+        bench.kill_host();
+        wait_for("the program ending with its pane", || {
+            (paneflow_peer::process_start_time(program.pid) != Some(program.started_at))
+                .then_some(())
+        });
+        bench.restore(&session);
+        program = reported_by_another(Some(program));
+    }
+}
+
+#[test]
+fn a_store_powershell_pane_takes_no_program_of_another_pane_or_of_no_pane() {
+    let Some(shell) = store_powershell() else {
+        println!("skipped: the Microsoft Store PowerShell is not installed on this machine");
+        return;
+    };
+    let bench = Bench::new();
+    let recorded_programs = |session: &SessionId| -> Vec<u32> {
+        bench
+            .summary(session)
+            .manifest
+            .program_resume
+            .records()
+            .iter()
+            .map(|record| record.owner.pid)
+            .collect()
+    };
+    let [neighbor, session] = [(); 2].map(|()| bench.create_powershell(&shell));
+    bench.type_line(
+        &neighbor,
+        &format!("{FIXTURE_NAME} resume-report report-itself"),
+    );
+    let program_of_the_neighbor = wait_for("the report of the neighbor", || {
+        recorded_programs(&neighbor).first().copied()
+    });
+    let shell_of_the_neighbor = parent_of(program_of_the_neighbor);
+    let program_of_no_pane = std::process::id();
+
+    bench.type_line(
+        &session,
+        &format!(
+            "{FIXTURE_NAME} resume-report pid:{program_of_the_neighbor} report:a pid:{shell_of_the_neighbor} report:b pid:{program_of_no_pane} report:c pid:own report-itself"
+        ),
+    );
+    let recorded = wait_for("the report of the program itself", || {
+        Some(recorded_programs(&session)).filter(|programs| !programs.is_empty())
+    });
+
+    let [program] = recorded[..] else {
+        panic!("only the program itself is recorded: {recorded:?}");
+    };
+    assert!(
+        ![
+            program_of_the_neighbor,
+            shell_of_the_neighbor,
+            program_of_no_pane
+        ]
+        .contains(&program)
+    );
+    let shell_of_the_session = parent_of(program);
+    assert_ne!(shell_of_the_session, shell_of_the_neighbor);
+    assert_eq!(recorded_programs(&neighbor), [program_of_the_neighbor]);
 }
 
 #[test]
