@@ -24,8 +24,30 @@ pub(crate) const DEFAULT_SHELL: SettingCopy = SettingCopy {
                   until restarted.",
 };
 pub(crate) const ON_QUIT: SettingCopy = SettingCopy {
-    title: "When quitting with sessions running",
-    description: "Keep sessions running so they are back next time, or stop everything and end their processes.",
+    title: "Keep agents and terminals running after closing the window",
+    description: "The server and your sessions keep working in the background after the window closes. Turn this off to end them and stop the server.",
+};
+pub(crate) const SHOW_TRAY_ICON: SettingCopy = SettingCopy {
+    title: if cfg!(target_os = "macos") {
+        "Show menu bar icon"
+    } else {
+        "Show tray icon"
+    },
+    description: if cfg!(target_os = "windows") {
+        "Show Paneflow in the notification area while the server is running."
+    } else if cfg!(target_os = "macos") {
+        "Show Paneflow in the menu bar while the server is running."
+    } else {
+        "Show Paneflow in the desktop's status tray while the server is running."
+    },
+};
+pub(crate) const KEEP_TRAY_ICON: SettingCopy = SettingCopy {
+    title: if cfg!(target_os = "macos") {
+        "Keep menu bar icon after closing the window"
+    } else {
+        "Keep tray icon after closing the window"
+    },
+    description: "Keep the icon after the window closes, for as long as the server is running.",
 };
 pub(crate) const FLOATING_TASKBAR_CORNER: SettingCopy = SettingCopy {
     title: "Floating taskbar corner",
@@ -43,13 +65,25 @@ pub(crate) const INTERFACE_STYLE: SettingCopy = SettingCopy {
     title: "Interface style",
     description: "Classic uses an edge-to-edge shell. Rounded uses an inset shell and continuous corners.",
 };
+pub(crate) const TAB_PLACEMENT: SettingCopy = SettingCopy {
+    title: "Tab placement",
+    description: "Show tabs in a bar above or below the panes, or in the sidebar on the left or right.",
+};
 pub(crate) const SIDEBAR_TABS: SettingCopy = SettingCopy {
     title: "Sidebar tabs",
-    description: "Use Classic or Rounded tabs in Projects and Agents, or follow the interface style.",
+    description: "Use Classic or Rounded tabs in Projects, Agents, and the tab bar, or follow the interface style.",
 };
 pub(crate) const ACTIVITY_TABS: SettingCopy = SettingCopy {
     title: "Activity tabs",
     description: "Use Classic or Rounded tabs in Show activity, or follow the interface style.",
+};
+pub(crate) const SIDEBAR_LOADER: SettingCopy = SettingCopy {
+    title: "Loader",
+    description: "Animation shown in the sidebar while a tab or an agent is working.",
+};
+pub(crate) const SIDEBAR_LOADER_TINT: SettingCopy = SettingCopy {
+    title: "Tint loader",
+    description: "Draw the loader in the agent's color instead of the neutral text color.",
 };
 pub(crate) const GLASS_PANES: SettingCopy = SettingCopy {
     title: "Glass",
@@ -304,14 +338,19 @@ const NOTIFICATIONS_HEADERS: &[&str] = &["General", "Program Status", "System No
 const GENERAL_COPIES: &[&SettingCopy] = &[
     &DEFAULT_EDITOR,
     &ON_QUIT,
+    &SHOW_TRAY_ICON,
+    &KEEP_TRAY_ICON,
     &FLOATING_TASKBAR_CORNER,
     &APP_ICON,
 ];
 const APPEARANCE_COPIES: &[&SettingCopy] = &[&THEME_APPEARANCE, &ADAPTIVE_COLOR_PALETTE];
 const INTERFACE_COPIES: &[&SettingCopy] = &[
     &INTERFACE_STYLE,
+    &TAB_PLACEMENT,
     &SIDEBAR_TABS,
     &ACTIVITY_TABS,
+    &SIDEBAR_LOADER,
+    &SIDEBAR_LOADER_TINT,
     &GLASS_PANES,
     &BACKGROUND_STYLE,
     &REDUCE_MOTION,
@@ -381,6 +420,14 @@ pub(crate) const PAIR_SERVER: SettingCopy = SettingCopy {
     title: "Pair with a server",
     description: "Paste a pairing link from a server you trust.",
 };
+pub(crate) const SSH_AGENT: SettingCopy = SettingCopy {
+    title: "SSH agent",
+    description: "Where ssh finds keys for ssh:// hosts: the system agent, or a custom agent's socket.",
+};
+pub(crate) const SSH_AGENT_SOCKET: SettingCopy = SettingCopy {
+    title: "SSH agent socket",
+    description: "The path of a custom agent's socket or named pipe. Used when SSH agent is Custom, from the next connection.",
+};
 const USAGE_HEADERS: &[&str] = &["Plan limits", "Sidebar"];
 const WORKSPACES_HEADERS: &[&str] = &["Workspace templates"];
 const SPACES_HEADERS: &[&str] = &["Spaces"];
@@ -397,7 +444,13 @@ fn section_copies(section: SettingsSection) -> &'static [&'static SettingCopy] {
         SettingsSection::Worktrees => WORKTREES_COPIES,
         SettingsSection::Editor => EDITOR_COPIES,
         SettingsSection::Agents => AGENTS_COPIES,
-        SettingsSection::Devices => &[&RELAY, &PAIR_DEVICE, &PAIR_SERVER],
+        SettingsSection::Devices => &[
+            &RELAY,
+            &PAIR_DEVICE,
+            &PAIR_SERVER,
+            &SSH_AGENT,
+            &SSH_AGENT_SOCKET,
+        ],
         SettingsSection::Usage => USAGE_COPIES,
         SettingsSection::Workspaces | SettingsSection::Spaces | SettingsSection::Shortcuts => &[],
     }
@@ -412,7 +465,7 @@ fn section_headers(section: SettingsSection) -> &'static [&'static str] {
         SettingsSection::Terminal => TERMINAL_HEADERS,
         SettingsSection::Shells => &["Startup Command", "Shells"],
         SettingsSection::Agents => AGENTS_HEADERS,
-        SettingsSection::Devices => &["Relay", "Pairing", "Paired devices"],
+        SettingsSection::Devices => &["Relay", "Pairing", "Paired devices", "SSH"],
         SettingsSection::Usage => USAGE_HEADERS,
         SettingsSection::Workspaces => WORKSPACES_HEADERS,
         SettingsSection::Spaces => SPACES_HEADERS,
@@ -693,7 +746,14 @@ mod tests {
 
     #[test]
     fn interface_and_theme_controls_are_searchable_on_their_own_pages() {
-        for copy in [GLASS_PANES, BACKGROUND_STYLE, REDUCE_MOTION] {
+        for copy in [
+            TAB_PLACEMENT,
+            SIDEBAR_LOADER,
+            SIDEBAR_LOADER_TINT,
+            GLASS_PANES,
+            BACKGROUND_STYLE,
+            REDUCE_MOTION,
+        ] {
             let query = normalize(copy.title);
             assert!(
                 section_matches(SettingsSection::Interface, &query),

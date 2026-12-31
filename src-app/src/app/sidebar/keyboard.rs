@@ -127,7 +127,7 @@ impl PaneFlowApp {
         }
         if self.sidebar_cursor_row(cx).is_none() {
             let compact = sidebar_is_compact(self.sidebar_width());
-            self.sidebar_cursor = self.active_workspace().map(|ws| SidebarCursor::Tree {
+            self.sidebar_cursor = self.local_workspace().map(|ws| SidebarCursor::Tree {
                 workspace_id: ws.id,
                 tab_id: compact.then(|| ws.active_tab().id),
             });
@@ -220,7 +220,8 @@ impl PaneFlowApp {
         match rows.get(index) {
             Some(SidebarNavRow::Agent(surface_id)) => self.scroll_agents_to(*surface_id, cx),
             Some(SidebarNavRow::Tree(_)) => {
-                self.sidebar_scroll.scroll_to_item(index * 2 + 1);
+                self.sidebar_scroll
+                    .scroll_to_item(self.sidebar_child_of_row(index));
             }
             None => {}
         }
@@ -262,8 +263,12 @@ impl PaneFlowApp {
         rows.get(index).copied()
     }
 
-    fn return_focus_to_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ws) = self.active_workspace() {
+    pub(super) fn return_focus_to_active_pane(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ws) = self.shown_workspace() {
             ws.focus_first(window, cx);
         }
         cx.notify();
@@ -276,6 +281,7 @@ impl PaneFlowApp {
             || self.sidebar_space_menu_open
             || self.sidebar_selection.menu().is_some()
             || self.detached_menu.is_some()
+            || self.remote_rows.menu.is_some()
     }
 
     fn move_cursor_row(&mut self, row: SidebarRow, down: bool, cx: &mut Context<Self>) {
@@ -331,7 +337,7 @@ impl PaneFlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.sidebar_focus.is_focused(window) || self.renaming_tab.is_some() {
+        if !self.sidebar_focus.is_focused(window) || self.is_renaming() {
             return;
         }
         let modifiers = event.keystroke.modifiers;

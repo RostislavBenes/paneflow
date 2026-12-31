@@ -12,9 +12,8 @@ use crate::ui_primitives::interface_style::{
     with_surface_shape,
 };
 use crate::ui_primitives::{
-    AccessibleControlExt, AnimatedHover, AnimatedHoverExt, ROW_RADIUS, ease_out_cubic,
-    highlight_matches, lerp_color, reduce_motion, squircle,
-    squircle::{squircle_border, squircle_fill, squircle_fill_blend},
+    AccessibleControlExt, ROW_RADIUS, ease_out_cubic, lerp_color, reduce_motion, squircle,
+    squircle::{squircle_border, squircle_fill},
     squircle_skin,
 };
 
@@ -77,7 +76,6 @@ pub fn card_color() -> Hsla {
     crate::theme::active_palette().card_color
 }
 
-const TOGGLE_FOCUS_RADIUS: Pixels = px(11.);
 const FOCUS_HALO_ALPHA: f32 = 0.24;
 const FOCUS_HALO_SPREAD: Pixels = px(4.);
 const FOCUS_EDGE_SPREAD: Pixels = px(1.);
@@ -114,108 +112,6 @@ pub(crate) trait KeyboardStopExt: InteractiveElement + Sized {
 }
 
 impl<E: InteractiveElement> KeyboardStopExt for E {}
-
-pub fn toggle_switch(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    on: bool,
-    ui: crate::theme::ColorPalette,
-) -> Stateful<Div> {
-    let id: ElementId = id.into();
-    div()
-        .id(id.clone())
-        .flex_shrink_0()
-        .focusable()
-        .accessible_control(gpui::accesskit::Role::Switch, label)
-        .keyboard_stop(TOGGLE_FOCUS_RADIUS)
-        .aria_toggled(if on {
-            gpui::accesskit::Toggled::True
-        } else {
-            gpui::accesskit::Toggled::False
-        })
-        .child(toggle_pill((id, "pill").into(), on, ui, SETTINGS_PILL))
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct PillSize {
-    pub(crate) width: f32,
-    pub(crate) height: f32,
-    pub(crate) knob: f32,
-    pub(crate) inset: f32,
-}
-
-const SETTINGS_PILL: PillSize = PillSize {
-    width: 36.,
-    height: 22.,
-    knob: 18.,
-    inset: 2.,
-};
-
-pub(crate) fn toggle_pill(
-    id: ElementId,
-    on: bool,
-    ui: crate::theme::ColorPalette,
-    size: PillSize,
-) -> impl IntoElement {
-    let track_on = switch_blue();
-    let track_off = with_alpha(ui.text_muted_color, 0.30);
-    let travel = size.width - size.knob - 2. * size.inset;
-
-    let track = div()
-        .id(id)
-        .relative()
-        .w(px(size.width))
-        .h(px(size.height))
-        .rounded_full()
-        .animated_toggle(on, move |track, delta| {
-            track.style().bg(lerp_color(track_off, track_on, delta));
-            track.extend([div()
-                .absolute()
-                .top(px(size.inset))
-                .left(px(size.inset + travel * delta))
-                .size(px(size.knob))
-                .rounded_full()
-                .bg(gpui::white())
-                .into_any_element()]);
-        });
-
-    div().flex_shrink_0().child(track)
-}
-
-pub fn setting_text(
-    ui: crate::theme::ColorPalette,
-    title: &'static str,
-    description: &'static str,
-) -> impl IntoElement {
-    let query = crate::settings::search::active_query();
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(
-            div()
-                .text_size(crate::ui_primitives::BODY)
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(ui.text_color)
-                .child(highlight_matches(title.to_string(), &query)),
-        )
-        .child(setting_description(
-            ui,
-            highlight_matches(description.to_string(), &query),
-        ))
-}
-
-pub(crate) fn setting_description(
-    ui: crate::theme::ColorPalette,
-    text: gpui::StyledText,
-) -> gpui::Div {
-    div()
-        .text_size(crate::ui_primitives::LABEL_SM)
-        .text_color(ui.text_muted_color)
-        .child(text)
-}
 
 pub(crate) fn input_surface<E: ParentElement + Styled>(
     element: E,
@@ -370,11 +266,6 @@ pub fn secondary_button(
     ui: crate::theme::ColorPalette,
     on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
-    let hover_bg = lerp_color(
-        ui.surface_hover_color,
-        ui.text_color,
-        CONTROL_HOVER_TOWARD_TEXT,
-    );
     let id = id.into();
 
     squircle_skin(
@@ -389,8 +280,9 @@ pub fn secondary_button(
         format!("{id}-squircle"),
         ROW_RADIUS,
         Some(ui.surface_hover_color),
-        Some(hover_bg),
+        None,
     )
+    .child(crate::ui_primitives::button_hover())
     .accessible_control(gpui::accesskit::Role::Button, label)
     .keyboard_stop(ROW_RADIUS)
     .child(label)
@@ -402,7 +294,7 @@ pub fn raised_button(
     label: &'static str,
     fill: Hsla,
     ink: Hsla,
-) -> AnimatedHover {
+) -> Stateful<Div> {
     let id: SharedString = id.into();
     raised_skin(
         div()
@@ -438,54 +330,35 @@ pub(crate) fn raised_skin(
     radius: Pixels,
     fill: Hsla,
     enabled: bool,
-) -> AnimatedHover {
+) -> Stateful<Div> {
     let group: SharedString = group.into();
     let element = element
         .relative()
         .rounded(corner(radius, RAISED_BUTTON_HEIGHT));
     if !enabled {
-        return element
-            .opacity(0.64)
-            .child(raised_layer(
-                radius,
-                fill,
-                lerp_color(fill, gpui::white(), 0.16),
-            ))
-            .animated_hover(|_, _| {});
+        return element.opacity(0.64).child(raised_layer(
+            radius,
+            fill,
+            lerp_color(fill, gpui::white(), 0.16),
+        ));
     }
-    let hovered = lerp_color(fill, card_color(), 0.1);
+    let pressed = lerp_color(fill, card_color(), 0.1);
     let lift = gpui::BoxShadow::new(px(0.), px(1.), fill.opacity(0.24)).blur_radius(px(2.));
-    let progress = std::rc::Rc::new(std::cell::Cell::new(0.));
     element
         .group(group.clone())
         .shadow(vec![lift])
         .active(|style| style.shadow(Vec::new()))
         .cursor(CursorStyle::Arrow)
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .child(squircle_fill_blend(
-                    radius,
-                    lerp_color(fill, gpui::white(), 0.16),
-                    lerp_color(hovered, gpui::white(), 0.16),
-                    progress.clone(),
-                ))
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(1.))
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .child(squircle_fill_blend(radius, fill, hovered, progress.clone())),
-                ),
-        )
+        .child(raised_layer(
+            radius,
+            fill,
+            lerp_color(fill, gpui::white(), 0.16),
+        ))
+        .child(crate::ui_primitives::button_hover_on_fill())
         .child(pressed_layer(
             &group,
-            raised_layer(radius, hovered, lerp_color(hovered, gpui::black(), 0.08)),
+            raised_layer(radius, pressed, lerp_color(pressed, gpui::black(), 0.08)),
         ))
-        .animated_hover(move |_, delta| progress.set(delta))
 }
 
 fn raised_layer(radius: Pixels, fill: Hsla, top_edge: Hsla) -> Div {
@@ -514,8 +387,6 @@ fn pressed_layer(group: &SharedString, layer: impl IntoElement) -> Stateful<Div>
         .child(layer)
 }
 
-pub(crate) const CONTROL_HOVER_TOWARD_TEXT: f32 = 0.06;
-
 pub fn destructive_color() -> Hsla {
     Hsla::from(gpui::rgb(0xff453a))
 }
@@ -529,11 +400,6 @@ pub fn solid_button(
     label: &'static str,
     resting: Hsla,
 ) -> gpui::Stateful<gpui::Div> {
-    let hovered = Hsla {
-        l: (resting.l - 0.05).max(0.0),
-        ..resting
-    };
-
     squircle_skin(
         div()
             .id(id)
@@ -546,8 +412,9 @@ pub fn solid_button(
         format!("{id}-squircle"),
         ROW_RADIUS,
         Some(resting),
-        Some(hovered),
+        None,
     )
+    .child(crate::ui_primitives::button_hover_on_fill())
     .accessible_control(gpui::accesskit::Role::Button, label)
     .opaque_keyboard_stop(ROW_RADIUS)
     .child(label)
@@ -822,6 +689,7 @@ pub fn select_trigger(
         .border(SELECT_TRIGGER_BORDER)
         .border_color(ui.divider_color)
         .bg(fill)
+        .child(crate::ui_primitives::button_hover())
         .shadow(if expanded {
             Vec::new()
         } else {
@@ -948,8 +816,8 @@ pub fn menu_row(
         select_item_shaped(
             id,
             selected,
-            ui,
             with_alpha(ui.text_color, action_menu::HIGHLIGHT_ALPHA),
+            Some(with_alpha(ui.text_color, 0.05)),
             action_menu::ROW_RADIUS,
         )
         .h(action_menu::ROW_HEIGHT)
@@ -1321,36 +1189,23 @@ pub fn select_item(
     selected: bool,
     ui: crate::theme::ColorPalette,
 ) -> Stateful<Div> {
-    select_item_tinted(id, selected, ui, with_alpha(ui.text_color, 0.10))
+    select_item_shaped(
+        id,
+        selected,
+        with_alpha(ui.text_color, 0.10),
+        None,
+        menu_item_radius(),
+    )
+    .child(crate::ui_primitives::button_hover())
 }
 
-pub fn select_item_tinted(
+fn select_item_shaped(
     id: impl Into<ElementId>,
     selected: bool,
-    ui: crate::theme::ColorPalette,
     selected_bg: Hsla,
-) -> Stateful<Div> {
-    select_item_shaped(id, selected, ui, selected_bg, menu_item_radius())
-}
-
-pub fn select_item_shaped(
-    id: impl Into<ElementId>,
-    selected: bool,
-    ui: crate::theme::ColorPalette,
-    selected_bg: Hsla,
+    hover_bg: Option<Hsla>,
     radius: Pixels,
 ) -> Stateful<Div> {
-    let resting_bg = if selected {
-        selected_bg
-    } else {
-        with_alpha(ui.text_color, 0.0)
-    };
-    let hover_bg = if selected {
-        selected_bg
-    } else {
-        with_alpha(ui.text_color, 0.05)
-    };
-
     let id: ElementId = id.into();
     let group = SharedString::from(format!("{id}-squircle"));
     squircle_skin(
@@ -1368,8 +1223,8 @@ pub fn select_item_shaped(
             .font_weight(menu_text_weight()),
         group,
         radius,
-        (resting_bg.a > f32::EPSILON).then_some(resting_bg),
-        (hover_bg.a > f32::EPSILON).then_some(hover_bg),
+        selected.then_some(selected_bg),
+        hover_bg.filter(|_| !selected),
     )
 }
 
@@ -1510,6 +1365,7 @@ pub(crate) fn settings_breadcrumb(
                 .text_size(px(PAGE_TITLE_SIZE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ui.text_muted_color)
+                .child(crate::ui_primitives::button_hover())
                 .hover(|style| style.text_color(ui.text_color))
                 .role(gpui::accesskit::Role::Button)
                 .aria_label(back_label)

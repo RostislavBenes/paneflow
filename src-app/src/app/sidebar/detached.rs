@@ -14,7 +14,7 @@ use crate::ui_primitives::AnimatedHoverExt;
 use crate::ui_primitives::action_menu::{ActionMenu, MenuItem};
 
 const DETACHED_MARK_SIZE: Pixels = px(11.);
-pub(super) const REMOTE_NOT_CONNECTED: &str = "That server is not connected.";
+pub(crate) const REMOTE_NOT_CONNECTED: &str = "That server is not connected.";
 const DETACHED_BADGE_OPACITY: f32 = 0.6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,23 +167,6 @@ impl PaneFlowApp {
                 };
                 DetachedTerminal::of(at, &surface, row, prefer_generated_titles)
             })
-            .collect()
-    }
-
-    pub(super) fn render_remote_detached(
-        &self,
-        host: &str,
-        workspace: u64,
-        ui: crate::theme::ColorPalette,
-        cx: &Context<Self>,
-    ) -> Vec<gpui::Div> {
-        let remote = RemoteWorkspace {
-            host: host.to_owned(),
-            workspace,
-        };
-        self.remote_detached_terminals(&remote, cx)
-            .into_iter()
-            .map(|held| self.render_detached_row(held, ui, cx))
             .collect()
     }
 

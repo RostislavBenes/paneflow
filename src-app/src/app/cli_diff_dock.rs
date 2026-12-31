@@ -18,9 +18,9 @@ fn diff_dock_fit(preferred: f32, available: f32) -> (f32, f32) {
     (preferred.min(max), max)
 }
 
-fn main_panel_floor(dock_beside_grid: bool, panel_inset: f32) -> f32 {
+fn main_panel_floor(dock_beside_grid: bool, panel_inset: f32, gap: f32) -> f32 {
     if dock_beside_grid {
-        DIFF_DOCK_PANEL_FLOOR + panel_inset
+        DIFF_DOCK_PANEL_FLOOR + panel_inset + gap
     } else {
         0.
     }
@@ -35,6 +35,16 @@ enum PaneGridLayout {
     Flex,
     Clipped { visible: f32, full: f32 },
     Hidden,
+}
+
+impl PaneGridLayout {
+    fn dock_gap(self, gap: f32, reveal: Option<f32>) -> f32 {
+        match self {
+            Self::Flex => gap * reveal.unwrap_or(1.),
+            Self::Clipped { visible, full } if full > 0. => gap * (visible / full).clamp(0., 1.),
+            Self::Clipped { .. } | Self::Hidden => 0.,
+        }
+    }
 }
 
 pub(crate) struct DiffDockSlot {
@@ -528,6 +538,9 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn toggle_diff_dock(&mut self, cx: &mut Context<Self>) {
+        if self.says_it_is_local_only(cx) {
+            return;
+        }
         if !self.diff_dock_toggle_available() {
             return;
         }
@@ -596,7 +609,7 @@ impl PaneFlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.diff_dock_visible() {
+        if self.says_it_is_local_only(cx) || !self.diff_dock_visible() {
             return;
         }
         self.toggle_diff_dock_maximize(window, cx);
@@ -729,7 +742,11 @@ impl PaneFlowApp {
         } else {
             crate::app::constants::PANEL_INSET
         };
-        main_panel_floor(self.diff_dock_beside_grid(), panel_inset)
+        main_panel_floor(
+            self.diff_dock_beside_grid(),
+            panel_inset,
+            self.pane_grid_frame.dock_gap_px(),
+        )
     }
 
     pub(crate) fn diff_dock_visible(&self) -> bool {
@@ -809,11 +826,12 @@ impl PaneFlowApp {
         let ui = crate::theme::active_palette();
         let grid = self.rendered_pane_grid_layout(window);
         let fills_panel = grid != PaneGridLayout::Flex;
+        let gap = self.pane_grid_frame.dock_gap_px();
         let (width, max_width) = if fills_panel {
             let width = diff_dock_maximized_width(available_width);
             (width, width)
         } else {
-            diff_dock_fit(self.diff_dock.width, available_width)
+            diff_dock_fit(self.diff_dock.width, available_width - gap)
         };
         let measured_grid_width = self.diff_dock.pane_grid_width.clone();
         let reveal = if fills_panel {
@@ -821,7 +839,7 @@ impl PaneFlowApp {
         } else {
             self.rendered_dock_reveal(window)
         };
-        if flush_shell {
+        if flush_shell && self.tab_placement() != paneflow_config::schema::TabPlacement::Above {
             self.diff_dock.title_bar_zone_left =
                 Some(title_bar_zone_left(grid, available_width, width, reveal));
         }
@@ -829,9 +847,14 @@ impl PaneFlowApp {
             top: true,
             right: true,
             bottom: true,
-            left: grid == PaneGridLayout::Hidden,
+            left: !flush_shell || grid == PaneGridLayout::Hidden,
         });
-        Self::dock_pointer_events(div().size_full().flex().flex_row(), cx)
+        let row = div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .gap(px(grid.dock_gap(gap, reveal)));
+        Self::dock_pointer_events(row, cx)
             .map(|row| match grid {
                 PaneGridLayout::Flex => row.child(
                     div()
@@ -1137,10 +1160,24 @@ mod tests {
     #[test]
     fn a_main_panel_at_the_floor_holds_the_dock_floor_and_the_pane_grid_reserve() {
         let panel_inset = crate::app::constants::PANEL_INSET;
-        let floor = main_panel_floor(true, panel_inset);
-        let (width, _) = diff_dock_fit(540., floor - panel_inset);
+        let gap = crate::layout::CardFrame::rounded(1.).dock_gap_px();
+        let floor = main_panel_floor(true, panel_inset, gap);
+        let (width, _) = diff_dock_fit(540., floor - panel_inset - gap);
         assert_eq!(width, DIFF_DOCK_PANEL_MIN_WIDTH);
-        assert_eq!(main_panel_floor(false, panel_inset), 0.);
+        assert_eq!(main_panel_floor(false, panel_inset, gap), 0.);
+    }
+
+    #[test]
+    fn dock_gap_tracks_reveal_and_disappears_when_maximized() {
+        assert_eq!(PaneGridLayout::Flex.dock_gap(6., Some(0.)), 0.);
+        assert_eq!(PaneGridLayout::Flex.dock_gap(6., Some(0.5)), 3.);
+        assert_eq!(PaneGridLayout::Flex.dock_gap(6., None), 6.);
+        let clipped = PaneGridLayout::Clipped {
+            visible: 150.,
+            full: 600.,
+        };
+        assert_eq!(clipped.dock_gap(6., None), 1.5);
+        assert_eq!(PaneGridLayout::Hidden.dock_gap(6., None), 0.);
     }
 
     #[test]

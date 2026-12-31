@@ -4,7 +4,7 @@ use crate::ui_primitives::AccessibleControlExt as _;
 use crate::ui_primitives::AnimatedHoverExt;
 use crate::ui_primitives::interface_style;
 
-fn tab_title_highlights(
+pub(super) fn tab_title_highlights(
     title: &crate::tab_text::TabText,
     query: &str,
 ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
@@ -61,7 +61,55 @@ pub(super) fn workspace_checkout(
     })
 }
 
+pub(super) struct TabSignals {
+    pub(super) state: crate::pane_state::PaneState,
+    pub(super) working_agents: Vec<Option<crate::agent_launcher::TerminalAgent>>,
+    pub(super) fan_panes: Vec<pane_fan::FanPane>,
+}
+
 impl PaneFlowApp {
+    pub(super) fn tab_signals(&self, tab: &Tab, cx: &gpui::App) -> TabSignals {
+        let panes = tab.collect_panes();
+        let focused_pane = panes
+            .first()
+            .and_then(|pane| self.layout.focused_pane_of_tab_holding(pane));
+        let reports_activity = self.cached_config.notifications.tab_activity_enabled();
+        let mut state = crate::pane_state::PaneState::Idle;
+        let mut working_agents = Vec::new();
+        for pane in &panes {
+            let pane = pane.read(cx);
+            let pane_state = if reports_activity {
+                crate::pane_state::of_pane(pane, cx)
+            } else {
+                crate::pane_state::PaneState::Idle
+            };
+            state = state.max(pane_state);
+            if pane_state == crate::pane_state::PaneState::Working {
+                working_agents.push(pane.active_terminal_opt().and_then(|terminal| {
+                    crate::pane_text::program_of_terminal(&terminal.read(cx).terminal)
+                }));
+            }
+        }
+        let ids: Vec<_> = panes.iter().map(gpui::Entity::entity_id).collect();
+        let fan_panes = tab
+            .panes_by_last_use(focused_pane, &ids)
+            .into_iter()
+            .take(pane_fan::FAN_MAX_TILES)
+            .filter_map(|id| panes.iter().find(|pane| pane.entity_id() == id))
+            .map(|pane| pane_fan::FanPane {
+                key: pane.entity_id().as_u64(),
+                agent: pane.read(cx).active_terminal_opt().and_then(|terminal| {
+                    crate::pane_text::program_of_terminal(&terminal.read(cx).terminal)
+                }),
+            })
+            .collect();
+        TabSignals {
+            state,
+            working_agents,
+            fan_panes,
+        }
+    }
+
     pub(crate) fn tab_text(&self, tab: &Tab, cx: &gpui::App) -> crate::tab_text::TabText {
         crate::tab_text::of(tab, self.layout.focused_pane_of_app_tab(tab.id), cx)
     }
@@ -140,34 +188,12 @@ impl PaneFlowApp {
         let shape = self.sidebar_pick_shape(pick).for_tab();
         let picked = shape.picked;
 
-        let panes = tab.collect_panes();
-        let focused_pane = panes
-            .first()
-            .and_then(|pane| self.layout.focused_pane_of_tab_holding(pane));
         let notifications = self.cached_config.notifications;
-        let mut tab_state = crate::pane_state::PaneState::Idle;
-        for pane in &panes {
-            let pane = pane.read(cx);
-            let state = if notifications.tab_activity_enabled() {
-                crate::pane_state::of_pane(pane, cx)
-            } else {
-                crate::pane_state::PaneState::Idle
-            };
-            tab_state = tab_state.max(state);
-        }
-        let ids: Vec<_> = panes.iter().map(gpui::Entity::entity_id).collect();
-        let fan_panes: Vec<_> = tab
-            .panes_by_last_use(focused_pane, &ids)
-            .into_iter()
-            .take(pane_fan::FAN_MAX_TILES)
-            .filter_map(|id| panes.iter().find(|pane| pane.entity_id() == id))
-            .map(|pane| pane_fan::FanPane {
-                key: pane.entity_id().as_u64(),
-                agent: pane.read(cx).active_terminal_opt().and_then(|terminal| {
-                    crate::pane_text::program_of_terminal(&terminal.read(cx).terminal)
-                }),
-            })
-            .collect();
+        let TabSignals {
+            state: tab_state,
+            working_agents,
+            fan_panes,
+        } = self.tab_signals(tab, cx);
         let light = ui.background.l > 0.5;
         let compact = sidebar_is_compact(self.sidebar_width());
         let tab_logo = (self.cached_config.sidebar_show.agent_icons_enabled()
@@ -178,6 +204,7 @@ impl PaneFlowApp {
                 &fan_panes,
                 pane_fan::FanAlert::of(tab_state),
                 pane_fan::FanStyle {
+                    layout: pane_fan::FanLayout::Column,
                     light,
                     needs_input: crate::app::constants::status_blocked_color(),
                     errored: ui.danger_color,
@@ -298,18 +325,6 @@ impl PaneFlowApp {
             })
             .children(diffstat.map(|chip| div().flex_none().ml_auto().child(chip)));
 
-        let prettified = tab_text.raw != tab_text.shown && !stands_for_workspace;
-        let title_tooltip = (!is_renaming
-            && (compact
-                || prettified
-                || row_name.chars().count() > SIDEBAR_TITLE_TOOLTIP_MIN_CHARS))
-            .then(|| {
-                SharedString::from(if prettified {
-                    tab_text.raw.clone()
-                } else {
-                    row_name.clone()
-                })
-            });
         let row_shell = sidebar_row_shell()
             .when(compact, |shell| shell.px_0())
             .ml(px(row_inset))
@@ -325,8 +340,8 @@ impl PaneFlowApp {
             .aria_selected(is_active_tab && is_active_workspace)
             .aria_description(SIDEBAR_ROW_MENU_HINT)
             .aria_keyshortcuts(SIDEBAR_ROW_MENU_SHORTCUT)
-            .when_some(title_tooltip, |shell, title| {
-                shell.delayed_tooltip(crate::ui_primitives::text_tooltip(title))
+            .when(!is_renaming, |shell| {
+                self.with_tab_card(shell, tab_hover_card::CardKey::Row(tab_key))
             })
             .group(tab_group.clone())
             .on_mouse_down(
@@ -395,6 +410,11 @@ impl PaneFlowApp {
 
         let working = tab_state == crate::pane_state::PaneState::Working;
         let muted_mark = tab.muted && !working;
+        let look = loader::LoaderLook::of(&self.cached_config);
+        let loader_color = look.color(loader::shared_accent(working_agents), text_color);
+        if working {
+            loader::ask_for_clock(look.style);
+        }
         let row = sidebar_row_skin(row_shell, tab_group, shape, resting_bg, None)
             .animated_hover_element(move |row, reveal| {
                 let close_button = interface_style::scoped(row_style, || {
@@ -410,7 +430,7 @@ impl PaneFlowApp {
                 });
                 let trailing = if working || muted_mark {
                     let rest = if working {
-                        lane::render_working_dots(text_color, 1. - reveal)
+                        loader::render_loader(look.style, loader_color.opacity(1. - reveal))
                     } else {
                         svg()
                             .flex_none()
@@ -524,6 +544,22 @@ impl PaneFlowApp {
             return None;
         }
         Some(render_diffstat_counts(&stats, crate::theme::active_palette()).into_any_element())
+    }
+
+    pub(super) fn tab_checkout_details(&self, ws: &Workspace, tab: &Tab) -> Vec<SharedString> {
+        if !tab_has_own_checkout(tab.worktree.as_deref(), &ws.worktree_root)
+            || !self.cached_config.sidebar_show.branch_enabled()
+        {
+            return Vec::new();
+        }
+        let branch = self
+            .tab_row_checkout(ws, tab)
+            .map(|(label, _)| SharedString::from(label))
+            .filter(|label| !label.is_empty());
+        let pull_request = self
+            .tab_pull_request(ws, tab)
+            .map(lane::pull_request_tooltip);
+        branch.into_iter().chain(pull_request).collect()
     }
 
     fn render_tab_branch_label(

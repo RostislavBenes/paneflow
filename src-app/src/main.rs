@@ -22,6 +22,7 @@ mod allocation_probe;
 mod app;
 mod app_icon;
 mod assets;
+mod battery;
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod color_emoji_raster;
@@ -55,6 +56,9 @@ mod layout_ids;
 mod limits;
 mod login_shell_env;
 mod markdown;
+#[cfg(test)]
+#[path = "../../crates/test_support/mounted_folder.rs"]
+mod mounted_folder;
 mod pane;
 mod pane_drag;
 mod pane_group;
@@ -91,6 +95,7 @@ mod test_server;
 #[cfg(test)]
 mod text_wrap_probe;
 pub mod theme;
+mod tray;
 use paneflow_host::tmux_compat;
 mod ui_primitives;
 mod update;
@@ -218,6 +223,8 @@ struct PaneFlowApp {
     space_last_shown: std::collections::HashMap<Option<paneflow_config::schema::SpaceId>, u64>,
     renaming_tab: Option<TabKey>,
     sidebar_tab_drag: app::sidebar::SidebarTabDrag,
+    tab_strip: app::sidebar::tab_strip::TabStrip,
+    tab_hover_card: app::sidebar::tab_hover_card::TabHoverCard,
     sidebar_focus: FocusHandle,
     sidebar_cursor: Option<app::sidebar::keyboard::SidebarCursor>,
     sidebar_cursor_bounds: app::sidebar::keyboard::SidebarCursorBounds,
@@ -242,6 +249,7 @@ struct PaneFlowApp {
     pane_motion: Option<app::pane_motion::PaneMotion>,
     floating_windows: app::floating_panes::FloatingWindows,
     pane_grid_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<Pixels>>>>,
+    pane_grid_frame: layout::CardFrame,
     title_bar_menu_open: Option<Point<Pixels>>,
     git_watcher: Option<file_watch::RecommendedWatcher>,
     git_watch_counts: std::collections::HashMap<std::path::PathBuf, usize>,
@@ -306,9 +314,7 @@ struct PaneFlowApp {
     key_modes: app::key_modes::KeyModes,
     pending_settings: std::collections::HashMap<String, crate::app::settings::PendingSetting>,
     background_style_save_sequence: u64,
-    quit_choice_write: Option<gpui::Task<bool>>,
     worker_boot_watch: Option<gpui::Task<()>>,
-    stopping_everything: Option<terminal::host_link::StoppingEverything>,
     shortcut_conflict: Option<crate::settings::tabs::shortcuts::ShortcutConflict>,
     shortcut_search_input: gpui::Entity<crate::widgets::text_input::TextInput>,
     shortcut_key_search: bool,
@@ -339,6 +345,7 @@ struct PaneFlowApp {
     pub(crate) sidebar_space_menu_open: bool,
     tab_menu_open: Option<TabContextMenu>,
     detached_menu: Option<crate::app::sidebar::detached::DetachedMenu>,
+    remote_rows: crate::app::sidebar::remote_rows::RemoteRows,
     pane_menu_open: Option<PaneContextMenu>,
     terminal_menu_open: Option<TerminalContextMenu>,
     pane_buttons_menu_open: Option<PaneButtonsMenu>,
@@ -382,7 +389,6 @@ struct PaneFlowApp {
     jump_cursor: Option<u64>,
     layout: crate::app::layout_bridge::LayoutBridge,
     owned_sessions: crate::app::hosted_sessions::OwnedSessions,
-    resume_batch: Option<crate::app::hosted_sessions::ResumeBatch>,
     server_restart: Option<crate::app::server_restart::Dialog>,
     server_restart_focus: FocusHandle,
     unsaved_dialog: Option<crate::app::unsaved_dialog::UnsavedDialog>,
@@ -407,6 +413,7 @@ struct PaneFlowApp {
     branch_prompt_focus: FocusHandle,
     recent_workspaces: Vec<app::recents::RecentWorkspace>,
     star_prompt: app::star_prompt::StarPrompt,
+    onboarding: app::onboarding::OnboardingView,
     welcome_focus: FocusHandle,
     clone_repo: Option<app::clone_repo::CloneRepoState>,
     clone_job: Option<app::clone_bubble::CloneJob>,
@@ -425,6 +432,7 @@ struct PaneFlowApp {
     pane_palette: Option<app::pane_palette::PanePaletteState>,
     surface_catalog: Vec<paneflow_api::methods::surface_type::SurfaceType>,
     surface_creator: Option<app::surface_creator::SurfaceCreator>,
+    host_dialogs: app::remote_hosts::HostDialogs,
     pane_palette_focus: FocusHandle,
     pending_palette_focus: bool,
     self_update: SelfUpdateState,

@@ -375,16 +375,14 @@ fn capsule_button(
     destructive: bool,
     ui: crate::theme::ColorPalette,
 ) -> Stateful<gpui::Div> {
-    let (fill, hover, text) = if primary {
+    let (fill, text) = if primary {
         (
             accent(),
-            accent().opacity(0.88),
             crate::theme::active_palette().selection_foreground,
         )
     } else {
         (
             with_alpha(ui.text_color, 0.08),
-            with_alpha(ui.text_color, 0.14),
             if destructive {
                 gpui::rgb(FAILED_RED).into()
             } else {
@@ -400,7 +398,7 @@ fn capsule_button(
         .items_center()
         .rounded_full()
         .bg(fill)
-        .hover(move |style| style.bg(hover))
+        .child(crate::ui_primitives::button_hover_on_fill())
         .cursor_default()
         .text_size(px(12.5))
         .font_weight(gpui::FontWeight::MEDIUM)
@@ -681,7 +679,7 @@ impl PaneFlowApp {
                 .justify_center()
                 .rounded_full()
                 .cursor_default()
-                .hover(|style| style.bg(with_alpha(ui.overlay_tint_color, 0.08)))
+                .child(crate::ui_primitives::button_hover())
                 .role(gpui::accesskit::Role::Button)
                 .aria_label("Cancel clone")
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -765,6 +763,7 @@ impl PaneFlowApp {
             .gap(px(10.))
             .opacity(opacity)
             .cursor_default()
+            .child(crate::ui_primitives::button_hover())
             .role(gpui::accesskit::Role::Button)
             .aria_label("Show clone details")
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -850,9 +849,7 @@ impl PaneFlowApp {
                     .justify_center()
                     .rounded(crate::ui_primitives::icon_button_radius(px(24.)))
                     .cursor_default()
-                    .hover(move |style| {
-                        style.bg(crate::ui_primitives::icon_button_wash(ui.text_color))
-                    })
+                    .child(crate::ui_primitives::button_hover())
                     .role(gpui::accesskit::Role::Button)
                     .aria_label("Minimize")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1228,23 +1225,35 @@ impl PaneFlowApp {
     }
 }
 
+fn delete_whole(folder: &std::path::Path) -> std::io::Result<()> {
+    let folder = std::path::absolute(folder)?;
+    let (Some(parent), Some(name)) = (folder.parent(), folder.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    paneflow_home::held::Folder::delete_whole_at(&parent.canonicalize()?.join(name))
+}
+
+fn is_gone(folder: &std::path::Path) -> bool {
+    folder
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
 pub(crate) fn remove_partial_clone(destination: &std::path::Path) -> Result<(), String> {
     let mut reason = String::new();
     for _ in 0..REMOVE_ATTEMPTS {
-        if !destination.exists() {
+        let deleted = delete_whole(destination);
+        if is_gone(destination) {
             return Ok(());
         }
-        match std::fs::remove_dir_all(destination) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                log::debug!(
-                    "retrying removal of the partial clone at {}: {error}",
-                    destination.display()
-                );
-                reason = error.to_string();
-                std::thread::sleep(Duration::from_millis(REMOVE_RETRY_MS));
-            }
-        }
+        reason = deleted
+            .err()
+            .map_or_else(|| "it is still there".into(), |error| error.to_string());
+        log::debug!(
+            "retrying removal of the partial clone at {}: {reason}",
+            destination.display()
+        );
+        std::thread::sleep(Duration::from_millis(REMOVE_RETRY_MS));
     }
     Err(format!(
         "Paneflow could not delete the incomplete folder {}: {reason}",
@@ -1255,6 +1264,65 @@ pub(crate) fn remove_partial_clone(destination: &std::path::Path) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mounted_folder::{Outside, where_folders_can_be_mounted};
+    use paneflow_home::links::{link_directory, unlink_directory};
+
+    #[test]
+    fn a_partial_clone_goes_whole_even_when_its_name_ends_with_a_dot() {
+        let bench = tempfile::tempdir().unwrap();
+        for name in ["plain", "dotted.", "dotted..git", "spaced "] {
+            let clone = bench.path().join(name);
+            std::fs::create_dir(&clone).unwrap();
+            let mut made = std::fs::read_dir(bench.path()).unwrap();
+            let made = made.next().unwrap().unwrap().path();
+            std::fs::write(made.join("partial"), "").unwrap();
+
+            assert_eq!(remove_partial_clone(&clone), Ok(()), "{name:?}");
+
+            let left = std::fs::read_dir(bench.path()).unwrap().count();
+            assert_eq!(left, 0, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_partial_clone_that_holds_a_mounted_folder_names_it_and_keeps_its_files() {
+        const TEST: &str = "app::clone_bubble::tests::a_partial_clone_that_holds_a_mounted_folder_names_it_and_keeps_its_files";
+        where_folders_can_be_mounted(TEST, || {
+            let bench = tempfile::tempdir().unwrap();
+            let clone = bench.path().join("clone");
+            let mounted = clone.join("mounted");
+            std::fs::create_dir_all(&mounted).unwrap();
+            let mut outside = Outside::in_folder(bench.path());
+            outside.mount(&mounted, 0o755);
+
+            let removed = remove_partial_clone(&clone);
+
+            outside.check_it_is_whole();
+            let refused = removed.unwrap_err();
+            assert!(refused.contains("mounted is a mount point"), "{refused}");
+            outside.unmount();
+            assert_eq!(remove_partial_clone(&clone), Ok(()));
+            assert!(!clone.exists());
+        });
+    }
+
+    #[test]
+    fn a_partial_clone_replaced_by_a_link_is_told_and_its_target_stays() {
+        let bench = tempfile::tempdir().unwrap();
+        let (clone, target) = (bench.path().join("clone"), bench.path().join("target"));
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("kept"), "").unwrap();
+        link_directory(&target, &clone).unwrap();
+
+        let refused = remove_partial_clone(&clone).unwrap_err();
+        assert!(refused.contains("leads to another folder"), "{refused}");
+        assert!(target.join("kept").exists());
+
+        std::fs::remove_dir_all(&target).unwrap();
+        let refused = remove_partial_clone(&clone).unwrap_err();
+        assert!(refused.contains("leads to another folder"), "{refused}");
+        unlink_directory(&clone).unwrap();
+    }
 
     #[test]
     fn the_intro_flies_inside_the_content_and_lands_on_the_resting_pill() {

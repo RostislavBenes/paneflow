@@ -106,6 +106,8 @@ impl PaneFlowApp {
         self.tab_menu_open = None;
         self.sidebar_selection.close_menu();
         self.detached_menu = None;
+        self.remote_rows.menu = None;
+        self.host_dialogs.close_menu();
         self.pane_menu_open = None;
         self.terminal_menu_open = None;
         self.pane_buttons_menu_open = None;
@@ -124,12 +126,16 @@ impl PaneFlowApp {
         self.workspaces.get(self.shown_workspace_idx()?)
     }
 
+    pub(crate) fn local_workspace(&self) -> Option<&Workspace> {
+        self.workspaces.get(self.local_workspace_idx()?)
+    }
+
     pub(crate) fn focused_or_first_pane(
         &self,
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<Entity<PaneGroup>> {
-        let tab = self.active_workspace()?.active_tab();
+        let tab = self.shown_tab()?;
         tab.focused_pane(window, cx).or_else(|| tab.first_pane())
     }
 
@@ -172,6 +178,8 @@ impl PaneFlowApp {
         cx: &mut Context<Self>,
     ) -> bool {
         self.dismiss_transient_surfaces();
+        self.tab_strip.close_sidebar();
+        self.onboarding.release_workspace();
 
         match focus_target {
             WorkspaceFocusTarget::FirstPane => {
@@ -402,10 +410,9 @@ impl PaneFlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ws) = self.active_workspace() else {
+        let Some(tab) = self.shown_tab() else {
             return;
         };
-        let tab = ws.active_tab();
         if !tab.has_panes() {
             return;
         }
@@ -444,11 +451,10 @@ impl PaneFlowApp {
         launch: SurfaceLaunch,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<Entity<TerminalView>, String> {
-        let Some(ws) = self.active_workspace() else {
+    ) -> Result<Option<Entity<TerminalView>>, String> {
+        let Some(tab) = self.shown_tab() else {
             return Err("No active project".to_string());
         };
-        let tab = ws.active_tab();
         if tab.zoom_covers(&target) {
             return Err("Unzoom before splitting panes".to_string());
         }
@@ -481,7 +487,7 @@ impl PaneFlowApp {
     }
 
     pub(super) fn pane_in_use(&self, window: &Window, cx: &App) -> Option<Entity<PaneGroup>> {
-        let tab = self.active_workspace()?.active_tab();
+        let tab = self.shown_tab()?;
         tab.focused_pane(window, cx)
             .or_else(|| tab.floating_zoomed.clone())
             .or_else(|| {
@@ -557,6 +563,9 @@ impl PaneFlowApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.says_it_is_local_only(cx) {
+            return;
+        }
         if let Some(idx) = self.shown_workspace_idx() {
             self.copy_workspace_path(idx, cx);
         }
@@ -568,6 +577,9 @@ impl PaneFlowApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.says_it_is_local_only(cx) {
+            return;
+        }
         if let Some(idx) = self.shown_workspace_idx() {
             self.reveal_workspace_in_file_manager(idx, cx);
         }
@@ -579,6 +591,9 @@ impl PaneFlowApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.says_it_is_local_only(cx) {
+            return;
+        }
         if let Some(idx) = self.shown_workspace_idx() {
             self.open_workspace_in_editor(idx, "zed", "Zed", cx);
         }
@@ -590,6 +605,9 @@ impl PaneFlowApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.says_it_is_local_only(cx) {
+            return;
+        }
         if let Some(idx) = self.shown_workspace_idx() {
             self.open_workspace_in_editor(idx, "cursor", "Cursor", cx);
         }
@@ -601,6 +619,9 @@ impl PaneFlowApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.says_it_is_local_only(cx) {
+            return;
+        }
         if let Some(idx) = self.shown_workspace_idx() {
             self.open_workspace_in_editor(idx, "code", "VS Code", cx);
         }
@@ -612,6 +633,9 @@ impl PaneFlowApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.says_it_is_local_only(cx) {
+            return;
+        }
         if let Some(idx) = self.shown_workspace_idx() {
             self.open_workspace_in_editor(idx, "webstorm", "WebStorm", cx);
         }
@@ -652,7 +676,7 @@ impl PaneFlowApp {
         }
         self.dismiss_transient_surfaces();
         if let Some(window) = window {
-            if self.active_workspace().is_some() {
+            if self.local_workspace().is_some() {
                 self.settle_layout_focus(window, cx);
             } else {
                 self.pending_pane_focus = None;
@@ -758,7 +782,32 @@ impl PaneFlowApp {
         cx.notify();
     }
 
+    pub(crate) fn is_renaming(&self) -> bool {
+        self.renaming_tab.is_some() || self.remote_rows.renaming.is_some()
+    }
+
+    pub(crate) fn settle_the_rename_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rename_focus = self.rename_input.read(cx).focus_handle.clone();
+        let rename_live = self.is_renaming();
+        if rename_live != self.rename_focus_live {
+            self.rename_focus_live = rename_live;
+            if rename_live {
+                window.focus(&rename_focus, cx);
+            } else if rename_focus.is_focused(window) {
+                if self.remote_hosts.active() {
+                    self.remote_hosts.focus_the_page(window, cx);
+                } else if let Some(ws) = self.active_workspace() {
+                    ws.focus_first(window, cx);
+                }
+            }
+        } else if rename_live && !rename_focus.is_focused(window) {
+            self.commit_rename(cx);
+            self.rename_focus_live = false;
+        }
+    }
+
     pub(crate) fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        self.commit_remote_rename(cx);
         let Some(key) = self.renaming_tab.take() else {
             return;
         };
@@ -775,7 +824,7 @@ impl PaneFlowApp {
         cx: &mut Context<Self>,
     ) {
         let order = Self::compute_display_order(&self.workspaces, self.active_space.as_ref());
-        if let Some(next) = next_in_display_order(&order, self.shown_workspace_idx()) {
+        if let Some(next) = next_in_display_order(&order, self.local_workspace_idx()) {
             self.select_workspace(next, window, cx);
         }
     }

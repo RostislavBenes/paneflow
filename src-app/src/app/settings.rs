@@ -40,6 +40,7 @@ impl PaneFlowApp {
         cx: &mut Context<Self>,
     ) {
         self.workspace_menu_open = None;
+        self.tab_strip.close_sidebar();
         self.settings_section = Some(section);
         self.reset_settings_scroll();
         self.terminal_dropdown = None;
@@ -295,7 +296,7 @@ impl PaneFlowApp {
         crate::config_snapshot::publish(&self.cached_config, cx);
         self.refresh_usage_inventory(false, cx);
         if crate::terminal::element::apply_font_config(&self.cached_config) {
-            for ws in &self.workspaces {
+            for ws in self.grids() {
                 ws.propagate_config(&self.cached_config, cx);
             }
         }
@@ -361,12 +362,12 @@ impl PaneFlowApp {
 
     fn apply_setting_effects(&mut self, nested: bool, key: &str, cx: &mut Context<Self>) {
         if !nested && matches!(key, "background_style" | "glass_panes" | "interface_style") {
-            for ws in &self.workspaces {
+            for ws in self.grids() {
                 ws.propagate_config(&self.cached_config, cx);
             }
         }
         if nested && terminal_key_repaints_open_terminals(key) {
-            for ws in &self.workspaces {
+            for ws in self.grids() {
                 ws.propagate_config(&self.cached_config, cx);
             }
         }
@@ -381,6 +382,9 @@ impl PaneFlowApp {
                 self.cached_config.resolved_interface_style(),
                 cx,
             );
+        }
+        if !nested && key == "show_tray_icon" {
+            crate::tray::follow_setting(&self.cached_config);
         }
         if !nested && key == "app_icon" {
             crate::app_icon::apply(self.cached_config.resolved_app_icon(), cx);
@@ -694,10 +698,9 @@ impl PaneFlowApp {
                 super::settings::normalized_shell_setting(
                     self.cached_config.default_shell.as_deref(),
                 ) != super::settings::normalized_shell_setting(config.default_shell.as_deref());
-            let theme_mode = crate::ThemeMode::from_config(
-                config.theme_mode.as_deref(),
-                config.theme.as_deref(),
-            );
+            let knows_a_workspace =
+                !self.workspaces.is_empty() || !self.recent_workspaces.is_empty();
+            let theme_mode = self.onboarding.theme_mode(&config, knows_a_workspace);
             crate::theme::set_active_theme(config.theme.as_deref());
             self.reconcile_telemetry_consent(&config, cx);
             crate::workspace::worktree::set_worktrees_root(config.worktrees.dir_path());
@@ -711,11 +714,12 @@ impl PaneFlowApp {
                 cx,
             );
             crate::app_icon::apply(self.cached_config.resolved_app_icon(), cx);
+            crate::tray::follow_setting(&self.cached_config);
             self.apply_editor_display(cx);
             if default_shell_changed {
                 self.handle_default_shell_changed(cx);
             }
-            for ws in &self.workspaces {
+            for ws in self.grids() {
                 ws.propagate_config(&self.cached_config, cx);
             }
             self.reconcile_spaces_with_config(cx);

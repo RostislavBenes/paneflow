@@ -161,6 +161,7 @@ impl PaneFlowApp {
                     }],
                     alert,
                     pane_fan::FanStyle {
+                        layout: pane_fan::FanLayout::Column,
                         light,
                         needs_input: crate::app::constants::status_blocked_color(),
                         errored: ui.danger_color,
@@ -204,7 +205,9 @@ impl PaneFlowApp {
                     .items_center()
                     .child(title)
                     .when(working, |line| {
-                        line.child(lane::render_working_dots(ink, 1.))
+                        let look = loader::LoaderLook::of(&self.cached_config);
+                        let accent = loader::shared_accent([row.agent]);
+                        line.child(loader::render_loader(look.style, look.color(accent, ink)))
                     }),
             )
             .child(
@@ -241,6 +244,7 @@ impl PaneFlowApp {
             .line_height(px(ACTIVITY_DETAIL_LINE_HEIGHT))
             .id(SharedString::from(format!("activity-row-{surface_id}")))
             .debug_selector(move || format!("activity-row-{surface_id}"));
+        let shell = self.with_tab_card(shell, tab_hover_card::CardKey::Activity(surface_id));
         with_tab_style(self.cached_config.activity_tab_style, || {
             let radius = activity_tab_radius();
             with_tab_contour(|| {

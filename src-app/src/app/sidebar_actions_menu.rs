@@ -47,8 +47,9 @@ impl PaneFlowApp {
             "sidebar-update-check-retry-group",
             control_radius,
             Some(with_alpha(ui.text_color, 0.08)),
-            Some(with_alpha(ui.text_color, 0.12)),
+            None,
         )
+        .child(crate::ui_primitives::button_hover())
         .role(gpui::accesskit::Role::Button)
         .aria_label("Retry update check")
         .child("Retry")
@@ -103,7 +104,7 @@ impl PaneFlowApp {
         cx: &mut Context<Self>,
     ) {
         window.blur(cx);
-        if let Some(ws) = self.active_workspace() {
+        if let Some(ws) = self.shown_workspace() {
             ws.focus_first(window, cx);
         }
     }

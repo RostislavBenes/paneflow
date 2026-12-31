@@ -146,11 +146,11 @@ impl PaneFlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_workspace().is_none() {
+        if self.local_workspace().is_none() {
             return;
         }
         if self.remote_hosts.iter().next().is_none() {
-            self.show_toast("Add a machine in the sidebar first.", cx);
+            self.show_toast("Add a remote host first.", cx);
             return;
         }
         if !self.command_palette_open {
@@ -160,6 +160,17 @@ impl PaneFlowApp {
             self.command_palette_section = None;
             self.command_palette_lua_category = None;
             self.enter_palette_scope(Scope::TerminalHost, cx);
+        }
+    }
+
+    pub(crate) fn open_add_remote_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.command_palette_open {
+            self.open_command_palette(window, cx);
+        }
+        if self.command_palette_open {
+            self.command_palette_section = None;
+            self.command_palette_lua_category = None;
+            self.enter_palette_scope(Scope::AddRemoteHost, cx);
         }
     }
 
@@ -189,8 +200,8 @@ impl PaneFlowApp {
 
     fn capture_palette_context(&self, window: &Window, cx: &App) -> PaletteContext {
         let Some(pane) = self
-            .active_workspace()
-            .and_then(|workspace| workspace.active_tab().focused_pane(window, cx))
+            .shown_tab()
+            .and_then(|tab| tab.focused_pane(window, cx))
         else {
             return PaletteContext::default();
         };
@@ -228,18 +239,19 @@ impl PaneFlowApp {
             Needs::ForkableConversation => self.command_palette_context.conversation_fork,
             Needs::Markdown => self.command_palette_context.markdown,
             Needs::MarkdownSearch => self.command_palette_context.markdown_search,
-            Needs::Workspace => self.active_workspace().is_some(),
+            Needs::Workspace => self.shown_workspace().is_some(),
             Needs::GitRepo => self
                 .active_workspace()
                 .is_some_and(|workspace| workspace.is_git_repo),
             Needs::ManyWorkspaces => self.workspaces.len() > 1,
             Needs::Spaces => !self.cached_config.spaces.is_empty(),
             Needs::ManyTabs => self
-                .active_workspace()
+                .shown_workspace()
                 .is_some_and(|workspace| workspace.tab_count() > 1),
             Needs::TerminalHosts => {
-                self.active_workspace().is_some() && self.remote_hosts.iter().next().is_some()
+                self.local_workspace().is_some() && self.remote_hosts.iter().next().is_some()
             }
+            Needs::RemoteHosts => self.remote_hosts.iter().next().is_some(),
             Needs::SurfaceCatalog => {
                 self.remote_hosts.shown().is_none()
                     && self.active_workspace().is_some()
@@ -693,6 +705,14 @@ impl PaneFlowApp {
         self.enter_palette_scope(Scope::MoveToSpace, cx);
     }
 
+    pub(crate) fn open_workspace_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_command_palette(window, cx);
+        if self.command_palette_open {
+            self.command_palette_section = None;
+            self.enter_palette_scope(Scope::Workspace, cx);
+        }
+    }
+
     fn enter_palette_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.command_palette_section = Some(section);
         self.command_palette_scope = None;
@@ -789,6 +809,8 @@ impl PaneFlowApp {
             Apply::Tab(idx) => {
                 if let Some(workspace) = self.shown_workspace_idx() {
                     self.select_workspace_tab(workspace, idx, window, cx);
+                } else {
+                    self.select_remote_tab_at(idx, cx);
                 }
             }
             Apply::Action(name) => {
@@ -802,8 +824,13 @@ impl PaneFlowApp {
             Apply::CreateSurface(choice) => {
                 self.pick_surface(&choice.variant.variant, None, cx);
             }
+            Apply::AddRemoteHost(typed) => match crate::app::remote_hosts::host_address(&typed) {
+                Ok(address) => self.add_remote_host(address, cx),
+                Err(reason) => self.show_toast(reason, cx),
+            },
+            Apply::RemoveRemoteHost(host) => self.ask_to_remove_host(&host, window, cx),
             Apply::TerminalOn(host) => {
-                if let Some(target) = self.focused_layout_pane() {
+                if let Some(target) = self.focused_local_pane() {
                     if let Err(message) = self.open_terminal_in_pane_on(
                         &host,
                         &target,
@@ -838,6 +865,12 @@ impl PaneFlowApp {
                     && let Some(reason) = &choice.unavailable
                 {
                     self.show_toast(reason.clone(), cx);
+                    return;
+                }
+                if let Apply::AddRemoteHost(typed) = &value.apply
+                    && let Err(reason) = crate::app::remote_hosts::host_address(typed)
+                {
+                    self.show_toast(reason, cx);
                     return;
                 }
                 self.close_command_palette(window, cx);
@@ -1074,6 +1107,7 @@ impl PaneFlowApp {
             Some(Scope::Activity) if Scope::Activity.values(self, cx).is_empty() => {
                 crate::app::activity::NOTHING_NEEDS_YOU
             }
+            Some(Scope::AddRemoteHost) => crate::app::remote_hosts::ENTER_AN_ADDRESS,
             _ => PALETTE_EMPTY,
         }
     }
@@ -1249,11 +1283,13 @@ fn palette_option(
             .overflow_x_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
-            .text_color(muted_color)
-            .child(SharedString::from(shortcut.clone()));
+            .text_color(muted_color);
+        let shortcut = SharedString::from(shortcut.clone());
         element = if let Some((cx, name)) = edit {
             element.child(
                 keys.id(("palette-shortcut", idx))
+                    .child(crate::ui_primitives::button_hover())
+                    .child(shortcut)
                     .role(Role::Button)
                     .aria_label(format!("Edit shortcut for {}", row.label))
                     .on_activate(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1270,7 +1306,7 @@ fn palette_option(
                     })),
             )
         } else {
-            element.child(keys)
+            element.child(keys.child(shortcut))
         };
     }
 

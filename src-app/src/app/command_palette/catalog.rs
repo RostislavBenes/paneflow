@@ -1,5 +1,5 @@
 use gpui::{Context, Window};
-use paneflow_config::schema::BackgroundStyle;
+use paneflow_config::schema::{BackgroundStyle, TabPlacement};
 use serde_json::{Value, json};
 
 use paneflow_config::schema::SpaceId;
@@ -23,6 +23,7 @@ pub(crate) enum Needs {
     Spaces,
     ManyTabs,
     TerminalHosts,
+    RemoteHosts,
     SurfaceCatalog,
 }
 
@@ -33,6 +34,7 @@ pub(crate) enum Scope {
     ThemeMode,
     InterfaceStyle,
     BackgroundStyle,
+    TabPlacement,
     Workspace,
     Space,
     MoveToSpace,
@@ -50,9 +52,10 @@ pub(crate) enum Scope {
     DefaultShell,
     ListedShell,
     DefaultEditor,
-    OnQuit,
     Activity,
     TerminalHost,
+    AddRemoteHost,
+    RemoveRemoteHost,
     SurfaceType,
 }
 
@@ -160,6 +163,8 @@ pub(crate) enum Apply {
     Shell(paneflow_config::schema::Shell),
     Surface(u64),
     TerminalOn(String),
+    AddRemoteHost(String),
+    RemoveRemoteHost(String),
     CreateSurface(Box<crate::app::surface_creator::SurfaceChoice>),
 }
 
@@ -180,6 +185,8 @@ impl Apply {
             | Apply::Shell(_)
             | Apply::Surface(_)
             | Apply::TerminalOn(_)
+            | Apply::AddRemoteHost(_)
+            | Apply::RemoveRemoteHost(_)
             | Apply::CreateSurface(_) => false,
         }
     }
@@ -199,6 +206,7 @@ impl Scope {
             Scope::ThemeMode => "Theme mode",
             Scope::InterfaceStyle => "Interface style",
             Scope::BackgroundStyle => "Background style",
+            Scope::TabPlacement => "Tab placement",
             Scope::Workspace => "Workspace",
             Scope::Space => "Space",
             Scope::MoveToSpace => "Destination space",
@@ -215,14 +223,18 @@ impl Scope {
             Scope::MinimumContrast => "Minimum contrast",
             Scope::DefaultShell | Scope::ListedShell => "Shell",
             Scope::DefaultEditor => "Editor",
-            Scope::OnQuit => "On quit",
             Scope::Activity => "Activity",
             Scope::TerminalHost => "Machine",
+            Scope::AddRemoteHost => "Remote host",
+            Scope::RemoveRemoteHost => "Remote host to remove",
             Scope::SurfaceType => "Pane type",
         }
     }
 
     pub(crate) fn placeholder(self) -> String {
+        if self == Scope::AddRemoteHost {
+            return "Host name or URL".into();
+        }
         format!("Select {}…", self.title().to_lowercase())
     }
 
@@ -252,11 +264,30 @@ impl Scope {
                     apply: Apply::TerminalOn(host.host.id.clone()),
                 })
                 .collect(),
+            Scope::AddRemoteHost => Some(app.palette_query(cx).trim().to_owned())
+                .filter(|typed| !typed.is_empty())
+                .map(|typed| ScopeValue {
+                    label: typed.clone(),
+                    current: false,
+                    apply: Apply::AddRemoteHost(typed),
+                })
+                .into_iter()
+                .collect(),
+            Scope::RemoveRemoteHost => app
+                .remote_hosts
+                .iter()
+                .map(|item| ScopeValue {
+                    label: item.host.label.clone(),
+                    current: false,
+                    apply: Apply::RemoveRemoteHost(item.host.id.clone()),
+                })
+                .collect(),
             Scope::LightTheme => theme_values(app, PaletteAppearance::Light),
             Scope::DarkTheme => theme_values(app, PaletteAppearance::Dark),
             Scope::ThemeMode => mode_values(app),
             Scope::InterfaceStyle => interface_style_values(app),
             Scope::BackgroundStyle => background_style_values(app),
+            Scope::TabPlacement => tab_placement_values(app),
             Scope::Workspace => workspace_values(app),
             Scope::Space => space_values(app),
             Scope::MoveToSpace => move_to_space_values(app),
@@ -287,7 +318,6 @@ impl Scope {
             Scope::DefaultShell => shell_values(app),
             Scope::ListedShell => listed_shell_values(app),
             Scope::DefaultEditor => editor_values(app),
-            Scope::OnQuit => on_quit_values(app),
             Scope::Activity => activity_values(app, cx),
         }
     }
@@ -346,6 +376,22 @@ fn background_style_values(app: &PaneFlowApp) -> Vec<ScopeValue> {
             label: style.label().to_string(),
             current: current == style,
             apply: Apply::BackgroundStyle(style),
+        })
+        .collect()
+}
+
+fn tab_placement_values(app: &PaneFlowApp) -> Vec<ScopeValue> {
+    let current = app.cached_config.resolved_tab_placement();
+    TabPlacement::ALL
+        .iter()
+        .map(|&placement| ScopeValue {
+            label: placement.label().to_string(),
+            current: current == placement,
+            apply: Apply::Setting {
+                key: "tab_placement",
+                nested: false,
+                value: json!(placement.wire_str()),
+            },
         })
         .collect()
 }
@@ -437,7 +483,7 @@ fn move_to_space_values(app: &PaneFlowApp) -> Vec<ScopeValue> {
 }
 
 fn tab_values(app: &PaneFlowApp, cx: &gpui::App) -> Vec<ScopeValue> {
-    let Some(workspace) = app.active_workspace() else {
+    let Some(workspace) = app.shown_workspace() else {
         return Vec::new();
     };
     let active = workspace.active_tab_idx();
@@ -717,27 +763,6 @@ fn editor_values(app: &PaneFlowApp) -> Vec<ScopeValue> {
         .collect()
 }
 
-fn on_quit_values(app: &PaneFlowApp) -> Vec<ScopeValue> {
-    use paneflow_config::schema::OnQuit;
-    let current = app.cached_config.resolved_on_quit();
-    [
-        (OnQuit::Ask, "Ask every time"),
-        (OnQuit::Keep, "Keep sessions running"),
-        (OnQuit::Stop, "Stop everything"),
-    ]
-    .into_iter()
-    .map(|(choice, label)| ScopeValue {
-        label: label.to_string(),
-        current: choice == current,
-        apply: Apply::Setting {
-            key: "on_quit",
-            nested: false,
-            value: json!(choice.wire_str()),
-        },
-    })
-    .collect()
-}
-
 fn terminal_bool(
     app: &PaneFlowApp,
     read: fn(&paneflow_config::schema::TerminalConfig) -> bool,
@@ -795,6 +820,22 @@ pub(crate) const COMMANDS: &[Command] = &[
         needs: Needs::TerminalHosts,
         section: Section::Panes,
         kind: Kind::Scope(Scope::TerminalHost),
+    },
+    Command {
+        label: "Add remote host…",
+        icon: Some("icons/menu/server.svg"),
+        keywords: "machine server ssh connect device",
+        needs: Needs::Always,
+        section: Section::Workspaces,
+        kind: Kind::Scope(Scope::AddRemoteHost),
+    },
+    Command {
+        label: "Remove remote host…",
+        icon: Some("icons/menu/server.svg"),
+        keywords: "machine server ssh forget delete device",
+        needs: Needs::RemoteHosts,
+        section: Section::Workspaces,
+        kind: Kind::Scope(Scope::RemoveRemoteHost),
     },
     Command {
         label: "Split vertical",
@@ -1421,6 +1462,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         kind: Kind::Scope(Scope::BackgroundStyle),
     },
     Command {
+        label: "Tab placement",
+        icon: Some("icons/palette/layers-01.svg"),
+        keywords: "appearance tabs bar sidebar above below left right top bottom horizontal vertical",
+        needs: Needs::Always,
+        section: Section::Appearance,
+        kind: Kind::Scope(Scope::TabPlacement),
+    },
+    Command {
         label: "Terminal font",
         icon: Some("icons/palette/text-square.svg"),
         keywords: "typeface family appearance",
@@ -1659,12 +1708,15 @@ pub(crate) const COMMANDS: &[Command] = &[
         kind: Kind::Scope(Scope::DefaultShell),
     },
     Command {
-        label: "When quitting with sessions running",
+        label: "Keep agents and terminals running after closing the window",
         icon: Some("icons/palette/logout-square-01.svg"),
-        keywords: "exit ask keep stop",
+        keywords: "exit close sessions server background stop",
         needs: Needs::Always,
         section: Section::Paneflow,
-        kind: Kind::Scope(Scope::OnQuit),
+        kind: Kind::Toggle {
+            read: PaneFlowApp::keeps_programs_on_quit,
+            write: PaneFlowApp::set_keeps_programs_on_quit,
+        },
     },
     Command {
         label: "Show system notifications",
@@ -1782,6 +1834,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         kind: Kind::Run(|app, _window, cx| {
             app.open_help_url(crate::app::title_bar_menus::TROUBLESHOOTING_URL, cx)
         }),
+    },
+    Command {
+        label: "Open onboarding…",
+        icon: Some("icons/palette/sparkles.svg"),
+        keywords: "setup get started tour walkthrough welcome",
+        needs: Needs::Always,
+        section: Section::Paneflow,
+        kind: Kind::Run(|app, window, cx| app.open_onboarding(window, cx)),
     },
     Command {
         label: "System info…",
@@ -1948,6 +2008,7 @@ mod tests {
             Scope::ThemeMode,
             Scope::InterfaceStyle,
             Scope::BackgroundStyle,
+            Scope::TabPlacement,
             Scope::Workspace,
             Scope::Space,
             Scope::MoveToSpace,
@@ -1964,7 +2025,6 @@ mod tests {
             Scope::MinimumContrast,
             Scope::DefaultShell,
             Scope::DefaultEditor,
-            Scope::OnQuit,
             Scope::Activity,
         ];
         for scope in scopes {

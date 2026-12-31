@@ -20,7 +20,7 @@ pub(crate) const ROUNDED_PANE_HEADER_HEIGHT: f32 = 28.;
 pub(crate) const CHROME_ICON_SIZE: f32 = 12.;
 pub(crate) const SIDEBAR_HEADER_ICON_SIZE: f32 = 40. / 3.;
 pub(crate) const SIDEBAR_HEADER_ICON_OPACITY: f32 = 0.66;
-pub(crate) const FRAMED_PANE_HEADER_HEIGHT: f32 = 32.;
+pub(crate) const FRAMED_PANE_HEADER_HEIGHT: f32 = 40.;
 pub(crate) const ROUNDED_PANE_TOP: f32 = PANEL_INSET + PANE_OUTER_GUTTER;
 pub(crate) const WINDOW_CONTROLS_CARD_RADIUS: Pixels = px(6.);
 pub(crate) const WINDOW_CONTROLS_CARD_BORDER: Pixels = px(1.);
@@ -196,6 +196,16 @@ pub(crate) fn status_working_color() -> Hsla {
 
 pub(crate) fn status_done_color() -> Hsla {
     STATUS_DONE_RGBA.into()
+}
+
+pub(crate) fn host_warning_color() -> Hsla {
+    gpui::Rgba {
+        r: 0.95,
+        g: 0.55,
+        b: 0.16,
+        a: 1.0,
+    }
+    .into()
 }
 
 pub(crate) fn status_blocked_color() -> Hsla {

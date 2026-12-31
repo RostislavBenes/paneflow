@@ -320,10 +320,9 @@ impl PaneFlowApp {
         .detach();
 
         crate::workspace::worktree::set_worktrees_root(cached_config.worktrees.dir_path());
-        let theme_mode = crate::ThemeMode::from_config(
-            cached_config.theme_mode.as_deref(),
-            cached_config.theme.as_deref(),
-        );
+        let recent_workspaces = crate::app::recents::load();
+        let onboarding = crate::app::onboarding::OnboardingView::load();
+        let theme_mode = onboarding.theme_mode(&cached_config, !recent_workspaces.is_empty());
 
         crate::startup_trace::mark("app_fields_prepared");
         if startup.runs_desktop_services() {
@@ -331,7 +330,7 @@ impl PaneFlowApp {
                 smol::unblock(crate::fonts::load_catalog).await;
                 let _ = this.update(cx, |this, cx| {
                     if crate::terminal::element::apply_font_config(&this.cached_config) {
-                        for ws in &this.workspaces {
+                        for ws in this.grids() {
                             ws.propagate_config(&this.cached_config, cx);
                         }
                     }
@@ -347,6 +346,8 @@ impl PaneFlowApp {
             space_last_shown: Default::default(),
             renaming_tab: None,
             sidebar_tab_drag: Default::default(),
+            tab_strip: Default::default(),
+            tab_hover_card: crate::app::sidebar::tab_hover_card::TabHoverCard::new(cx),
             sidebar_focus: cx.focus_handle(),
             sidebar_cursor: None,
             sidebar_cursor_bounds: Default::default(),
@@ -375,6 +376,7 @@ impl PaneFlowApp {
             pane_motion: None,
             floating_windows: Default::default(),
             pane_grid_bounds: std::rc::Rc::default(),
+            pane_grid_frame: crate::layout::CardFrame::Flush(crate::layout::grid_edges(true)),
             title_bar_menu_open: None,
             git_watcher,
             git_watch_counts,
@@ -433,9 +435,7 @@ impl PaneFlowApp {
             key_modes: Default::default(),
             pending_settings: std::collections::HashMap::new(),
             background_style_save_sequence: 0,
-            quit_choice_write: None,
             worker_boot_watch: None,
-            stopping_everything: None,
             shortcut_conflict: None,
             shortcut_search_input,
             shortcut_key_search: false,
@@ -466,6 +466,7 @@ impl PaneFlowApp {
             sidebar_space_menu_open: false,
             tab_menu_open: None,
             detached_menu: None,
+            remote_rows: Default::default(),
             pane_menu_open: None,
             terminal_menu_open: None,
             pane_buttons_menu_open: None,
@@ -510,7 +511,6 @@ impl PaneFlowApp {
             jump_cursor: None,
             layout: crate::app::layout_bridge::LayoutBridge::default(),
             owned_sessions: Default::default(),
-            resume_batch: None,
             server_restart: None,
             server_restart_focus: cx.focus_handle(),
             unsaved_dialog: None,
@@ -533,8 +533,9 @@ impl PaneFlowApp {
             fleet_search_pending_focus: false,
             branch_prompt: None,
             branch_prompt_focus: cx.focus_handle(),
-            recent_workspaces: crate::app::recents::load(),
+            recent_workspaces,
             star_prompt: crate::app::star_prompt::load(),
+            onboarding,
             welcome_focus: cx.focus_handle(),
             clone_repo: None,
             clone_job: None,
@@ -553,6 +554,7 @@ impl PaneFlowApp {
             pane_palette: None,
             surface_catalog: Vec::new(),
             surface_creator: None,
+            host_dialogs: crate::app::remote_hosts::HostDialogs::new(cx.focus_handle()),
             pane_palette_focus: cx.focus_handle(),
             pending_palette_focus: false,
             self_update: crate::SelfUpdateState {
@@ -648,10 +650,13 @@ impl PaneFlowApp {
             app.start_lua_config_stream();
             app.start_prompt_stream();
             app.start_layout_client(true, cx);
+            app.look_for_a_battery(cx);
             app.refresh_usage_inventory(false, cx);
             app.start_usage_auto_refresh(cx);
 
             app.emit_app_started(is_first_run_for_telemetry);
+            Self::obey_the_tray(cx);
+            crate::tray::start_following(&app.cached_config);
         }
         #[cfg(test)]
         if startup == Startup::ConformanceWithServer {

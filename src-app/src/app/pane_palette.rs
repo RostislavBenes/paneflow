@@ -161,6 +161,13 @@ impl Preset {
         matches!(&self.source, PresetSource::Agent(launch) if launch.tmux_compat())
     }
 
+    pub(crate) fn plain_shell() -> Self {
+        Self {
+            label: SHELL_PRESET_LABEL.to_string(),
+            source: PresetSource::Shell,
+        }
+    }
+
     pub(crate) fn ensure_launchable(&self) -> Result<(), String> {
         match &self.source {
             PresetSource::Agent(launch) if !launch.is_installed() => Err(format!(
@@ -223,10 +230,7 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn pane_palette_presets(&self, ws_idx: usize) -> Vec<Preset> {
-        let mut presets = vec![Preset {
-            label: SHELL_PRESET_LABEL.to_string(),
-            source: PresetSource::Shell,
-        }];
+        let mut presets = vec![Preset::plain_shell()];
         presets.extend(
             AgentLaunch::visible(&self.cached_config)
                 .into_iter()
@@ -349,6 +353,12 @@ impl PaneFlowApp {
         direction: SplitDirection,
         cx: &mut Context<Self>,
     ) {
+        if self.runs_on_the_shown_host(&target) {
+            target.update(cx, |_, cx| {
+                cx.emit(crate::pane_group::PaneEvent::Split(direction));
+            });
+            return;
+        }
         let ws_id = target.read(cx).workspace_id;
         self.commit_rename(cx);
         self.dismiss_transient_surfaces();
@@ -383,7 +393,7 @@ impl PaneFlowApp {
         };
         let ws_id = palette.ws_id;
         let visible = target.upgrade().is_some_and(|target| {
-            self.active_workspace()
+            self.shown_workspace()
                 .is_some_and(|ws| ws.id == ws_id && ws.active_tab().shows_pane(&target))
         });
         if !visible {
@@ -398,7 +408,7 @@ impl PaneFlowApp {
             return None;
         };
         let target = target.upgrade()?;
-        (self.active_workspace()?.id == palette.ws_id).then_some((target, *direction))
+        (self.shown_workspace()?.id == palette.ws_id).then_some((target, *direction))
     }
 
     fn discard_pane_palette(&mut self, cx: &mut Context<Self>) {
@@ -840,9 +850,7 @@ impl PaneFlowApp {
                     .items_center()
                     .justify_center()
                     .cursor(CursorStyle::Arrow)
-                    .hover(move |style| {
-                        style.bg(crate::ui_primitives::icon_button_wash(ui.text_color))
-                    })
+                    .child(crate::ui_primitives::button_hover())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_activate(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.pane_palette_close_new_branch(window, cx);
@@ -889,14 +897,11 @@ impl PaneFlowApp {
             .overflow_hidden()
             .track_focus(&self.pane_palette_focus)
             .on_key_down(cx.listener(Self::handle_pane_palette_key_down))
-            .map(|card| match frame {
-                crate::layout::CardFrame::Floating => card.child(squircle_fill(
+            .map(|card| match frame.panel_edges() {
+                Some(edges) => card.child(crate::layout::flush_fill(edges, ui.background)),
+                None => card.child(squircle_fill(
                     crate::app::constants::PANE_RADIUS,
-                    crate::theme::active_palette().background,
-                )),
-                crate::layout::CardFrame::Flush(edges) => card.child(crate::layout::flush_fill(
-                    edges,
-                    crate::theme::active_palette().background,
+                    ui.background,
                 )),
             })
             .child(
@@ -909,13 +914,9 @@ impl PaneFlowApp {
                     .justify_center()
                     .child(column),
             )
-            .when_some(
-                match frame {
-                    crate::layout::CardFrame::Floating => None,
-                    crate::layout::CardFrame::Flush(edges) => Some(edges),
-                },
-                |card, edges| card.child(crate::layout::flush_border(edges, ui.divider_color)),
-            )
+            .when_some(frame.panel_edges(), |card, edges| {
+                card.child(crate::layout::flush_border(edges, ui.divider_color))
+            })
             .into_any_element()
     }
 
@@ -1142,7 +1143,7 @@ impl PaneFlowApp {
             .when(base_open, |row| {
                 row.bg(with_alpha(ui.overlay_tint_color, 0.05))
             })
-            .hover(|style| style.bg(with_alpha(ui.overlay_tint_color, 0.05)))
+            .child(crate::ui_primitives::button_hover())
             .child(
                 div()
                     .flex_none()
@@ -1473,8 +1474,9 @@ fn palette_branch_trigger(
         "palette-branch-group",
         crate::settings::components::menu_item_radius(),
         open.then_some(fill),
-        Some(fill),
+        None,
     )
+    .child(crate::ui_primitives::button_hover())
     .role(Role::Button)
     .aria_label(SharedString::from(branch_trigger_label(&current)))
     .aria_expanded(open)
@@ -1520,7 +1522,7 @@ fn palette_worktree_switch(worktree: bool, ui: crate::theme::ColorPalette) -> St
         .items_center()
         .gap(px(6.))
         .rounded(px(6.))
-        .hover(|style| style.bg(with_alpha(ui.overlay_tint_color, 0.05)))
+        .child(crate::ui_primitives::button_hover())
         .cursor(CursorStyle::Arrow)
         .child(
             div()

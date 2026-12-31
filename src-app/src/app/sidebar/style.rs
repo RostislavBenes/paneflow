@@ -25,7 +25,6 @@ pub(super) const SIDEBAR_HEADING_GAP: f32 = 2.0;
 pub(super) const SIDEBAR_HEADING_BUTTON_OPACITY: f32 = 0.7;
 pub(super) const SIDEBAR_HEADING_BUTTON_SIZE: f32 = 22.0;
 const SIDEBAR_HEADING_BUTTON_RADIUS: f32 = 4.0;
-const SIDEBAR_HEADING_BUTTON_HOVER_TINT: f32 = 0.1;
 const SIDEBAR_HEADING_BUTTON_PRESS_TINT: f32 = 0.2;
 pub(super) const SIDEBAR_BRANCH_GAP: f32 = 6.0;
 const TITLE_LINE_SNAP_SLACK: f32 = 1.0;
@@ -90,7 +89,7 @@ pub(super) fn sidebar_row_fills(active: bool) -> (Option<gpui::Hsla>, Option<gpu
     }
 }
 
-fn relative_luminance(color: gpui::Hsla) -> f32 {
+pub(crate) fn relative_luminance(color: gpui::Hsla) -> f32 {
     let rgb = color.to_rgb();
     0.2126 * rgb.r.clamp(0., 1.).powf(2.2)
         + 0.7152 * rgb.g.clamp(0., 1.).powf(2.2)
@@ -145,6 +144,12 @@ pub(in crate::app) fn sidebar_tab_surface(
     glass: bool,
 ) -> AnyElement {
     sidebar_focus_surface(ui, sidebar_tab_radius(), sidebar_selected_fill(ui), glass)
+}
+
+pub(super) fn sidebar_tab_fill(fill: gpui::Hsla) -> AnyElement {
+    let radius = sidebar_tab_radius();
+    with_tab_contour(|| crate::ui_primitives::squircle::squircle_fill(radius, fill))
+        .into_any_element()
 }
 
 pub(super) fn sidebar_focus_surface(
@@ -442,7 +447,7 @@ pub(super) fn sidebar_compact_tile(
     let id: SharedString = id.into();
     let group = SharedString::from(format!("{id}-group"));
     let selector = id.to_string();
-    let (resting, hovered) = sidebar_row_fills(selected);
+    let (resting, _) = sidebar_row_fills(selected);
     let tile = div()
         .id(id)
         .debug_selector(|| selector)
@@ -452,7 +457,8 @@ pub(super) fn sidebar_compact_tile(
         .flex()
         .items_center()
         .justify_center();
-    with_sidebar_row_shape(|| squircle_skin(tile, group, radius, resting, hovered))
+    with_sidebar_row_shape(|| squircle_skin(tile, group, radius, resting, None))
+        .child(crate::ui_primitives::button_hover())
         .role(Role::Button)
         .aria_label(label.clone())
         .delayed_tooltip(crate::ui_primitives::text_tooltip(label))
@@ -540,11 +546,7 @@ pub(super) fn sidebar_heading_button(
         .items_center()
         .justify_center()
         .opacity(opacity)
-        .hover(move |style| {
-            style.bg(ui
-                .overlay_tint_color
-                .opacity(SIDEBAR_HEADING_BUTTON_HOVER_TINT))
-        })
+        .child(crate::ui_primitives::button_hover())
         .active(move |style| {
             style.bg(ui
                 .overlay_tint_color
@@ -622,9 +624,34 @@ pub(super) fn sidebar_header_button(
             px(SIDEBAR_HEADER_BUTTON_WIDTH),
             px(SIDEBAR_HEADER_BUTTON_HEIGHT),
         ),
-        crate::app::constants::icon_button_background(),
         lit,
     )
+}
+
+pub(super) fn sidebar_palette_button(
+    id: &'static str,
+    group: &'static str,
+    glyph: &'static str,
+    palette_open: bool,
+    ui: crate::theme::ColorPalette,
+) -> gpui::Stateful<gpui::Div> {
+    let ink = sidebar_header_soft_ink(ui);
+    if palette_open {
+        return crate::ui_primitives::still_icon_button_frame(
+            div().id(id).debug_selector(move || id.into()),
+            gpui::size(
+                px(SIDEBAR_HEADER_BUTTON_WIDTH),
+                px(SIDEBAR_HEADER_BUTTON_HEIGHT),
+            ),
+        )
+        .child(sidebar_header_glyph(glyph, group, ink, ink));
+    }
+    sidebar_header_button(id, group, false).child(sidebar_header_glyph(
+        glyph,
+        group,
+        ink,
+        ui.text_color,
+    ))
 }
 
 pub(super) fn sidebar_header_soft_ink(ui: crate::theme::ColorPalette) -> gpui::Hsla {
@@ -672,20 +699,7 @@ pub(super) fn sidebar_hover_revealed_glyph_button(
     ui: crate::theme::ColorPalette,
     on_press: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Div {
-    let group = SharedString::from(format!("{id}-hover"));
     let full_width = SIDEBAR_LANE_GLYPH_SIZE + trailing_space;
-    let selector = id.to_string();
-    let hover_fill = div()
-        .absolute()
-        .inset_0()
-        .invisible()
-        .group_hover(group.clone(), |style| style.visible())
-        .child(with_sidebar_row_shape(|| {
-            crate::ui_primitives::squircle::squircle_fill(
-                sidebar_glyph_hover_radius(),
-                crate::app::constants::sidebar_tab_active_background(),
-            )
-        }));
     div()
         .flex_none()
         .w(px(full_width * reveal))
@@ -699,38 +713,46 @@ pub(super) fn sidebar_hover_revealed_glyph_button(
                 .h(px(SIDEBAR_ROW_LINE_HEIGHT))
                 .opacity(reveal)
                 .child(
-                    div()
-                        .id(id)
-                        .debug_selector(|| selector)
-                        .group(group.clone())
+                    sidebar_glyph_button(id, icon, label, ui, on_press)
                         .absolute()
                         .left(px(-SIDEBAR_GLYPH_HOVER_SIDE_INSET))
-                        .top(px((SIDEBAR_ROW_LINE_HEIGHT - SIDEBAR_GLYPH_HOVER_SIZE) / 2.))
-                        .size(px(SIDEBAR_GLYPH_HOVER_SIZE))
-                        .flex()
-                        .items_start()
-                        .justify_center()
-                        .role(Role::Button)
-                        .aria_label(label.clone())
-                        .delayed_tooltip(crate::ui_primitives::text_tooltip(label))
-                        .on_activate(on_press)
-                        .child(hover_fill)
-                        .child(
-                            svg()
-                                .size(px(SIDEBAR_LANE_GLYPH_SIZE))
-                                .mt(px(sidebar_lane_glyph_top()
-                                    - (SIDEBAR_ROW_LINE_HEIGHT - SIDEBAR_GLYPH_HOVER_SIZE) / 2.))
-                                .flex_none()
-                                .path(icon)
-                                .text_color(ui.text_muted_color)
-                                .group_hover(group, move |style| style.text_color(ui.text_color)),
-                        ),
+                        .top(px((SIDEBAR_ROW_LINE_HEIGHT - SIDEBAR_GLYPH_HOVER_SIZE) / 2.)),
                 ),
         )
 }
 
-pub(super) fn sidebar_glyph_hover_radius() -> gpui::Pixels {
-    (sidebar_row_radius() - px(SIDEBAR_GLYPH_HOVER_ROW_INSET)).max(px(0.))
+pub(super) fn sidebar_glyph_button(
+    id: SharedString,
+    icon: &'static str,
+    label: SharedString,
+    ui: crate::theme::ColorPalette,
+    on_press: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let group = SharedString::from(format!("{id}-hover"));
+    let selector = id.to_string();
+    div()
+        .id(id)
+        .debug_selector(|| selector)
+        .group(group.clone())
+        .size(px(SIDEBAR_GLYPH_HOVER_SIZE))
+        .flex()
+        .items_start()
+        .justify_center()
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .delayed_tooltip(crate::ui_primitives::text_tooltip(label))
+        .on_activate(on_press)
+        .child(crate::ui_primitives::button_hover())
+        .child(
+            svg()
+                .size(px(SIDEBAR_LANE_GLYPH_SIZE))
+                .mt(px(sidebar_lane_glyph_top()
+                    - (SIDEBAR_ROW_LINE_HEIGHT - SIDEBAR_GLYPH_HOVER_SIZE) / 2.))
+                .flex_none()
+                .path(icon)
+                .text_color(ui.text_muted_color)
+                .group_hover(group, move |style| style.text_color(ui.text_color)),
+        )
 }
 
 pub(super) fn tabular_numerals() -> gpui::FontFeatures {
@@ -1230,10 +1252,10 @@ mod tests {
     #[test]
     fn the_header_fits_whole_slots_after_the_brand_and_a_narrow_sidebar_shows_none() {
         use crate::app::sidebar::sidebar_title_action_slots as slots;
-        assert_eq!(slots(240., 0.), 6);
-        assert_eq!(slots(240., 100.), 5);
-        assert_eq!(slots(120., 0.), 1);
-        assert_eq!(slots(119.9, 0.), 0);
+        assert_eq!(slots(240., 0., 0.), 6);
+        assert_eq!(slots(240., 100., 0.), 5);
+        assert_eq!(slots(120., 0., 0.), 1);
+        assert_eq!(slots(119.9, 0., 0.), 0);
         assert!(sidebar_is_compact(119.9) && !sidebar_is_compact(120.));
     }
 
@@ -1330,28 +1352,33 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_glyph_hover_pill_is_round_in_rounded_and_nests_in_the_classic_row() {
-        use crate::ui_primitives::interface_style::{Shape, circular, corner, scoped};
-        let side = px(SIDEBAR_GLYPH_HOVER_SIZE);
-        let rounded =
-            with_sidebar_row_shape(|| (circular(), corner(sidebar_glyph_hover_radius(), side)));
-        assert_eq!(rounded, (true, side / 2.));
-        let classic = scoped(Shape::Classic, || {
-            with_sidebar_row_shape(|| corner(sidebar_glyph_hover_radius(), side))
-        });
-        assert_eq!(
-            classic + px(SIDEBAR_GLYPH_HOVER_ROW_INSET),
-            sidebar_classic_row_radius(),
-            "the Classic pill is concentric with its row"
-        );
-    }
-
-    fn sidebar_classic_row_radius() -> gpui::Pixels {
-        crate::ui_primitives::interface_style::scoped(
-            crate::ui_primitives::interface_style::Shape::Classic,
-            sidebar_row_radius,
-        )
+    #[gpui::test]
+    fn revealed_glyph_uses_the_new_session_hover_in_both_styles(cx: &mut TestAppContext) {
+        use crate::ui_primitives::squircle::take_continuous_fills;
+        use paneflow_config::schema::InterfaceStyle::{Classic, Rounded};
+        let (_, cx) = cx.add_window_view(|_, _| RevealedGlyphRowHarness { pressed: 0 });
+        for style in [Classic, Rounded] {
+            cx.update(|window, cx| {
+                crate::ui_primitives::set_reduce_motion(true, cx);
+                crate::ui_primitives::interface_style::set_interface_style(style, cx);
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            let button = cx.debug_bounds("revealed-new-tab").unwrap();
+            cx.simulate_mouse_move(button.center(), None, gpui::Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                take_continuous_fills();
+                window.draw(cx).clear(cx);
+            });
+            assert!(
+                take_continuous_fills().iter().any(|(bounds, corners, _)| {
+                    *bounds == button && *corners == gpui::Corners::all(px(8.))
+                }),
+                "{style:?}"
+            );
+        }
     }
 
     #[gpui::test]

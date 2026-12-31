@@ -321,7 +321,7 @@ impl PaneFlowApp {
 
     fn create_workspace_template(&mut self, preset: TemplatePreset, cx: &mut Context<Self>) {
         let cwd = self
-            .active_workspace()
+            .local_workspace()
             .map(|ws| ws.cwd.clone())
             .or_else(|| {
                 std::env::current_dir()
@@ -618,7 +618,7 @@ fn template_chip(preset: TemplatePreset, mark: AnyElement, ink: Ink) -> gpui::St
         .rounded(px(CHIP_RADIUS))
         .bg(ink.well)
         .cursor(CursorStyle::Arrow)
-        .hover(move |style| style.bg(ink.well_hover))
+        .child(crate::ui_primitives::button_hover())
         .active(move |style| style.bg(ink.well_pressed))
         .accessible_control(
             gpui::accesskit::Role::Button,

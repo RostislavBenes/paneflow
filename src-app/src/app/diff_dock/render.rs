@@ -30,16 +30,20 @@ pub(super) fn dock_card_background(
 pub(super) fn render_diff_resize_handle(
     width: f32,
     max_width: f32,
+    gap: f32,
     ui: crate::theme::ColorPalette,
     cx: &mut Context<PaneFlowApp>,
 ) -> AnyElement {
+    let hit = 7_f32.max(gap);
+    let left = if gap > 0. { -(gap + hit) / 2. } else { -3. };
     div()
         .id("diff-dock-resize")
+        .debug_selector(|| "diff-dock-resize".into())
         .absolute()
-        .left(px(-3.))
+        .left(px(left))
         .top_0()
         .bottom_0()
-        .w(px(7.))
+        .w(px(hit))
         .cursor(CursorStyle::ResizeLeftRight)
         .animated_hover_bg(
             with_alpha(ui.overlay_tint_color, 0.0),
@@ -120,7 +124,7 @@ pub(super) fn render_diff_tab_strip(
         .pr(px(if trailing_reserve > 0. {
             trailing_reserve
         } else {
-            6.
+            crate::pane_group::unified_tab_bar_inset()
         }))
         .child(edges_probe(bar_edges.clone()))
         .child(
@@ -206,7 +210,6 @@ fn new_tab_trigger(open: bool) -> gpui::Stateful<gpui::Div> {
             .debug_selector(|| "diff-dock-tab-new".into())
             .cursor(CursorStyle::Arrow),
         gpui::size(px(DOCK_ACTION_SIZE), px(DOCK_ACTION_SIZE)),
-        crate::app::constants::icon_button_background(),
         open,
     )
     .role(gpui::accesskit::Role::Button)
@@ -489,7 +492,6 @@ pub(crate) fn render_diff_header_icon_button(
     crate::ui_primitives::icon_button_frame(
         div().id(id).debug_selector(move || id.to_string()),
         gpui::size(px(DOCK_ACTION_SIZE), px(DOCK_ACTION_SIZE)),
-        crate::app::constants::icon_button_background(),
         false,
     )
     .accessible_control(gpui::accesskit::Role::Button, label)
@@ -563,13 +565,13 @@ fn toolbar_control(
             SharedString::from(format!("{id}-group")),
             ROW_RADIUS,
             pressed.then_some(hover),
-            Some(hover),
+            None,
         )
+        .child(crate::ui_primitives::button_hover())
     } else {
         crate::ui_primitives::icon_button_frame(
             div().id(id),
             gpui::size(px(TOOLBAR_CONTROL), px(height)),
-            crate::app::constants::icon_button_background(),
             pressed,
         )
     };

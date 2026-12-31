@@ -1,7 +1,9 @@
-mod remote;
+pub(super) mod remote;
 #[cfg(test)]
 pub(crate) use remote::DialedHost;
-pub(crate) use remote::{RemoteHost, RemoteHosts, RemoteWorkspace};
+pub(crate) use remote::{
+    RemoteChange, RemoteHost, RemoteHosts, RemoteTabKey, RemoteWorkspace, THIS_COMPUTER,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -873,7 +875,7 @@ impl PaneFlowApp {
         };
         crate::layout_ids::claim(PLACEHOLDER_FLOOR - 1);
         let preferred = self
-            .active_workspace()
+            .local_workspace()
             .and_then(|ws| self.layout.workspace_id(ws.id))
             .map(|id| id.0);
         let Some(link) =
@@ -930,6 +932,9 @@ impl PaneFlowApp {
             self.remote_hosts.label_new_shortcuts(cx);
             cx.notify();
         }
+        if self.remote_hosts.take_local_only() {
+            self.show_toast(super::remote_grid::LOCAL_ONLY, cx);
+        }
         for message in self.remote_hosts.take_refusals() {
             self.show_toast(message, cx);
         }
@@ -958,6 +963,7 @@ impl PaneFlowApp {
         }
         if self.layout.sync.holds_every_view() {
             self.layout.sync.settling_after_a_cut = false;
+            self.decide_onboarding(cx);
         }
     }
 
@@ -967,7 +973,7 @@ impl PaneFlowApp {
     }
 
     pub(in crate::app::layout_bridge) fn focus_the_shown_layout_pane(&mut self) {
-        self.pending_pane_focus = self.focused_layout_pane();
+        self.pending_pane_focus = self.focused_local_pane();
     }
 
     pub(super) fn draw_a_changed_selection_soon(&self) {
@@ -1000,7 +1006,7 @@ impl PaneFlowApp {
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
         let tab = self
-            .active_workspace()
+            .local_workspace()
             .ok_or("No active project")?
             .active_tab();
         if direction.is_some() && tab.zoom_covers(target) {
@@ -1040,6 +1046,18 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn focused_layout_pane(&self) -> Option<gpui::Entity<crate::pane_group::PaneGroup>> {
+        if !self.remote_hosts.active() {
+            return self.focused_local_pane();
+        }
+        let tab = self.shown_remote_workspace()?.active_tab().id;
+        let pane = self.layout.focused_pane_of_app_tab(tab)?;
+        self.shown_tab()?
+            .collect_panes()
+            .into_iter()
+            .find(|held| held.entity_id() == pane)
+    }
+
+    pub(crate) fn focused_local_pane(&self) -> Option<gpui::Entity<crate::pane_group::PaneGroup>> {
         model_focus(self.layout.model.state()).and_then(|(_, pane)| self.layout.pane(pane))
     }
 
@@ -1054,6 +1072,8 @@ impl PaneFlowApp {
             Incoming::RemoteAction { .. }
             | Incoming::RemoteError(_)
             | Incoming::AccessRemoved
+            | Incoming::SessionOpened(_)
+            | Incoming::SessionNotOpened(_)
             | Incoming::Programs(_)
             | Incoming::Keymap { .. } => {
                 unreachable!()
@@ -1071,6 +1091,7 @@ impl PaneFlowApp {
             Incoming::TerminalNotOpened(message) => self.show_toast(message, cx),
             Incoming::Hosts(list) => {
                 self.remote_hosts.replace(list);
+                self.remote_hosts.connect_the_saved(&self.app_wake);
                 self.project_host_labels(cx);
                 cx.notify();
             }

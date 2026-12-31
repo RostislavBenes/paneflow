@@ -331,9 +331,7 @@ impl PaneFlowApp {
             self.raise_dock_window(cx);
             return;
         }
-        if self.remote_hosts.active() {
-            self.remote_hosts.notice(true);
-            cx.notify();
+        if self.says_it_is_local_only(cx) {
             return;
         }
         if self.active_workspace().is_none() {

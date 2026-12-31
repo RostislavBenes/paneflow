@@ -340,6 +340,24 @@
       "additionalProperties": { "$ref": "#/definitions/languageServer" },
       "default": {}
     },
+    "ssh": {
+      "type": ["object", "null"],
+      "description": "How ssh finds its keys when Paneflow reaches ssh:// hosts. A change applies to the next connection.",
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "type": ["string", "null"],
+          "enum": ["system", "custom", null],
+          "description": "system leaves the choice to ssh, including IdentityAgent in ~/.ssh/config. custom passes agent_socket to ssh as SSH_AUTH_SOCK. Default system.",
+          "default": "system"
+        },
+        "agent_socket": {
+          "type": ["string", "null"],
+          "description": "Path of a custom agent's socket or named pipe, such as \\\\.\\pipe\\openssh-ssh-agent. Used when agent is custom. '~' expands to the home directory.",
+          "default": null
+        }
+      }
+    },
     "worktrees": {
       "type": ["object", "null"],
       "description": "Where Paneflow keeps the git worktrees it creates for branches, and how it cleans them up.",
@@ -435,7 +453,7 @@
       "type": ["string", "null"],
       "description": "Classic uses the edge-to-edge shell. Rounded uses the inset shell and continuous corners. The former name 'paneflow' still selects 'rounded'. Hot-reloads.",
       "enum": ["classic", "rounded", null],
-      "default": "classic"
+      "default": "rounded"
     },
     "sidebar_tab_style": {
       "type": ["string", "null"],
@@ -448,6 +466,23 @@
       "description": "Tab shape in the Activity view. Null follows the interface style.",
       "enum": ["classic", "rounded", null],
       "default": null
+    },
+    "tab_placement": {
+      "type": ["string", "null"],
+      "description": "Where tabs are shown: in a bar above or below the panes, or in the sidebar on the left or right. Hot-reloads.",
+      "enum": ["above", "left", "right", "below", null],
+      "default": "above"
+    },
+    "sidebar_loader": {
+      "type": ["string", "null"],
+      "description": "Animation shown in the sidebar while a tab or an agent is working. Reduce motion holds it still. Hot-reloads.",
+      "enum": ["infinity", "wave", "elastic", "helix", "waltz", "droplet", "rain", "pulse", "cube", "globe", "saturn", "tornado", "parade", "halo", "crown", "dots", "matrix", null],
+      "default": "waltz"
+    },
+    "sidebar_loader_tint": {
+      "type": ["boolean", "null"],
+      "description": "Draw the sidebar loader in the working agent's color. When false, or when agents of several kinds work in the same row, it uses the neutral text color. Hot-reloads.",
+      "default": false
     },
     "glass_panes": {
       "type": ["boolean", "null"],
@@ -496,6 +531,16 @@
       "description": "The corner of the tab that minimized floating windows line up in. Drag one of them to move them all to another corner. Hot-reloads.",
       "enum": ["top_left", "top_right", "bottom_left", "bottom_right", null],
       "default": "bottom_right"
+    },
+    "show_tray_icon": {
+      "type": ["boolean", "null"],
+      "description": "Show Paneflow in the notification area of Windows, the menu bar of macOS, or the status tray of a Linux desktop while the server runs. Hot-reloads.",
+      "default": true
+    },
+    "keep_tray_icon_on_quit": {
+      "type": ["boolean", "null"],
+      "description": "Keep that icon after the window closes, for as long as the server runs. Hot-reloads.",
+      "default": true
     },
     "app_icon": {
       "type": ["string", "null"],
@@ -942,9 +987,9 @@
     },
     "on_quit": {
       "type": ["string", "null"],
-      "enum": ["ask", "keep", "stop", null],
-      "description": "What quitting the desktop does when hosted sessions are still running. ask (default) opens the quit dialog. keep exits and leaves every session running on the host. stop stops every session, then shuts the host down. With no live session the app always exits and shuts the idle host down.",
-      "default": "ask"
+      "enum": ["keep", "stop", null],
+      "description": "What closing the desktop does to the programs in its panes. keep (default) leaves the server and every session running. stop ends every session, then stops the server.",
+      "default": "keep"
     },
     "agent_prompts": {
       "type": ["string", "null"],

@@ -24,6 +24,7 @@ enum MainMenuAction {
     NewSession,
     NewWorkspace,
     NewWindow,
+    AddRemoteHost,
     Settings,
     Documentation,
     WhatsNew,
@@ -43,12 +44,18 @@ fn anchored_menu<A: Clone + 'static>(
     cx: &mut gpui::App,
 ) -> AnyElement {
     let ui = crate::theme::active_palette();
-    let width = menu.size(window).width;
+    let gpui::Size { width, height } = menu.size(window);
     let win_size = window.window_bounds().get_bounds().size;
     let desired_left = anchor.x - px(12.);
     let max_left = (win_size.width - width - px(4.)).max(px(4.));
     let left = desired_left.clamp(px(4.), max_left);
-    let top = anchor.y + px(4.);
+    let below = anchor.y + px(4.);
+    let above = anchor.y - px(4.) - height;
+    let top = if below + height > win_size.height && above >= px(4.) {
+        above
+    } else {
+        below
+    };
     let panel = menu
         .render(id, handlers, ui, window, cx)
         .occlude()
@@ -127,6 +134,7 @@ impl PaneFlowApp {
                     MainMenuAction::NewSession => this.start_session(window, cx),
                     MainMenuAction::NewWorkspace => this.create_workspace_with_picker(window, cx),
                     MainMenuAction::NewWindow => this.open_another_window(cx),
+                    MainMenuAction::AddRemoteHost => this.open_add_remote_host(window, cx),
                     MainMenuAction::Settings => this.open_settings_window(window, cx),
                     MainMenuAction::Documentation => this.open_help_url(DOCUMENTATION_URL, cx),
                     MainMenuAction::WhatsNew => this.open_help_url(RELEASES_URL, cx),
@@ -251,6 +259,11 @@ fn main_menu(sidebar_items: Vec<MenuItem<MainMenuAction>>) -> ActionMenu<MainMen
                 .mnemonic('i'),
         )
         .item(
+            MenuItem::new("Add Remote Host…", MainMenuAction::AddRemoteHost)
+                .icon(icon::SERVER)
+                .mnemonic('r'),
+        )
+        .item(
             MenuItem::new("Settings", MainMenuAction::Settings)
                 .icon(icon::SETTINGS)
                 .mnemonic('s'),
@@ -329,6 +342,7 @@ mod tests {
                 "New Session",
                 "Open Folder…",
                 "New Window",
+                "Add Remote Host…",
                 "Settings",
                 "---",
                 "Help",

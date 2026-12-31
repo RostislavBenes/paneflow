@@ -76,11 +76,9 @@ pub(crate) enum CardShape {
 
 impl From<crate::layout::CardFrame> for CardShape {
     fn from(frame: crate::layout::CardFrame) -> Self {
-        match frame {
-            crate::layout::CardFrame::Floating => {
-                Self::Squircle(crate::app::constants::PANE_RADIUS)
-            }
-            crate::layout::CardFrame::Flush(edges) => Self::Flush(edges),
+        match frame.panel_edges() {
+            Some(edges) => Self::Flush(edges),
+            None => Self::Squircle(crate::app::constants::PANE_RADIUS),
         }
     }
 }
@@ -367,6 +365,15 @@ pub(crate) fn stretched_badge(
     icon_badge(badge_tile(agent, light), light, badge, stretch)
 }
 
+pub(crate) fn paneflow_badge(light: bool, badge: gpui::Size<Pixels>) -> AnyElement {
+    let tile = if light {
+        "icons/tiles/paneflow.svg"
+    } else {
+        "icons/tiles/paneflow-dark.svg"
+    };
+    icon_badge(tile, light, badge, gpui::size(1., 1.))
+}
+
 pub(crate) fn pane_tab_fills_active() -> bool {
     crate::ui_primitives::interface_style::classic()
 }
@@ -637,7 +644,6 @@ pub(crate) fn tab_close_button(
     pill: bool,
     title: &str,
 ) -> gpui::Stateful<gpui::Div> {
-    let ui = pane_colors();
     div()
         .id(id)
         .role(gpui::accesskit::Role::Button)
@@ -654,7 +660,7 @@ pub(crate) fn tab_close_button(
                 button.rounded(px(CLASSIC_TAB_CLOSE_RADIUS))
             }
         })
-        .hover(|style| style.bg(ui.overlay_tint_color.opacity(0.12)))
+        .child(crate::ui_primitives::button_hover())
 }
 
 pub(crate) fn tab_strip_fades(scroll: gpui::ScrollHandle, fade_color: Hsla) -> AnyElement {
@@ -1262,7 +1268,6 @@ impl PaneGroup {
         let mouse_up_live_progress = live_progress.clone();
         let mouse_up_out_id = id.clone();
         let mouse_up_out_live_progress = live_progress.clone();
-        let hover_background = crate::app::constants::icon_button_background();
         let button = div()
             .id(id.clone())
             .debug_selector({
@@ -1346,7 +1351,7 @@ impl PaneGroup {
             .rounded(crate::ui_primitives::icon_button_radius(
                 size.width.min(size.height),
             ))
-            .hover(move |style| style.bg(hover_background))
+            .child(crate::ui_primitives::button_hover())
             .child(visual)
             .into_any_element()
     }
@@ -1621,7 +1626,11 @@ impl PaneGroup {
             .flex_row()
             .items_center()
             .h_full()
-            .pr(px(SECTION_PX))
+            .pr(px(if show_actions {
+                unified_tab_bar_inset()
+            } else {
+                SECTION_PX
+            }))
             .gap(px(HEADER_GAP))
             .overflow_hidden()
             .when(
@@ -1772,7 +1781,6 @@ impl PaneGroup {
         let ui = pane_colors();
         let pane_id = cx.entity().entity_id().as_u64();
         let rail_hover = crate::app::constants::sidebar_tab_hover_background();
-        let button_hover = crate::app::constants::icon_button_background();
         let rail_active = crate::app::constants::sidebar_tab_active_background();
         let content_group = SharedString::from(format!("pane-content-{pane_id}"));
         let chip_radius = self.card_shape().tab_chip_radius();
@@ -1788,14 +1796,14 @@ impl PaneGroup {
                         bar_right,
                         ACTION_BUTTON_WIDTH,
                         ACTION_GAP,
-                    ) - SECTION_PX)
-                        .max(0.)
+                    ) - unified_tab_bar_inset())
+                    .max(0.)
                 } else {
-                    2. + slot.trailing
+                    slot.trailing
                 };
             (unified_tab_bar_inset() + slot.leading, trailing)
         } else {
-            (unified_tab_bar_inset(), 2.)
+            (unified_tab_bar_inset(), 0.)
         };
         let fit = if unified && self.tab_bar_width.get() > 0. {
             let new_tab_width = if !self.can_add_surface() {
@@ -2160,7 +2168,7 @@ impl PaneGroup {
                 .rounded(crate::ui_primitives::icon_button_radius(px(
                     ACTION_BUTTON_HEIGHT,
                 )))
-                .hover(move |style| style.bg(button_hover))
+                .child(crate::ui_primitives::button_hover())
                 .map(|button| expose_new_tab_button(button, menu_open))
                 .when(self.new_tab_menu.is_none(), |button| {
                     button.delayed_tooltip(crate::ui_primitives::text_tooltip(NEW_PANE_TAB_LABEL))

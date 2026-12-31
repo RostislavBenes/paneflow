@@ -56,9 +56,15 @@ pub struct PaneFlowConfig {
     #[serde(default, deserialize_with = "lenient_value_or_default")]
     pub interface_style: Option<InterfaceStyle>,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub tab_placement: Option<TabPlacement>,
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
     pub sidebar_tab_style: Option<InterfaceStyle>,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
     pub activity_tab_style: Option<InterfaceStyle>,
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub sidebar_loader: Option<SidebarLoader>,
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub sidebar_loader_tint: Option<bool>,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
     pub glass_panes: Option<bool>,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
@@ -75,6 +81,8 @@ pub struct PaneFlowConfig {
     pub language_servers: LanguageServersConfig,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
     pub worktrees: WorktreesConfig,
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub ssh: SshConfig,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
     pub line_height: Option<f32>,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
@@ -107,6 +115,10 @@ pub struct PaneFlowConfig {
     pub claude_code_bypass_permissions: Option<bool>,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
     pub on_quit: Option<OnQuit>,
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub show_tray_icon: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub keep_tray_icon_on_quit: Option<bool>,
     #[serde(default, deserialize_with = "lenient_value_or_default")]
     pub agent_prompts: Option<AgentPrompts>,
     #[serde(flatten, deserialize_with = "agent_button_visibility")]
@@ -213,6 +225,54 @@ impl EditorDisplayConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SshAgent {
+    #[default]
+    System,
+    Custom,
+}
+
+impl SshAgent {
+    pub const ALL: [Self; 2] = [Self::System, Self::Custom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshConfig {
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub agent: SshAgent,
+    #[serde(default, deserialize_with = "lenient_value_or_default")]
+    pub agent_socket: Option<String>,
+}
+
+impl SshConfig {
+    pub fn custom_agent_socket(&self) -> Option<std::path::PathBuf> {
+        let raw = self.agent_socket.as_deref()?.trim();
+        if self.agent != SshAgent::Custom || raw.is_empty() {
+            return None;
+        }
+        expand_home(raw)
+    }
+}
+
+fn expand_home(raw: &str) -> Option<std::path::PathBuf> {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        return Some(dirs::home_dir()?.join(rest));
+    }
+    if raw == "~" {
+        return dirs::home_dir();
+    }
+    Some(raw.into())
+}
+
 pub const WORKTREES_KEEP_LIMIT_DEFAULT: u32 = 15;
 pub const WORKTREES_KEEP_LIMIT_MAX: u32 = 200;
 
@@ -239,14 +299,7 @@ impl WorktreesConfig {
         if raw.is_empty() {
             return None;
         }
-        let expanded =
-            if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-                dirs::home_dir()?.join(rest)
-            } else if raw == "~" {
-                dirs::home_dir()?
-            } else {
-                std::path::PathBuf::from(raw)
-            };
+        let expanded = expand_home(raw)?;
         expanded.is_absolute().then_some(expanded)
     }
 
@@ -532,8 +585,20 @@ impl PaneFlowConfig {
         self.glass_panes.unwrap_or(false)
     }
 
+    pub fn resolved_sidebar_loader(&self) -> SidebarLoader {
+        self.sidebar_loader.unwrap_or_default()
+    }
+
+    pub fn sidebar_loader_tint_enabled(&self) -> bool {
+        self.sidebar_loader_tint.unwrap_or(false)
+    }
+
     pub fn resolved_interface_style(&self) -> InterfaceStyle {
         self.interface_style.unwrap_or_default()
+    }
+
+    pub fn resolved_tab_placement(&self) -> TabPlacement {
+        self.tab_placement.unwrap_or_default()
     }
 
     pub fn resolved_app_icon(&self) -> AppIcon {
@@ -585,6 +650,14 @@ impl PaneFlowConfig {
 
     pub fn resolved_on_quit(&self) -> OnQuit {
         self.on_quit.unwrap_or_default()
+    }
+
+    pub fn tray_icon_shown(&self) -> bool {
+        self.show_tray_icon.unwrap_or(true)
+    }
+
+    pub fn tray_icon_kept_on_quit(&self) -> bool {
+        self.keep_tray_icon_on_quit.unwrap_or(true)
     }
 
     pub fn space(&self, id: &SpaceId) -> Option<&SpaceConfig> {
@@ -693,7 +766,6 @@ where
 #[serde(rename_all = "lowercase")]
 pub enum OnQuit {
     #[default]
-    Ask,
     Keep,
     Stop,
 }
@@ -701,7 +773,6 @@ pub enum OnQuit {
 impl OnQuit {
     pub fn wire_str(self) -> &'static str {
         match self {
-            Self::Ask => "ask",
             Self::Keep => "keep",
             Self::Stop => "stop",
         }
@@ -725,8 +796,8 @@ impl PaneFlowConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InterfaceStyle {
-    #[default]
     Classic,
+    #[default]
     #[serde(alias = "paneflow")]
     Rounded,
 }
@@ -745,6 +816,131 @@ impl InterfaceStyle {
         match self {
             Self::Classic => "classic",
             Self::Rounded => "rounded",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TabPlacement {
+    #[default]
+    Above,
+    Left,
+    Right,
+    Below,
+}
+
+impl TabPlacement {
+    pub const ALL: &'static [Self] = &[Self::Above, Self::Left, Self::Right, Self::Below];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Above => "Above",
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Below => "Below",
+        }
+    }
+
+    pub fn wire_str(self) -> &'static str {
+        match self {
+            Self::Above => "above",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Below => "below",
+        }
+    }
+
+    pub fn is_horizontal(self) -> bool {
+        matches!(self, Self::Above | Self::Below)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarLoader {
+    Infinity,
+    Wave,
+    Elastic,
+    Helix,
+    #[default]
+    Waltz,
+    Droplet,
+    Rain,
+    Pulse,
+    Cube,
+    Globe,
+    Saturn,
+    Tornado,
+    Parade,
+    Halo,
+    Crown,
+    Dots,
+    Matrix,
+}
+
+impl SidebarLoader {
+    pub const ALL: &'static [Self] = &[
+        Self::Infinity,
+        Self::Wave,
+        Self::Elastic,
+        Self::Helix,
+        Self::Waltz,
+        Self::Droplet,
+        Self::Rain,
+        Self::Pulse,
+        Self::Cube,
+        Self::Globe,
+        Self::Saturn,
+        Self::Tornado,
+        Self::Parade,
+        Self::Halo,
+        Self::Crown,
+        Self::Dots,
+        Self::Matrix,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Infinity => "Infinity",
+            Self::Wave => "Wave",
+            Self::Elastic => "Elastic",
+            Self::Helix => "Helix",
+            Self::Waltz => "Waltz",
+            Self::Droplet => "Droplet",
+            Self::Rain => "Rain",
+            Self::Pulse => "Pulse",
+            Self::Cube => "Cube",
+            Self::Globe => "Globe",
+            Self::Saturn => "Saturn",
+            Self::Tornado => "Tornado",
+            Self::Parade => "Parade",
+            Self::Halo => "Halo",
+            Self::Crown => "Crown",
+            Self::Dots => "Three dots",
+            Self::Matrix => "Matrix",
+        }
+    }
+
+    pub fn wire_str(self) -> &'static str {
+        match self {
+            Self::Infinity => "infinity",
+            Self::Wave => "wave",
+            Self::Elastic => "elastic",
+            Self::Helix => "helix",
+            Self::Waltz => "waltz",
+            Self::Droplet => "droplet",
+            Self::Rain => "rain",
+            Self::Pulse => "pulse",
+            Self::Cube => "cube",
+            Self::Globe => "globe",
+            Self::Saturn => "saturn",
+            Self::Tornado => "tornado",
+            Self::Parade => "parade",
+            Self::Halo => "halo",
+            Self::Crown => "crown",
+            Self::Dots => "dots",
+            Self::Matrix => "matrix",
         }
     }
 }
@@ -918,34 +1114,104 @@ mod tests {
     use super::*;
 
     #[test]
-    fn on_quit_defaults_to_ask_and_tolerates_garbage() {
-        let config: PaneFlowConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(config.resolved_on_quit(), OnQuit::Ask);
-        let config: PaneFlowConfig = serde_json::from_str(r#"{"on_quit": "stop"}"#).unwrap();
-        assert_eq!(config.resolved_on_quit(), OnQuit::Stop);
-        let config: PaneFlowConfig = serde_json::from_str(r#"{"on_quit": "later"}"#).unwrap();
-        assert_eq!(config.resolved_on_quit(), OnQuit::Ask);
-        let config: PaneFlowConfig = serde_json::from_str(r#"{"on_quit": 3}"#).unwrap();
-        assert_eq!(config.resolved_on_quit(), OnQuit::Ask);
+    fn the_tray_icon_shows_and_stays_unless_the_config_says_otherwise() {
+        for (json, shown, kept) in [
+            ("{}", true, true),
+            (r#"{"show_tray_icon": false}"#, false, true),
+            (r#"{"keep_tray_icon_on_quit": false}"#, true, false),
+            (
+                r#"{"show_tray_icon": "no", "keep_tray_icon_on_quit": 0}"#,
+                true,
+                true,
+            ),
+        ] {
+            let config: PaneFlowConfig = serde_json::from_str(json).unwrap();
+            assert_eq!(config.tray_icon_shown(), shown, "{json}");
+            assert_eq!(config.tray_icon_kept_on_quit(), kept, "{json}");
+        }
     }
 
     #[test]
-    fn interface_style_defaults_to_classic_and_tolerates_garbage() {
+    fn quitting_keeps_programs_running_unless_the_config_says_stop() {
+        for (json, expected) in [
+            ("{}", OnQuit::Keep),
+            (r#"{"on_quit": "stop"}"#, OnQuit::Stop),
+            (r#"{"on_quit": "keep"}"#, OnQuit::Keep),
+            (r#"{"on_quit": "ask"}"#, OnQuit::Keep),
+            (r#"{"on_quit": 3}"#, OnQuit::Keep),
+        ] {
+            let config: PaneFlowConfig = serde_json::from_str(json).unwrap();
+            assert_eq!(config.resolved_on_quit(), expected, "{json}");
+        }
+    }
+
+    #[test]
+    fn a_custom_ssh_agent_needs_its_choice_and_its_socket() {
+        let socket = |ssh: &str| {
+            let config: PaneFlowConfig =
+                serde_json::from_str(&format!(r#"{{"ssh": {ssh}}}"#)).unwrap();
+            config.ssh.custom_agent_socket()
+        };
+        for ssh in [
+            r#"{}"#,
+            r#"7"#,
+            r#"{"agent_socket": "/run/agent"}"#,
+            r#"{"agent": "system", "agent_socket": "/run/agent"}"#,
+            r#"{"agent": "unknown", "agent_socket": "/run/agent"}"#,
+            r#"{"agent": "custom"}"#,
+            r#"{"agent": "custom", "agent_socket": "  "}"#,
+        ] {
+            assert_eq!(socket(ssh), None, "{ssh}");
+        }
+        assert_eq!(
+            socket(r#"{"agent": "custom", "agent_socket": " /run/agent "}"#),
+            Some("/run/agent".into())
+        );
+        assert_eq!(
+            socket(r#"{"agent": "custom", "agent_socket": "~/agent.sock"}"#),
+            dirs::home_dir().map(|home| home.join("agent.sock"))
+        );
+    }
+
+    #[test]
+    fn interface_style_defaults_to_rounded_and_tolerates_garbage() {
         let config: PaneFlowConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(config.resolved_interface_style(), InterfaceStyle::Classic);
-        let config: PaneFlowConfig =
-            serde_json::from_str(r#"{"interface_style": "rounded"}"#).unwrap();
         assert_eq!(config.resolved_interface_style(), InterfaceStyle::Rounded);
+        let config: PaneFlowConfig =
+            serde_json::from_str(r#"{"interface_style": "classic"}"#).unwrap();
+        assert_eq!(config.resolved_interface_style(), InterfaceStyle::Classic);
         for retired in ["crisp", "cursor", "claude"] {
             let json = serde_json::json!({ "interface_style": retired });
             let config: PaneFlowConfig = serde_json::from_value(json).unwrap();
-            assert_eq!(config.resolved_interface_style(), InterfaceStyle::Classic);
+            assert_eq!(config.resolved_interface_style(), InterfaceStyle::Rounded);
         }
         let config: PaneFlowConfig =
             serde_json::from_str(r#"{"interface_style": "brutalist"}"#).unwrap();
-        assert_eq!(config.resolved_interface_style(), InterfaceStyle::Classic);
+        assert_eq!(config.resolved_interface_style(), InterfaceStyle::Rounded);
         let config: PaneFlowConfig = serde_json::from_str(r#"{"interface_style": 2}"#).unwrap();
-        assert_eq!(config.resolved_interface_style(), InterfaceStyle::Classic);
+        assert_eq!(config.resolved_interface_style(), InterfaceStyle::Rounded);
+    }
+
+    #[test]
+    fn tabs_sit_above_the_panes_until_a_known_placement_says_otherwise() {
+        for json in [
+            r#"{}"#,
+            r#"{"tab_placement": "diagonal"}"#,
+            r#"{"tab_placement": 2}"#,
+        ] {
+            let config: PaneFlowConfig = serde_json::from_str(json).unwrap();
+            assert_eq!(config.resolved_tab_placement(), TabPlacement::Above);
+        }
+    }
+
+    #[test]
+    fn every_tab_placement_round_trips_through_its_wire_name() {
+        for &placement in TabPlacement::ALL {
+            let json = serde_json::json!({ "tab_placement": placement.wire_str() });
+            let config: PaneFlowConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(config.tab_placement, Some(placement));
+            assert_eq!(serde_json::json!(placement), placement.wire_str());
+        }
     }
 
     #[test]
@@ -957,6 +1223,28 @@ mod tests {
             serde_json::to_value(InterfaceStyle::Rounded).unwrap(),
             serde_json::json!("rounded")
         );
+    }
+
+    #[test]
+    fn the_sidebar_loader_defaults_to_a_neutral_waltz_and_tolerates_garbage() {
+        for json in [
+            r#"{}"#,
+            r#"{"sidebar_loader": "bounce", "sidebar_loader_tint": "yes"}"#,
+        ] {
+            let config: PaneFlowConfig = serde_json::from_str(json).unwrap();
+            assert_eq!(config.resolved_sidebar_loader(), SidebarLoader::Waltz);
+            assert!(!config.sidebar_loader_tint_enabled());
+        }
+    }
+
+    #[test]
+    fn every_sidebar_loader_round_trips_through_its_wire_name() {
+        for &loader in SidebarLoader::ALL {
+            let json = serde_json::json!({ "sidebar_loader": loader.wire_str() });
+            let config: PaneFlowConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(config.sidebar_loader, Some(loader));
+            assert_eq!(serde_json::json!(loader), loader.wire_str());
+        }
     }
 
     #[test]

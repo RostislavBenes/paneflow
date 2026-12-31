@@ -72,8 +72,11 @@ mod tests {
             adaptive_color_palette: Some(true),
             reduce_motion: Some(false),
             interface_style: Some(InterfaceStyle::Classic),
+            tab_placement: Some(TabPlacement::Above),
             sidebar_tab_style: Some(InterfaceStyle::Rounded),
             activity_tab_style: Some(InterfaceStyle::Classic),
+            sidebar_loader: Some(SidebarLoader::Helix),
+            sidebar_loader_tint: Some(true),
             glass_panes: Some(false),
             app_icon: Some(AppIcon::Dusk),
             pane_buttons: PaneButtonsConfig {
@@ -121,6 +124,10 @@ mod tests {
                     settings: Some(serde_json::json!({"semanticTokens": true})),
                 },
             )])),
+            ssh: SshConfig {
+                agent: SshAgent::Custom,
+                agent_socket: Some("/run/agent".to_string()),
+            },
             worktrees: WorktreesConfig {
                 dir: Some("/tmp/worktrees".to_string()),
                 auto_remove: Some(true),
@@ -143,6 +150,8 @@ mod tests {
             external_editor: Some("auto".to_string()),
             claude_code_bypass_permissions: Some(false),
             on_quit: Some(OnQuit::Stop),
+            show_tray_icon: Some(false),
+            keep_tray_icon_on_quit: Some(false),
             agent_prompts: Some(AgentPrompts::Paneflow),
             agent_button_visibility: [
                 "claude_code_button_visible",
@@ -287,6 +296,11 @@ mod tests {
             object_keys(&serialized["language_servers"]["gopls"]),
             object_keys(&schema["definitions"]["languageServer"]["properties"]),
             "LanguageServerEntry and public JSON Schema drifted"
+        );
+        assert_eq!(
+            object_keys(&serialized["ssh"]),
+            object_keys(&schema["properties"]["ssh"]["properties"]),
+            "SshConfig and public JSON Schema drifted"
         );
         assert_eq!(
             object_keys(&serialized["worktrees"]),

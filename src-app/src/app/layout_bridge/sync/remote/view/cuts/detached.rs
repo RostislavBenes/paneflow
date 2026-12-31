@@ -21,7 +21,7 @@ impl Lab<'_> {
         surface
     }
 
-    fn painted(&mut self, selector: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+    pub(super) fn painted(&mut self, selector: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
         self.app.update(self.cx, |_, cx| cx.notify());
         self.cx.run_until_parked();
         let selector: &'static str = Box::leak(selector.to_owned().into_boxed_str());
@@ -29,7 +29,7 @@ impl Lab<'_> {
         self.cx.debug_bounds(selector)
     }
 
-    fn click(&mut self, selector: &str) {
+    pub(super) fn click(&mut self, selector: &str) {
         let target = self.painted(selector).expect(selector).center();
         self.cx.simulate_click(target, Modifiers::none());
         self.cx.run_until_parked();
@@ -61,6 +61,23 @@ impl Lab<'_> {
         );
         listed["workspaces"].as_array().unwrap().len()
     }
+}
+
+#[gpui::test]
+fn a_workspace_of_another_server_keeps_the_menu_and_the_window_controls(cx: &mut TestAppContext) {
+    if ran_in_its_own_home(a_workspace_of_another_server_keeps_the_menu_and_the_window_controls) {
+        return;
+    }
+    let mut lab = Lab::open(cx);
+    let page = lab.painted("main-panel").expect("the remote page");
+    let controls = lab.painted("wc-close-r");
+    assert!(lab.painted("title-bar-main-menu-trigger").is_some());
+    assert_eq!(controls.is_some(), cfg!(target_os = "windows"));
+
+    lab.show_the_local_workspace();
+    assert_eq!(lab.painted("main-panel"), Some(page));
+    assert_eq!(lab.painted("wc-close-r"), controls);
+    lab.leave();
 }
 
 #[gpui::test]
@@ -176,9 +193,10 @@ fn a_server_that_does_not_send_its_detached_terminals_closes_a_workspace_as_befo
     let surface = lab.detach(second);
     let workspace = lab.workspace;
     lab.app.update(lab.cx, |app, _| {
-        let sync = &mut app.remote_hosts.hosts[0].sync;
-        let view = sync.views.get_mut(&workspace).unwrap();
+        let host = &mut app.remote_hosts.hosts[0];
+        let view = host.sync.views.get_mut(&workspace).unwrap();
         view.layout.0.remove("detached");
+        host.read_the_layout_again(workspace);
     });
     assert!(
         lab.painted(&format!("detached-row-{LAB}-{surface}"))

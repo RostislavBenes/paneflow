@@ -245,7 +245,7 @@ impl PaneFlowApp {
             }
             clear_window_controls(layer, frame, content.width, covering.is_some(), cx);
             let element = self
-                .floating_window(tab, layer, placed_within(frame, content), window, cx)
+                .floating_window(tab, layer, placed_within(frame, content), cx)
                 .opacity(opacity)
                 .into_any_element();
             if covering.is_some() {
@@ -275,7 +275,6 @@ impl PaneFlowApp {
         tab: &Tab,
         layer: &FloatingLayer,
         frame: Div,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let id = layer.id;
@@ -305,9 +304,11 @@ impl PaneFlowApp {
                 let on_resize_end = std::rc::Rc::new(move |split: usize, cx: &mut App| {
                     let _ = app.update(cx, |app, cx| app.divider_drag_ended(split, cx));
                 });
-                layer
-                    .tree
-                    .render_with_preview(window, cx, Some(on_resize_end), preview.as_ref())
+                layer.tree.render_with_preview(
+                    crate::layout::CardFrame::Floating,
+                    Some(on_resize_end),
+                    preview.as_ref(),
+                )
             }
         };
         let background = crate::theme::active_palette().background.alpha(1.);
@@ -450,7 +451,7 @@ impl PaneFlowApp {
             format!("Show {title}")
         }
         .into();
-        let raised = floating.hovered_capsule == Some(id) || floating.taskbar.leads(id);
+        let raised = floating.taskbar.leads(id);
         let (offset, blur, alpha) = if raised {
             (5., 12., 0.26)
         } else {
@@ -475,6 +476,7 @@ impl PaneFlowApp {
             .border_1()
             .border_color(ui.divider_color)
             .bg(fill.alpha(1.))
+            .child(crate::ui_primitives::button_hover())
             .shadow(shadow(offset, blur, alpha))
             .cursor(CursorStyle::Arrow)
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -545,7 +547,7 @@ impl PaneFlowApp {
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .hover(|style| style.bg(ui.text_color.opacity(BADGE_FILL_ALPHA)))
+                            .child(crate::ui_primitives::button_hover())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_activate(cx.listener(
                                 move |this, _: &gpui::ClickEvent, window, cx| {
