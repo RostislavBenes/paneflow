@@ -16,6 +16,7 @@ use paneflow_layout::{Bounds, LayerId, Op, Snapshot, State, SurfaceId};
 use serde_json::Value;
 
 use super::client::{Connected, Incoming, LayoutLink, LayoutNotice, Request};
+use super::selection::{Awaited, WindowSelection};
 use crate::PaneFlowApp;
 use crate::layout::{limits, pane_limit_message};
 use crate::workspace::{PortEntry, one_per_port};
@@ -40,6 +41,7 @@ enum UnstartedTerminals {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pending {
+    follows: Option<Awaited>,
     kind: &'static str,
     placeholders: Vec<u64>,
     workspace: Option<u64>,
@@ -98,6 +100,8 @@ pub(crate) struct LayoutSync {
     ports: BTreeMap<String, Vec<PortEntry>>,
     ports_asked: BTreeSet<String>,
     opening: Option<Opening>,
+    selection: Option<WindowSelection>,
+    selection_due: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +144,8 @@ impl Default for LayoutSync {
             ports: BTreeMap::new(),
             ports_asked: BTreeSet::new(),
             opening: None,
+            selection: None,
+            selection_due: false,
         }
     }
 }
@@ -161,6 +167,13 @@ impl Pending {
 }
 
 impl LayoutSync {
+    pub(super) fn for_this_window() -> Self {
+        Self {
+            selection: WindowSelection::from_env(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn is_live(&self) -> bool {
         self.link.is_some()
     }
@@ -269,10 +282,20 @@ impl LayoutSync {
         if let Op::PlaceLayer { layer, .. } = op {
             self.layer_drag.queued.take_if(|(held, _)| held == layer);
         }
+        if let Op::LaunchTemplate { workspace, .. } = op
+            && let Some(tab) = self.chosen_tab(workspace.0)
+        {
+            let tab = paneflow_layout::TabId(tab);
+            self.submit(&Op::SelectTab { tab }, Some(workspace.0));
+        }
+        if let Some(selected) = Awaited::selected_by(op) {
+            self.select(selected);
+        }
         let token = self.token();
         self.pending.insert(
             token,
             Pending {
+                follows: Awaited::opened_by(op).filter(|_| self.selection.is_some()),
                 kind: op.label(),
                 placeholders: ids_the_server_settles(op),
                 workspace,
@@ -306,6 +329,7 @@ impl LayoutSync {
         self.pending.insert(
             token,
             Pending {
+                follows: None,
                 kind: "set_ratios",
                 placeholders: Vec::new(),
                 workspace,
@@ -638,6 +662,7 @@ impl LayoutSync {
         let mut workspaces = Vec::with_capacity(listed.len());
         let mut active_workspace = 0;
         let mut active_space = None;
+        let shown_workspace = self.shown_workspace();
         for workspace in listed {
             let Some(view) = self.views.get(&workspace) else {
                 continue;
@@ -648,15 +673,17 @@ impl LayoutSync {
                 log::warn!("paneflow: the view of workspace {workspace} did not parse");
                 continue;
             };
+            if let Some(chosen) = self.chosen_tab(workspace)
+                && let Some(index) = ws.tabs.iter().position(|tab| tab.id.0 == chosen)
+            {
+                ws.active_tab = index;
+            }
             let shown = ws.tabs.get(ws.active_tab).map(|tab| tab.id);
             ws.tabs.retain(|tab| !self.closing_tabs.contains(&tab.id.0));
             ws.active_tab = shown
                 .and_then(|shown| ws.tabs.iter().position(|tab| tab.id == shown))
                 .unwrap_or_else(|| ws.active_tab.min(ws.tabs.len().saturating_sub(1)));
-            if rows
-                .iter()
-                .any(|row| row.workspace_id == workspace && row.active)
-            {
+            if shown_workspace == Some(workspace) {
                 active_workspace = workspaces.len();
                 active_space.clone_from(&ws.space);
             }
@@ -670,10 +697,102 @@ impl LayoutSync {
         }
     }
 
+    fn active_on_the_server(&self) -> Option<u64> {
+        let active = self.rows.iter().find(|row| row.active)?;
+        Some(active.workspace_id)
+    }
+
+    fn shown_workspace(&self) -> Option<u64> {
+        self.selection
+            .as_ref()
+            .and_then(|selection| selection.workspace)
+            .or_else(|| self.active_on_the_server())
+    }
+
+    fn select(&mut self, selected: Awaited) {
+        for pending in self.pending.values_mut() {
+            pending.follows = None;
+        }
+        self.follow(selected);
+    }
+
+    fn follow(&mut self, awaited: Awaited) {
+        let Some(selection) = self.selection.as_mut() else {
+            return;
+        };
+        selection.awaited = Some(awaited);
+        self.selection_due |= selection.take_up_the_awaited(&self.views);
+    }
+
+    fn selection_is_ready(&self) -> bool {
+        self.selection_due
+            && self.wanted.is_empty()
+            && self.reading.is_empty()
+            && !self.rendering_waits()
+    }
+
+    fn follow_the_answer(
+        &mut self,
+        pending: &Pending,
+        ids: &BTreeMap<u64, u64>,
+        created_panes: &[u64],
+    ) {
+        if self.selection.is_none() {
+            return;
+        }
+        let reopened = created_panes
+            .first()
+            .filter(|_| pending.kind == "undo_close")
+            .map(|pane| Awaited::Pane(*pane));
+        let Some(opened) = pending.follows.or(reopened) else {
+            return;
+        };
+        let opened = opened.named_by_the_server(ids);
+        if let Awaited::Workspace(workspace) = opened {
+            self.wanted.insert(workspace);
+        }
+        self.follow(opened);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn make_independent_for_test(&mut self) {
+        self.selection = Some(WindowSelection::default());
+    }
+
+    fn chosen_tab(&self, workspace: u64) -> Option<u64> {
+        self.selection.as_ref()?.tabs.get(&workspace).copied()
+    }
+
+    fn settle_the_selection(&mut self) {
+        let active = self.active_on_the_server();
+        let Some(selection) = self.selection.as_mut() else {
+            return;
+        };
+        let (rows, views) = (&self.rows, &self.views);
+        selection.take_up_the_awaited(views);
+        let exists = |workspace: &u64| {
+            views.contains_key(workspace) || rows.iter().any(|row| row.workspace_id == *workspace)
+        };
+        selection.workspace = selection.workspace.filter(exists).or(active);
+        selection.tabs.retain(|workspace, _| exists(workspace));
+        for (workspace, view) in views {
+            let chosen = selection.tabs.get(workspace);
+            if chosen.is_some_and(|chosen| view.tabs.iter().any(|tab| tab.tab_id == *chosen)) {
+                continue;
+            }
+            match view.active_tab_id {
+                Some(tab) => selection.tabs.insert(*workspace, tab),
+                None => selection.tabs.remove(workspace),
+            };
+        }
+    }
+
     fn closes_the_shown_tab(&self) -> bool {
-        let shown = self.rows.iter().find(|row| row.active);
-        shown
-            .and_then(|row| self.views.get(&row.workspace_id)?.active_tab_id)
+        self.shown_workspace()
+            .and_then(|workspace| {
+                self.chosen_tab(workspace)
+                    .or_else(|| self.views.get(&workspace)?.active_tab_id)
+            })
             .is_some_and(|tab| self.closing_tabs.contains(&tab))
     }
 
@@ -827,6 +946,10 @@ impl PaneFlowApp {
             self.close_remote_workspace(asked, cx);
         }
         self.layout.sync.converge();
+        if self.layout.sync.selection_is_ready() {
+            self.layout.sync.selection_due = false;
+            self.layout.sync.render_due = true;
+        }
         if self.layout.sync.render_due && !self.layout.sync.rendering_waits() {
             self.layout.sync.render_due = false;
             self.render_layout_views(cx);
@@ -843,6 +966,17 @@ impl PaneFlowApp {
 
     pub(in crate::app::layout_bridge) fn focus_the_shown_layout_pane(&mut self) {
         self.pending_pane_focus = self.focused_layout_pane();
+    }
+
+    pub(super) fn draw_a_changed_selection_soon(&self) {
+        if self.layout.sync.selection_due {
+            self.app_wake.notify();
+        }
+    }
+
+    pub(crate) fn follow_shown_surface(&mut self, surface: u64) {
+        self.layout.sync.follow(Awaited::Surface(surface));
+        self.draw_a_changed_selection_soon();
     }
 
     pub(crate) fn open_terminal_on(&mut self, host: &str, cx: &mut Context<Self>) {
@@ -954,13 +1088,20 @@ impl PaneFlowApp {
                 self.layout.sync.push(Request::SurfaceCatalog);
                 self.layout_connected(*connected, cx);
             }
-            Incoming::Applied { token, ids } => {
+            Incoming::Applied {
+                token,
+                ids,
+                created_panes,
+            } => {
                 let Some(pending) = self.layout.sync.settle(token) else {
                     return;
                 };
                 let mut surfaces = self.layout.rekey_placeholders(&pending.placeholders, &ids);
                 surfaces.extend(pending.offered_surfaces().map(|id| (id, id)));
                 self.launch_surfaces_named(&surfaces, cx);
+                self.layout
+                    .sync
+                    .follow_the_answer(&pending, &ids, &created_panes);
                 if let Some(workspace) = pending.workspace {
                     self.layout.sync.wanted.insert(workspace);
                 }
@@ -1101,6 +1242,7 @@ impl PaneFlowApp {
     }
 
     fn draw_layout_views(&mut self, unstarted: UnstartedTerminals, cx: &mut Context<Self>) {
+        self.layout.sync.settle_the_selection();
         let state = self.layout.sync.view_state();
         let revision = self.layout.sync.view_revision();
         let gives_the_focus =
@@ -1428,6 +1570,7 @@ mod tests {
         sync.pending.insert(
             1,
             Pending {
+                follows: None,
                 kind: "split",
                 placeholders: vec![PLACEHOLDER_FLOOR],
                 workspace: Some(1),
@@ -1512,6 +1655,405 @@ mod tests {
                 .collect(),
         }];
         shown
+    }
+
+    fn space_of(workspace: u64) -> String {
+        format!("00000000-0000-4000-8000-{workspace:012}")
+    }
+
+    fn showing_tabs(workspace: u64, revision: u64, tabs: &[u64], active: u64) -> WorkspaceView {
+        let mut shown = view(workspace, revision);
+        shown.active_tab_id = Some(active);
+        shown.tabs = tabs
+            .iter()
+            .map(|tab| paneflow_api::methods::workspace::ViewTab {
+                tab_id: *tab,
+                ..holding(workspace, revision, &[]).tabs.remove(0)
+            })
+            .collect();
+        let model_tabs: Vec<Value> = tabs
+            .iter()
+            .map(|tab| {
+                json!({"id": tab, "name": null, "root": null, "focused": null, "zoomed": null, "worktree": null,
+                       "extras": {"worktree_raw": null, "muted": false, "pull_request": null, "dock": null}})
+            })
+            .collect();
+        shown.layout = serde_json::from_value(json!({
+            "id": workspace, "title": "", "cwd": "", "space": space_of(workspace),
+            "active_tab": tabs.iter().position(|tab| *tab == active), "tabs": model_tabs,
+            "extras": {"durable_id": null, "legacy_layout": null, "custom_buttons": [], "expanded_paths": [],
+                       "managed_worktrees": [], "sidebar_collapsed": false, "muted": false}
+        }))
+        .unwrap();
+        shown
+    }
+
+    fn server_shows(
+        sync: &mut LayoutSync,
+        revision: u64,
+        active: u64,
+        shown: &[(u64, &[u64], u64)],
+    ) {
+        let rows = shown
+            .iter()
+            .enumerate()
+            .map(|(index, (workspace, ..))| WorkspaceRow {
+                workspace_id: *workspace,
+                revision,
+                index,
+                title: String::new(),
+                cwd: String::new(),
+                panes: 1,
+                active: *workspace == active,
+                space: None,
+            })
+            .collect();
+        for (workspace, tabs, tab) in shown {
+            sync.absorb_view(showing_tabs(*workspace, revision, tabs, *tab));
+        }
+        sync.absorb_list(rows);
+        sync.settle_the_selection();
+    }
+
+    fn shown_in(sync: &LayoutSync) -> (u64, u64, Option<String>) {
+        let state = sync.view_state();
+        let workspace = &state.workspaces[state.active_workspace];
+        let tab = workspace.active_tab().unwrap().id.0;
+        (
+            workspace.id.0,
+            tab,
+            state.active_space.map(|space| space.to_string()),
+        )
+    }
+
+    fn at(workspace: u64, tab: u64) -> (u64, u64, Option<String>) {
+        (workspace, tab, Some(space_of(workspace)))
+    }
+
+    fn independent() -> LayoutSync {
+        LayoutSync {
+            selection: Some(WindowSelection::default()),
+            ..live()
+        }
+    }
+
+    fn choose(sync: &mut LayoutSync, workspace: u64, tab: u64) {
+        let selection = sync.selection.as_mut().unwrap();
+        selection.workspace = Some(workspace);
+        selection.tabs.insert(workspace, tab);
+    }
+
+    #[test]
+    fn a_window_without_its_own_selection_follows_the_server() {
+        let mut sync = live();
+        server_shows(&mut sync, 10, 1, &[(1, &[11, 12], 11), (2, &[21, 22], 21)]);
+        assert_eq!(shown_in(&sync), at(1, 11));
+        server_shows(&mut sync, 11, 2, &[(1, &[11, 12], 11), (2, &[21, 22], 22)]);
+        assert_eq!(shown_in(&sync), at(2, 22));
+    }
+
+    #[test]
+    fn an_independent_window_starts_on_the_selection_of_the_server_and_then_keeps_it() {
+        let mut sync = independent();
+        server_shows(&mut sync, 10, 2, &[(1, &[11, 12], 12), (2, &[21, 22], 22)]);
+        assert_eq!(shown_in(&sync), at(2, 22));
+        server_shows(&mut sync, 11, 1, &[(1, &[11, 12], 11), (2, &[21, 22], 21)]);
+        assert_eq!(shown_in(&sync), at(2, 22));
+    }
+
+    #[test]
+    fn an_independent_window_shows_the_workspace_and_the_tab_it_chose() {
+        let mut sync = independent();
+        server_shows(&mut sync, 10, 1, &[(1, &[11, 12], 11), (2, &[21, 22], 21)]);
+        choose(&mut sync, 2, 22);
+        assert_eq!(shown_in(&sync), at(2, 22));
+    }
+
+    #[test]
+    fn an_independent_window_whose_tab_is_gone_takes_the_tab_of_the_server_and_keeps_it() {
+        let mut sync = independent();
+        server_shows(&mut sync, 10, 1, &[(1, &[11, 12, 13], 11)]);
+        choose(&mut sync, 1, 13);
+        server_shows(&mut sync, 11, 1, &[(1, &[11, 12], 12)]);
+        assert_eq!(shown_in(&sync), at(1, 12));
+        server_shows(&mut sync, 12, 1, &[(1, &[11, 12], 11)]);
+        assert_eq!(shown_in(&sync), at(1, 12));
+    }
+
+    #[test]
+    fn an_independent_window_whose_workspace_is_gone_takes_the_one_of_the_server_and_keeps_it() {
+        let mut sync = independent();
+        server_shows(
+            &mut sync,
+            10,
+            1,
+            &[(1, &[11], 11), (2, &[21], 21), (3, &[31], 31)],
+        );
+        choose(&mut sync, 3, 31);
+        server_shows(&mut sync, 11, 2, &[(1, &[11], 11), (2, &[21], 21)]);
+        assert_eq!(shown_in(&sync), at(2, 21));
+        server_shows(&mut sync, 12, 1, &[(1, &[11], 11), (2, &[21], 21)]);
+        assert_eq!(shown_in(&sync), at(2, 21));
+    }
+
+    fn with_a_terminal(sync: &mut LayoutSync, workspace: u64, tab: u64, surface: u64) {
+        let held = sync.views.get_mut(&workspace).unwrap();
+        let tab = held
+            .tabs
+            .iter_mut()
+            .find(|held| held.tab_id == tab)
+            .unwrap();
+        tab.panes = holding(workspace, 1, &[surface]).tabs.remove(0).panes;
+        for pane in &mut tab.panes {
+            pane.slot_id = surface + 1000;
+            pane.pane_id = surface + 2000;
+        }
+    }
+
+    fn two_workspaces() -> LayoutSync {
+        let mut sync = independent();
+        server_shows(&mut sync, 10, 1, &[(1, &[11, 12], 11), (2, &[21, 22], 21)]);
+        sync
+    }
+
+    fn model_id<T: serde::de::DeserializeOwned>(id: u64) -> T {
+        serde_json::from_value(json!(id)).unwrap()
+    }
+
+    fn select_workspace(workspace: u64) -> Op {
+        Op::SelectWorkspace {
+            workspace: model_id(workspace),
+            focus: false,
+        }
+    }
+
+    fn select_tab(tab: u64) -> Op {
+        Op::SelectTab { tab: model_id(tab) }
+    }
+
+    fn open_tab(workspace: u64, tab: u64, focus: bool) -> Op {
+        Op::OpenTab {
+            workspace: model_id(workspace),
+            tab: paneflow_layout::NewTab {
+                id: model_id(tab),
+                name: None,
+                worktree: None,
+                root: None,
+            },
+            fill_empty_active: false,
+            focus,
+        }
+    }
+
+    fn a_new_pane(slot: u64, surface: u64) -> paneflow_layout::NewNode {
+        paneflow_layout::NewNode::Pane(paneflow_layout::NewPane {
+            id: model_id(slot),
+            active: 0,
+            surfaces: vec![paneflow_layout::NewSurface {
+                id: model_id(surface),
+                definition: paneflow_config::schema::SurfaceDefinition::default(),
+            }],
+        })
+    }
+
+    fn answered(sync: &mut LayoutSync, token: u64, ids: &[(u64, u64)], created_panes: &[u64]) {
+        let pending = sync.settle(token).unwrap();
+        sync.follow_the_answer(&pending, &ids.iter().copied().collect(), created_panes);
+    }
+
+    #[test]
+    fn an_independent_window_shows_the_workspace_it_selects_before_the_server_answers() {
+        let mut sync = two_workspaces();
+        choose(&mut sync, 2, 22);
+        sync.submit(&select_workspace(1), Some(1));
+        assert_eq!(shown_in(&sync), at(1, 11));
+        assert!(sync.selection_due);
+    }
+
+    #[test]
+    fn an_independent_window_shows_the_tab_it_selects_in_another_workspace() {
+        let mut sync = two_workspaces();
+        sync.submit(&select_tab(22), Some(2));
+        assert_eq!(shown_in(&sync), at(2, 22));
+    }
+
+    #[test]
+    fn an_independent_window_shows_the_tab_of_the_pane_it_moves_to() {
+        let mut sync = two_workspaces();
+        with_a_terminal(&mut sync, 1, 12, 500);
+        let op = Op::ShowPane {
+            pane: model_id(1500),
+            raise: false,
+        };
+        sync.submit(&op, Some(1));
+        assert_eq!(shown_in(&sync), at(1, 12));
+    }
+
+    #[test]
+    fn a_window_without_its_own_selection_waits_for_the_server_to_select() {
+        let mut sync = live();
+        server_shows(&mut sync, 10, 1, &[(1, &[11, 12], 11)]);
+        sync.submit(&select_tab(12), Some(1));
+        let token = sync.submit(&open_tab(1, 900, true), Some(1)).unwrap();
+        answered(&mut sync, token, &[(900, 13)], &[]);
+        sync.follow(Awaited::Surface(500));
+        assert_eq!(shown_in(&sync), at(1, 11));
+        assert!(!sync.selection_due);
+    }
+
+    #[test]
+    fn a_selection_is_drawn_only_once_no_view_is_outstanding() {
+        let mut sync = two_workspaces();
+        sync.wanted.clear();
+        sync.submit(&select_tab(12), Some(1));
+        sync.reading.insert(2);
+        assert!(!sync.selection_is_ready());
+        sync.reading.clear();
+        assert!(sync.selection_is_ready());
+    }
+
+    #[test]
+    fn a_tab_the_window_opens_is_shown_once_the_server_lists_it() {
+        let mut sync = two_workspaces();
+        let token = sync.submit(&open_tab(2, 900, true), Some(2)).unwrap();
+        answered(&mut sync, token, &[(900, 23)], &[]);
+        assert_eq!(shown_in(&sync), at(1, 11));
+        server_shows(
+            &mut sync,
+            11,
+            1,
+            &[(1, &[11, 12], 11), (2, &[21, 22, 23], 23)],
+        );
+        assert_eq!(shown_in(&sync), at(2, 23));
+    }
+
+    #[test]
+    fn a_tab_opened_without_the_focus_or_by_another_window_is_not_shown() {
+        let mut sync = two_workspaces();
+        let token = sync.submit(&open_tab(1, 900, false), Some(1)).unwrap();
+        answered(&mut sync, token, &[(900, 13)], &[]);
+        server_shows(&mut sync, 11, 1, &[(1, &[11, 12, 13, 14], 14)]);
+        assert_eq!(shown_in(&sync), at(1, 11));
+    }
+
+    #[test]
+    fn a_tab_selected_after_another_was_opened_stays_shown() {
+        let mut sync = two_workspaces();
+        let token = sync.submit(&open_tab(1, 900, true), Some(1)).unwrap();
+        sync.submit(&select_tab(12), Some(1));
+        answered(&mut sync, token, &[(900, 13)], &[]);
+        server_shows(&mut sync, 11, 1, &[(1, &[11, 12, 13], 12)]);
+        assert_eq!(shown_in(&sync), at(1, 12));
+    }
+
+    #[test]
+    fn a_workspace_the_window_creates_is_read_and_then_shown() {
+        let mut sync = two_workspaces();
+        sync.wanted.clear();
+        let op = Op::CreateWorkspace {
+            workspace: paneflow_layout::NewWorkspace {
+                id: model_id(900),
+                title: String::new(),
+                cwd: String::new(),
+                space: None,
+                durable_id: None,
+                custom_buttons: Vec::new(),
+                managed_worktrees: Vec::new(),
+                tabs: Vec::new(),
+                active_tab: 0,
+            },
+            select: true,
+        };
+        let token = sync.submit(&op, Some(1)).unwrap();
+        answered(&mut sync, token, &[(900, 3)], &[]);
+        assert_eq!(sync.wanted, BTreeSet::from([3]));
+        server_shows(&mut sync, 11, 1, &[(1, &[11, 12], 11), (3, &[31], 31)]);
+        assert_eq!(shown_in(&sync), at(3, 31));
+    }
+
+    #[test]
+    fn a_tab_the_window_moves_is_followed_only_to_its_new_workspace() {
+        let mut sync = two_workspaces();
+        let op = Op::MoveTab {
+            tab: model_id(12),
+            workspace: model_id(2),
+            index: None,
+            before: None,
+            focus: true,
+        };
+        let token = sync.submit(&op, Some(2)).unwrap();
+        answered(&mut sync, token, &[], &[]);
+        assert_eq!(shown_in(&sync), at(1, 11));
+        server_shows(&mut sync, 11, 1, &[(1, &[11], 11), (2, &[21, 22, 12], 21)]);
+        assert_eq!(shown_in(&sync), at(2, 12));
+    }
+
+    #[test]
+    fn a_terminal_the_server_shows_this_window_is_followed_at_once_or_when_it_arrives() {
+        let mut sync = two_workspaces();
+        with_a_terminal(&mut sync, 2, 22, 500);
+        sync.follow(Awaited::Surface(500));
+        assert_eq!(shown_in(&sync), at(2, 22));
+        assert!(sync.selection_due);
+        sync.follow(Awaited::Surface(600));
+        assert_eq!(shown_in(&sync), at(2, 22));
+        sync.absorb_view(showing_tabs(1, 11, &[11, 12, 13], 13));
+        with_a_terminal(&mut sync, 1, 13, 600);
+        sync.settle_the_selection();
+        assert_eq!(shown_in(&sync), at(1, 13));
+    }
+
+    #[test]
+    fn a_pane_the_window_reopens_is_followed() {
+        let mut sync = two_workspaces();
+        let op = Op::UndoClose { tab: None };
+        let token = sync.submit(&op, Some(1)).unwrap();
+        answered(&mut sync, token, &[], &[2500]);
+        sync.absorb_view(showing_tabs(2, 11, &[21, 22, 23], 21));
+        with_a_terminal(&mut sync, 2, 23, 500);
+        sync.settle_the_selection();
+        assert_eq!(shown_in(&sync), at(2, 23));
+    }
+
+    #[test]
+    fn a_template_is_launched_after_the_tab_this_window_shows_is_selected_and_is_followed() {
+        let launch = Op::LaunchTemplate {
+            workspace: model_id(1),
+            root: a_new_pane(900, 901),
+            focus: None,
+            cwd: None,
+            undoable_for_secs: 0,
+        };
+        let asked = |sync: &LayoutSync| -> Vec<&str> {
+            sync.pending.values().map(|asked| asked.kind).collect()
+        };
+        let mut sync = two_workspaces();
+        choose(&mut sync, 1, 12);
+        let token = sync.submit(&launch, Some(1)).unwrap();
+        assert_eq!(asked(&sync), ["select_tab", "launch_template"]);
+        answered(&mut sync, token, &[(900, 1500), (901, 500)], &[]);
+        sync.absorb_view(showing_tabs(1, 11, &[11, 13], 13));
+        with_a_terminal(&mut sync, 1, 13, 500);
+        sync.settle_the_selection();
+        assert_eq!(shown_in(&sync), at(1, 13));
+
+        let mut follows_the_server = live();
+        server_shows(&mut follows_the_server, 10, 1, &[(1, &[11, 12], 11)]);
+        follows_the_server.submit(&launch, Some(1));
+        assert_eq!(asked(&follows_the_server), ["launch_template"]);
+    }
+
+    #[test]
+    fn closing_the_tab_an_independent_window_shows_moves_it_to_a_neighbour_at_once() {
+        let mut sync = independent();
+        server_shows(&mut sync, 10, 1, &[(1, &[11, 12, 13], 11)]);
+        choose(&mut sync, 1, 12);
+        sync.closing_tabs.insert(11);
+        assert!(!sync.closes_the_shown_tab());
+        assert_eq!(shown_in(&sync), at(1, 12));
+        sync.closing_tabs = BTreeSet::from([12]);
+        assert!(sync.closes_the_shown_tab());
+        assert_eq!(shown_in(&sync), at(1, 13));
     }
 
     #[test]

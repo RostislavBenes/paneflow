@@ -339,6 +339,7 @@ impl PaneFlowApp {
         self.settle_key_modes(cx);
         let mut mode_actions = Vec::new();
         let mut stopped_scripts = Vec::new();
+        let mut followed = None;
         if let Some(stream) = &self.lua_config.client_actions {
             for index in 0..DRAIN_MAX_PER_TICK {
                 let Some(frame) = stream.try_recv() else {
@@ -365,8 +366,11 @@ impl PaneFlowApp {
                         .lua_config
                         .window
                         .is_some_and(|handle| handle.window_id().as_u64() == id);
-                    if let Some(surface) = payload["surface_id"].as_u64().filter(|_| user && ours) {
-                        self.claim_shown_surface(surface, cx);
+                    if let Some(surface) = payload["surface_id"].as_u64().filter(|_| ours) {
+                        followed = Some(surface);
+                        if user {
+                            self.claim_shown_surface(surface, cx);
+                        }
                     }
                     continue;
                 }
@@ -408,6 +412,9 @@ impl PaneFlowApp {
                     });
                 }
             }
+        }
+        if let Some(surface) = followed {
+            self.follow_shown_surface(surface);
         }
         for stopped in stopped_scripts {
             self.notice_stopped_script(&stopped, cx);

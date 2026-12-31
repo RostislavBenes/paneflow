@@ -8,6 +8,7 @@ mod guard;
 mod navigate;
 mod project;
 mod select;
+mod selection;
 mod set_aside;
 mod stage;
 pub(crate) mod sync;
@@ -83,7 +84,7 @@ impl LayoutBridge {
             staged_surfaces: HashMap::new(),
             staged_workspaces: HashMap::new(),
             held: HashMap::new(),
-            sync: sync::LayoutSync::default(),
+            sync: sync::LayoutSync::for_this_window(),
             focus_sent: None,
             focus_awaits_a_close: false,
         }
@@ -618,6 +619,7 @@ impl PaneFlowApp {
                 Op::SetRatios { .. } => self.layout.submit_ratios(&wire),
                 _ => self.layout.submit(&wire),
             };
+            self.draw_a_changed_selection_soon();
             if matches!(wire, Op::CloseTab { .. }) {
                 self.render_layout_views(cx);
             }
