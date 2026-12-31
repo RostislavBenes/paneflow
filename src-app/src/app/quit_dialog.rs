@@ -209,6 +209,10 @@ impl PaneFlowApp {
         if self.quit_dialog.is_some() || self.session_exit_pending {
             return;
         }
+        if crate::instance::another_window_is_open() {
+            self.quit_keeping_sessions(cx);
+            return;
+        }
         let policy = self.cached_config.resolved_on_quit();
         let running = self.running_sessions(&self.live_session_targets(cx));
         let sessions = running.sessions;

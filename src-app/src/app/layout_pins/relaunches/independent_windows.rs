@@ -13,7 +13,7 @@ impl Bench<'_> {
         let windows = vec![self.first_window(), self.another_window()];
         if independent {
             for window in &windows {
-                self.act(window, |app, _| app.layout.sync.make_independent_for_test());
+                self.act(window, |app, _| app.layout.sync.become_independent());
             }
         }
         call(
@@ -319,5 +319,26 @@ fn a_shortcut_the_server_runs_moves_only_the_independent_window_it_was_typed_in(
             .act(|app, _, cx| app.process_lua_config_frames(cx));
         bench.place_in(&drawn) == alpha
     });
+    bench.close(windows);
+}
+
+#[gpui::test]
+fn a_window_that_becomes_independent_stays_where_it_is(cx: &mut TestAppContext) {
+    if super::super::ran_in_its_own_home(a_window_that_becomes_independent_stays_where_it_is) {
+        return;
+    }
+    let mut bench = Bench::open(cx);
+    let windows = bench.two_windows(false);
+    let (first, second) = (windows[0].clone(), windows[1].clone());
+    let (alpha, beta) = (bench.place_at(0, 0), bench.place_at(1, 0));
+    bench.act(&first, |app, cx| app.select_workspace_through_model(1, cx));
+    bench.everyone_catches_up(&windows, "both windows are in beta");
+    assert_eq!(bench.place_in(&first), beta);
+
+    bench.act(&first, |app, _| app.layout.sync.become_independent());
+    bench.act(&second, |app, cx| app.select_workspace_through_model(0, cx));
+    bench.everyone_catches_up(&windows, "second went to alpha");
+    assert_eq!(bench.place_in(&first), beta);
+    assert_eq!(bench.place_in(&second), alpha);
     bench.close(windows);
 }

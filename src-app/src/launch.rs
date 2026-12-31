@@ -141,6 +141,7 @@ fn cap_malloc_arenas() {
 fn cap_malloc_arenas() {}
 
 pub(crate) const MAIN_WINDOW_TITLE: &str = "Paneflow";
+const SECOND_WINDOW_SHIFT: gpui::Pixels = gpui::px(40.);
 
 #[cfg_attr(target_os = "macos", allow(clippy::needless_update))]
 fn main_window_titlebar() -> gpui::TitlebarOptions {
@@ -160,7 +161,10 @@ fn open_main_window<V: Render + 'static>(
     config: &paneflow_config::schema::PaneFlowConfig,
     mount: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
 ) -> anyhow::Result<()> {
-    let bounds = crate::window_state::initial_bounds(cx);
+    let mut bounds = crate::window_state::initial_bounds(cx);
+    if crate::instance::opened_by_another_window() {
+        bounds.origin += gpui::point(SECOND_WINDOW_SHIFT, SECOND_WINDOW_SHIFT);
+    }
     let decorations = match config.window_decorations.as_deref() {
         Some("server") => WindowDecorations::Server,
         Some("client") | None => WindowDecorations::Client,

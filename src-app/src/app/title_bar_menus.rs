@@ -23,6 +23,7 @@ enum MainMenuAction {
     NewTab,
     NewSession,
     NewWorkspace,
+    NewWindow,
     Settings,
     Documentation,
     WhatsNew,
@@ -63,6 +64,13 @@ fn anchored_menu<A: Clone + 'static>(
 }
 
 impl PaneFlowApp {
+    pub(crate) fn open_another_window(&mut self, cx: &mut Context<Self>) {
+        match crate::instance::open_another_window() {
+            Ok(()) => self.layout.sync.become_independent(),
+            Err(error) => self.show_toast(format!("Could not open a new window: {error}"), cx),
+        }
+    }
+
     pub(crate) fn open_documentation(&mut self, cx: &mut Context<Self>) {
         self.open_help_url(DOCUMENTATION_URL, cx);
     }
@@ -92,6 +100,7 @@ impl PaneFlowApp {
                     MainMenuAction::NewTab => this.handle_new_tab(&crate::NewTab, window, cx),
                     MainMenuAction::NewSession => this.start_session(window, cx),
                     MainMenuAction::NewWorkspace => this.create_workspace_with_picker(window, cx),
+                    MainMenuAction::NewWindow => this.open_another_window(cx),
                     MainMenuAction::Settings => this.open_settings_window(window, cx),
                     MainMenuAction::Documentation => this.open_help_url(DOCUMENTATION_URL, cx),
                     MainMenuAction::WhatsNew => this.open_help_url(RELEASES_URL, cx),
@@ -191,6 +200,11 @@ fn main_menu(sidebar_items: Vec<MenuItem<MainMenuAction>>) -> ActionMenu<MainMen
                 .mnemonic('o'),
         )
         .item(
+            MenuItem::new("New Window", MainMenuAction::NewWindow)
+                .icon(icon::FLOAT_PANE)
+                .mnemonic('i'),
+        )
+        .item(
             MenuItem::new("Settings", MainMenuAction::Settings)
                 .icon(icon::SETTINGS)
                 .mnemonic('s'),
@@ -268,6 +282,7 @@ mod tests {
             [
                 "New Session",
                 "Open Folder…",
+                "New Window",
                 "Settings",
                 "---",
                 "Help",

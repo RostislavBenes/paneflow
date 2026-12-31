@@ -754,9 +754,11 @@ impl LayoutSync {
         self.follow(opened);
     }
 
-    #[cfg(test)]
-    pub(crate) fn make_independent_for_test(&mut self) {
-        self.selection = Some(WindowSelection::default());
+    pub(crate) fn become_independent(&mut self) {
+        if self.selection.is_none() {
+            self.selection = Some(WindowSelection::default());
+            self.settle_the_selection();
+        }
     }
 
     fn chosen_tab(&self, workspace: u64) -> Option<u64> {

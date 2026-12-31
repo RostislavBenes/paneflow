@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use paneflow_api::methods::workspace::{ViewPane, WorkspaceView};
 use paneflow_layout::{NewNode, Op, Place};
 
-const INDEPENDENT_WINDOW_ENV: &str = "PANEFLOW_INDEPENDENT_WINDOW";
+use crate::instance::INDEPENDENT_WINDOW_ENV;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Awaited {

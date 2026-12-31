@@ -199,6 +199,40 @@ fn pin_a_waiting_window_with_a_live_session_still_asks_before_it_quits(cx: &mut 
 }
 
 #[gpui::test]
+fn pin_a_window_closes_without_stopping_anything_while_another_is_open(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(
+        pin_a_window_closes_without_stopping_anything_while_another_is_open,
+    ) {
+        return;
+    }
+    let (home, mut rig) = window(cx);
+    let pane = open_a_pane(&mut rig, false);
+    rig.act(|_, _, cx| {
+        pane.update(cx, |view, _| {
+            view.terminal.hosted = Some(crate::app::fake_host::hosted_session());
+            view.terminal.host_link = HostLinkState::Attached;
+        });
+    });
+    let other = std::fs::File::create(paneflow_home::window_lock_path_in(&home)).expect("a lock");
+    other.lock().expect("the other window holds the lock");
+    rig.act(|app, _, cx| {
+        app.cached_config.on_quit = Some(OnQuit::Ask);
+        app.request_quit(cx);
+        assert!(
+            app.quit_dialog.is_none(),
+            "one of two windows offers to stop the programs of the other"
+        );
+    });
+
+    drop(other);
+    rig.act(|app, _, cx| {
+        app.session_exit_pending = false;
+        app.request_quit(cx);
+        assert!(app.quit_dialog.is_some(), "the last window never asks");
+    });
+}
+
+#[gpui::test]
 fn pin_a_window_that_cannot_stop_everything_yet_says_so_before_it_quits(cx: &mut TestAppContext) {
     if super::ran_in_its_own_home(
         pin_a_window_that_cannot_stop_everything_yet_says_so_before_it_quits,
