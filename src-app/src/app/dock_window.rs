@@ -1,11 +1,18 @@
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, Styled, Window, WindowBounds, WindowHandle, WindowOptions,
-    div, prelude::FluentBuilder, px, size,
+    Action, AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Styled, Window,
+    WindowBounds, WindowHandle, WindowOptions, div, prelude::FluentBuilder, px, size,
 };
 
+use crate::app::diff_dock::DiffDockTab;
 use crate::window_chrome::csd;
-use crate::{OverlayHost, PaneFlowApp};
+use crate::{
+    DetachDiffDock, DiffNewFileTab, DiffNewTerminalTab, FontSizeDecrease, FontSizeIncrease,
+    FontSizeReset, NextTab, NextWorkspace, OpenFileFinder, OverlayHost, PaneFlowApp, PreviousTab,
+    Quit, SelectWorkspace1, SelectWorkspace2, SelectWorkspace3, SelectWorkspace4, SelectWorkspace5,
+    SelectWorkspace6, SelectWorkspace7, SelectWorkspace8, SelectWorkspace9, ToggleDiffDock,
+    ToggleFilesSidebar,
+};
 
 pub(crate) const DOCK_WINDOW_TITLE: &str = "Paneflow – Changes";
 const EMPTY_DOCK: &str = "Open a workspace to see its changes.";
@@ -16,6 +23,7 @@ const DOCK_WINDOW_MIN_HEIGHT: f32 = 320.;
 
 pub(crate) struct DockWindow {
     app: Entity<PaneFlowApp>,
+    focus: FocusHandle,
     moving: bool,
     #[cfg(target_os = "macos")]
     appearance: crate::window_chrome::system_blur::AppliedAppearance,
@@ -24,8 +32,27 @@ pub(crate) struct DockWindow {
 impl DockWindow {
     fn new(app: Entity<PaneFlowApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        cx.observe_window_activation(window, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.report_activity(window);
+            crate::terminal::blink::show_cursor(cx);
+            this.app.update(cx, |app, cx| {
+                if !window.is_window_active() {
+                    app.key_modes_left_by_the_window(cx);
+                }
+                cx.notify();
+            });
+            cx.notify();
+        })
+        .detach();
+        cx.on_focus_lost(window, |this, window, cx| {
+            match window.focus_lost_restore_target(cx) {
+                Some(ancestor) => window.focus(&ancestor, cx),
+                None => this
+                    .app
+                    .update(cx, |app, cx| app.focus_the_dock(window, cx)),
+            }
+        })
+        .detach();
         cx.observe_window_bounds(window, |_, _, cx| cx.notify())
             .detach();
         let closing = app.downgrade();
@@ -36,17 +63,93 @@ impl DockWindow {
             });
             true
         });
-        Self {
+        let this = Self {
             app,
+            focus: cx.focus_handle(),
             moving: false,
             #[cfg(target_os = "macos")]
             appearance: Default::default(),
-        }
+        };
+        this.report_activity(window);
+        this
     }
 
     fn touch(&self, cx: &mut Context<Self>) {
         self.app
             .update(cx, |app, cx| app.touch_window(OverlayHost::Dock, cx));
+    }
+
+    fn report_activity(&self, window: &Window) {
+        crate::agents::notifications::set_window_active(
+            window.window_handle().window_id(),
+            window.is_window_active(),
+        );
+    }
+
+    fn on<A: Action>(
+        &self,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut PaneFlowApp, &A, &mut Window, &mut Context<PaneFlowApp>) + 'static,
+    ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, action: &A, window, cx| {
+            this.app.update(cx, |app, cx| {
+                app.touch_window(OverlayHost::Dock, cx);
+                run(app, action, window, cx);
+            });
+        })
+    }
+
+    fn on_switch<A: Action>(
+        &self,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut PaneFlowApp, &A, &mut Window, &mut Context<PaneFlowApp>) + 'static,
+    ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+        self.on(cx, move |app, action: &A, window, cx| {
+            run(app, action, window, cx);
+            app.sync_files_sidebar_session(cx);
+            app.focus_the_dock(window, cx);
+        })
+    }
+
+    fn with_actions(&self, content: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        content
+            .on_action::<ToggleDiffDock>(self.on(cx, PaneFlowApp::handle_toggle_diff_dock))
+            .on_action::<DetachDiffDock>(self.on(cx, PaneFlowApp::handle_detach_diff_dock))
+            .on_action::<DiffNewFileTab>(self.on(cx, PaneFlowApp::handle_diff_new_file_tab))
+            .on_action::<DiffNewTerminalTab>(self.on(cx, PaneFlowApp::handle_diff_new_terminal_tab))
+            .on_action::<ToggleFilesSidebar>(self.on(cx, PaneFlowApp::handle_toggle_files_sidebar))
+            .on_action::<OpenFileFinder>(self.on(cx, PaneFlowApp::handle_open_file_finder))
+            .on_action::<FontSizeIncrease>(self.on(cx, |app, _, window, cx| {
+                if let Some(terminal) = app.focused_dock_terminal(window, cx) {
+                    terminal.update(cx, |view, cx| view.font_zoom_step(1., cx));
+                }
+            }))
+            .on_action::<FontSizeDecrease>(self.on(cx, |app, _, window, cx| {
+                if let Some(terminal) = app.focused_dock_terminal(window, cx) {
+                    terminal.update(cx, |view, cx| view.font_zoom_step(-1., cx));
+                }
+            }))
+            .on_action::<FontSizeReset>(self.on(cx, |app, _, window, cx| {
+                if let Some(terminal) = app.focused_dock_terminal(window, cx) {
+                    terminal.update(cx, |view, cx| view.font_zoom_reset(cx));
+                }
+            }))
+            .on_action::<NextTab>(self.on_switch(cx, PaneFlowApp::handle_next_tab))
+            .on_action::<PreviousTab>(self.on_switch(cx, PaneFlowApp::handle_previous_tab))
+            .on_action::<NextWorkspace>(self.on_switch(cx, PaneFlowApp::handle_next_workspace))
+            .on_action::<SelectWorkspace1>(self.on_switch(cx, PaneFlowApp::handle_ws1))
+            .on_action::<SelectWorkspace2>(self.on_switch(cx, PaneFlowApp::handle_ws2))
+            .on_action::<SelectWorkspace3>(self.on_switch(cx, PaneFlowApp::handle_ws3))
+            .on_action::<SelectWorkspace4>(self.on_switch(cx, PaneFlowApp::handle_ws4))
+            .on_action::<SelectWorkspace5>(self.on_switch(cx, PaneFlowApp::handle_ws5))
+            .on_action::<SelectWorkspace6>(self.on_switch(cx, PaneFlowApp::handle_ws6))
+            .on_action::<SelectWorkspace7>(self.on_switch(cx, PaneFlowApp::handle_ws7))
+            .on_action::<SelectWorkspace8>(self.on_switch(cx, PaneFlowApp::handle_ws8))
+            .on_action::<SelectWorkspace9>(self.on_switch(cx, PaneFlowApp::handle_ws9))
+            .on_action::<Quit>(self.on(cx, |app, _, _, cx| {
+                app.request_quit(cx);
+                app.raise_main_window(cx);
+            }))
     }
 
     fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -122,10 +225,12 @@ impl Render for DockWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title_bar = self.render_title_bar(window, cx);
         let ui = crate::theme::active_palette();
-        let (dock, overlays, backdrop) = self.app.update(cx, |app, cx| {
+        let (dock, overlays, badge, backdrop) = self.app.update(cx, |app, cx| {
             (
                 app.render_detached_diff_dock(window, cx),
                 app.render_shared_overlays(OverlayHost::Dock, ui, window, cx),
+                app.render_key_mode_badge(ui)
+                    .filter(|_| app.overlay_host == OverlayHost::Dock),
                 crate::window_chrome::frame_backdrop(&app.cached_config, window),
             )
         });
@@ -136,13 +241,27 @@ impl Render for DockWindow {
         } else {
             ui.title_bar_inactive_color
         };
-        let content = div()
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
+        let content = self
+            .with_actions(div(), cx)
+            .track_focus(&self.focus)
             .font_family("Geist")
             .size_full()
             .flex()
             .flex_col()
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.touch(cx)))
-            .capture_key_down(cx.listener(|this, _, _, cx| this.touch(cx)))
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                this.app.update(cx, |app, cx| {
+                    app.touch_window(OverlayHost::Dock, cx);
+                    app.handle_client_shortcut(event, window, cx);
+                });
+            }))
+            .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
+                this.app
+                    .update(cx, |app, cx| app.handle_client_key_up(event, cx));
+            }))
             .capture_any_mouse_up(|_, _, cx| {
                 if cx.has_active_drag() {
                     cx.defer(|cx| cx.refresh_windows());
@@ -150,7 +269,8 @@ impl Render for DockWindow {
             })
             .child(title_bar)
             .child(div().flex_1().min_h_0().w_full().child(dock))
-            .children(overlays);
+            .children(overlays)
+            .children(badge);
         csd::client_side_window_shell(
             content,
             window,
@@ -255,6 +375,52 @@ impl PaneFlowApp {
             cx.defer(move |cx| {
                 let _ = window.update(cx, |_, window, _| window.remove_window());
             });
+        }
+    }
+
+    pub(crate) fn is_dock_window(&self, window: &Window) -> bool {
+        self.diff_dock
+            .window
+            .is_some_and(|dock| dock.window_id() == window.window_handle().window_id())
+    }
+
+    pub(crate) fn dock_window_is_active(&self) -> bool {
+        self.diff_dock
+            .window
+            .is_some_and(|dock| crate::agents::notifications::is_window_active(dock.window_id()))
+    }
+
+    fn raise_main_window(&self, cx: &mut Context<Self>) {
+        if let Some(window) = self.lua_config.window {
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, _| window.activate_window());
+            });
+        }
+    }
+
+    fn focus_the_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_diff_tab(self.diff_dock.diff_active_tab, window, cx);
+    }
+
+    fn focused_dock_terminal(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Entity<crate::terminal::TerminalView>> {
+        match self
+            .diff_dock
+            .diff_tabs
+            .get(self.diff_dock.diff_active_tab)?
+        {
+            DiffDockTab::Terminal(terminal)
+                if terminal
+                    .read(cx)
+                    .focus_handle(cx)
+                    .contains_focused(window, cx) =>
+            {
+                Some(terminal.clone())
+            }
+            _ => None,
         }
     }
 

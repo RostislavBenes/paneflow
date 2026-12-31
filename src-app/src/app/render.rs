@@ -526,7 +526,8 @@ impl Render for PaneFlowApp {
         self.sync_window_title(window, cx);
         #[cfg(any(target_os = "macos", test))]
         self.sync_native_menu(window, cx);
-        self.mark_viewed_records_seen(window.is_window_active(), cx);
+        let in_front = window.is_window_active() || self.dock_window_is_active();
+        self.mark_viewed_records_seen(in_front, cx);
         self.withdraw_viewed_toasts(cx);
         if std::mem::take(&mut self.pending_palette_focus) {
             if let Some(palette) = self.pane_palette.as_mut() {

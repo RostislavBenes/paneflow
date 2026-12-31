@@ -267,12 +267,15 @@ fn in_space(space: Option<&str>, detail: Option<String>) -> String {
 impl PaneFlowApp {
     fn main_window_active(&self, cx: &App) -> bool {
         cx.windows().into_iter().any(|window| {
-            window.downcast::<PaneFlowApp>().is_some()
+            (window.downcast::<PaneFlowApp>().is_some()
+                || window
+                    .downcast::<super::dock_window::DockWindow>()
+                    .is_some())
                 && desktop::is_window_active(window.window_id())
         })
     }
 
-    fn surfaces_of_viewed_tab(&self, cx: &App) -> HashSet<u64> {
+    pub(crate) fn surfaces_of_viewed_tab(&self, cx: &App) -> HashSet<u64> {
         if !self.main_window_active(cx) || self.settings_section.is_some() {
             return HashSet::new();
         }

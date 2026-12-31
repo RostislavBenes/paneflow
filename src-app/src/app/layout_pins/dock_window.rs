@@ -443,3 +443,133 @@ fn quitting_brings_the_unsaved_question_to_the_main_window(cx: &mut TestAppConte
     assert!(dock.debug_bounds("unsaved-dialog").is_none());
     rig.act(|app, window, _| assert!(app.unsaved_dialog_focus.is_focused(window)));
 }
+
+#[gpui::test]
+fn dock_shortcuts_work_in_the_dock_window(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(dock_shortcuts_work_in_the_dock_window) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    open_second_tab(&mut rig);
+    show_previous_tab(&mut rig);
+    let mut dock = detach(&mut rig);
+    dock.dispatch_action(crate::DiffNewFileTab);
+    let first = rig.act(|app, _, _| {
+        assert!(matches!(
+            app.diff_dock.diff_tabs.as_slice(),
+            [DiffDockTab::PendingFile]
+        ));
+        app.diff_dock.owner
+    });
+
+    dock.dispatch_action(NextTab);
+    rig.act(|app, _, _| {
+        assert_eq!(app.workspaces[0].active_tab_idx(), 1);
+        assert_ne!(app.diff_dock.owner, first);
+        assert_eq!(app.diff_dock.owner, app.active_session_id());
+    });
+    dock.dispatch_action(PreviousTab);
+    rig.act(|app, _, _| assert_eq!(app.diff_dock.owner, first));
+
+    dock.dispatch_action(crate::DiffNewFileTab);
+    dock.dispatch_action(crate::DetachDiffDock);
+    assert_eq!(window_count(&mut rig), 1, "focus stayed in the dock window");
+}
+
+#[gpui::test]
+fn closing_a_pane_from_the_dock_window_is_ignored(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(closing_a_pane_from_the_dock_window_is_ignored) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    let mut dock = detach(&mut rig);
+    dock.dispatch_action(crate::ClosePane);
+    dock.dispatch_action(crate::SplitVertically);
+    rig.act(|app, _, _| assert_eq!(app.workspaces[0].collect_panes().len(), 1));
+}
+
+#[gpui::test]
+fn the_font_size_keys_change_the_terminal_in_the_dock_window(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(the_font_size_keys_change_the_terminal_in_the_dock_window) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    let beside = rig.terminal("a");
+    let mut dock = detach(&mut rig);
+    dock.dispatch_action(crate::DiffNewTerminalTab);
+    dock.dispatch_action(crate::FontSizeIncrease);
+    rig.act(|app, _, cx| {
+        let [DiffDockTab::Terminal(terminal)] = app.diff_dock.diff_tabs.as_slice() else {
+            panic!("the dock has one terminal");
+        };
+        assert!(terminal.read(cx).terminal.font_size_override.is_some());
+        assert!(
+            beside.read(cx).terminal.font_size_override.is_none(),
+            "the pane in the main window keeps its size"
+        );
+    });
+}
+
+#[gpui::test]
+fn an_active_dock_window_counts_as_paneflow_in_front(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(an_active_dock_window_counts_as_paneflow_in_front) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    let mut dock = detach(&mut rig);
+    crate::agents::notifications::forget_active_windows();
+    rig.act(|app, _, cx| assert!(app.surfaces_of_viewed_tab(cx).is_empty()));
+    rig.cx.update(|window, _| window.activate_window());
+    rig.cx.run_until_parked();
+    dock.update(|window, _| window.activate_window());
+    dock.run_until_parked();
+    let main = rig
+        .cx
+        .update(|window, _| window.window_handle().window_id());
+    crate::agents::notifications::set_window_active(main, false);
+    rig.act(|app, _, cx| assert!(!app.surfaces_of_viewed_tab(cx).is_empty()));
+}
+
+#[gpui::test]
+fn keys_pressed_in_the_dock_window_run_there(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(keys_pressed_in_the_dock_window_run_there) {
+        return;
+    }
+    let home = paneflow_home::paneflow_home().expect("a home");
+    let (app, cx) = super::lua::mount(cx);
+    let worker = crate::test_server::TestServer::start(&home);
+    cx.update(|_, cx| app.update(cx, |app, _| app.start_lua_config_stream()));
+    super::lua::pump_until(&app, cx, "the keymap", |app, _| {
+        app.lua_config_reachable() && app.shortcut_for_action("open_file_finder").is_some()
+    });
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.workspaces[0].cwd = home.display().to_string();
+            app.detach_diff_dock(cx);
+        });
+    });
+    cx.run_until_parked();
+    let window = cx
+        .update(|_, cx| app.read(cx).diff_dock.window)
+        .expect("the dock has its own window");
+    let mut dock = VisualTestContext::from_window(window.into(), cx);
+    dock.simulate_keystrokes("secondary-shift-e");
+    dock.simulate_keystrokes("secondary-p");
+    super::lua::pump_until(&app, cx, "the file finder in the dock window", |app, _| {
+        app.file_finder_shown_in(crate::OverlayHost::Dock)
+    });
+    cx.update(|_, cx| {
+        let app = app.read(cx);
+        assert_eq!(app.workspaces[0].collect_panes().len(), 1);
+        assert!(
+            app.toast_messages().is_empty(),
+            "a key without effect in this window says nothing: {:?}",
+            app.toast_messages()
+        );
+    });
+    worker.stop();
+}
