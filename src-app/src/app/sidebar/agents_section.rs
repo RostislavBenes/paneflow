@@ -1540,6 +1540,11 @@ impl PaneFlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.moved_to_the_main_window(window, cx, move |app, window, cx| {
+            app.focus_agent_surface(surface_id, window, cx);
+        }) {
+            return;
+        }
         let Some((workspace_idx, pane, surface_idx)) =
             agent_surface_location(&self.workspaces, surface_id, cx)
         else {

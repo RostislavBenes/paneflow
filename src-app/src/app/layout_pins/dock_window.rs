@@ -573,3 +573,126 @@ fn keys_pressed_in_the_dock_window_run_there(cx: &mut TestAppContext) {
     });
     worker.stop();
 }
+
+fn open_file(rig: &mut Rig<'_>, name: &str) -> gpui::Entity<CodeView> {
+    let path = std::path::PathBuf::from(name);
+    rig.act(|app, _, cx| {
+        let view = cx.new(|cx| CodeView::ready_for_test(path, "fn main() {}\n", cx));
+        app.diff_dock
+            .diff_tabs
+            .push(DiffDockTab::File(view.clone()));
+        let index = app.diff_dock.diff_tabs.len() - 1;
+        app.select_diff_tab(index, cx);
+        view
+    })
+}
+
+fn has_focus(cx: &mut VisualTestContext, view: &gpui::Entity<CodeView>) -> bool {
+    cx.update(|window, cx| {
+        gpui::Focusable::focus_handle(view.read(cx), cx).contains_focused(window, cx)
+    })
+}
+
+#[gpui::test]
+fn a_file_opened_from_the_main_window_brings_the_dock_window_forward(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(a_file_opened_from_the_main_window_brings_the_dock_window_forward)
+    {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    let mut dock = detach(&mut rig);
+    let view = open_file(&mut rig, "/repo/a.rs");
+    rig.cx.update(|window, _| window.activate_window());
+    rig.cx.run_until_parked();
+    rig.act(|app, window, cx| app.open_diff_file_tab("/repo/a.rs".into(), window, cx));
+    assert!(dock.update(|window, _| window.is_window_active()));
+    assert!(has_focus(&mut dock, &view));
+}
+
+#[gpui::test]
+fn an_agent_chosen_in_the_dock_window_is_focused_in_the_main_window(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(an_agent_chosen_in_the_dock_window_is_focused_in_the_main_window)
+    {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    let terminal = rig.terminal("a");
+    let mut dock = detach(&mut rig);
+    dock.update(|window, _| window.activate_window());
+    rig.cx.update(|window, cx| window.blur(cx));
+    dock.update(|window, cx| {
+        let surface = terminal.read(cx).surface_id();
+        rig.app
+            .update(cx, |app, cx| app.focus_agent_surface(surface, window, cx));
+    });
+    dock.run_until_parked();
+    rig.cx.update(|window, cx| {
+        assert!(window.is_window_active());
+        assert!(gpui::Focusable::focus_handle(terminal.read(cx), cx).contains_focused(window, cx));
+    });
+}
+
+#[gpui::test]
+fn the_dock_window_keeps_the_keyboard_when_the_tab_changes(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(the_dock_window_keeps_the_keyboard_when_the_tab_changes) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    open_second_tab(&mut rig);
+    let mut dock = detach(&mut rig);
+    let second = open_file(&mut rig, "/repo/second.rs");
+    show_previous_tab(&mut rig);
+    let first = open_file(&mut rig, "/repo/first.rs");
+    dock.update(|window, cx| {
+        rig.app
+            .update(cx, |app, cx| app.focus_diff_tab(0, window, cx));
+    });
+    dock.run_until_parked();
+    assert!(has_focus(&mut dock, &first));
+    show_next_tab(&mut rig);
+    dock.run_until_parked();
+    assert!(has_focus(&mut dock, &second));
+}
+
+#[gpui::test]
+fn a_new_dock_window_takes_keys_for_its_choices(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(a_new_dock_window_takes_keys_for_its_choices) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    let mut dock = detach(&mut rig);
+    dock.simulate_keystrokes("f");
+    rig.act(|app, _, _| {
+        assert!(matches!(
+            app.diff_dock.diff_tabs.as_slice(),
+            [DiffDockTab::PendingFile]
+        ));
+    });
+}
+
+#[gpui::test]
+fn a_tab_only_visited_while_detached_is_not_saved_as_open(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(a_tab_only_visited_while_detached_is_not_saved_as_open) {
+        return;
+    }
+    let mut rig = Rig::mount(cx);
+    rig.workspace("alpha");
+    open_second_tab(&mut rig);
+    show_previous_tab(&mut rig);
+    open_dock_with_a_file_tab(&mut rig);
+    rig.act(|app, _, cx| app.mark_diff_dock_detached(cx));
+    let saved_open = |rig: &mut Rig<'_>| {
+        rig.act(|app, _, cx| {
+            let owner = app.diff_dock.owner.expect("a shown tab");
+            app.dock_session_for_tab(owner, "/repo", false, cx)
+                .is_some_and(|session| session.open)
+        })
+    };
+    assert!(saved_open(&mut rig));
+    show_next_tab(&mut rig);
+    assert!(!saved_open(&mut rig));
+}

@@ -1,7 +1,8 @@
 use gpui::{
-    Action, AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Styled, Window,
-    WindowBounds, WindowHandle, WindowOptions, div, prelude::FluentBuilder, px, size,
+    Action, AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity,
+    FocusHandle, Focusable as _, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Render, Styled, Window, WindowBounds, WindowControlArea, WindowHandle, WindowOptions, div,
+    prelude::FluentBuilder, px, size,
 };
 
 use crate::app::diff_dock::DiffDockTab;
@@ -45,7 +46,10 @@ impl DockWindow {
         })
         .detach();
         cx.on_focus_lost(window, |this, window, cx| {
-            match window.focus_lost_restore_target(cx) {
+            let survivor = window
+                .focus_lost_restore_target(cx)
+                .filter(|ancestor| *ancestor != this.focus);
+            match survivor {
                 Some(ancestor) => window.focus(&ancestor, cx),
                 None => this
                     .app
@@ -173,6 +177,7 @@ impl DockWindow {
             .flatten();
         div()
             .id("dock-window-title-bar")
+            .window_control_area(WindowControlArea::Drag)
             .flex_none()
             .w_full()
             .h(height)
@@ -183,7 +188,7 @@ impl DockWindow {
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, _| {
                     this.moving = event.click_count == 1;
-                    if event.click_count == 2 {
+                    if event.click_count == 2 && !cfg!(target_os = "windows") {
                         window.zoom_window();
                     }
                 }),
@@ -306,6 +311,20 @@ fn open_dock_window(
     })
 }
 
+fn run_in_front(
+    window: AnyWindowHandle,
+    run: impl FnOnce(&mut PaneFlowApp, &mut Window, &mut Context<PaneFlowApp>) + 'static,
+    cx: &mut Context<PaneFlowApp>,
+) {
+    let app = cx.entity();
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |_, window, cx| {
+            window.activate_window();
+            app.update(cx, |app, cx| run(app, window, cx));
+        });
+    });
+}
+
 impl PaneFlowApp {
     pub(crate) fn detach_diff_dock(&mut self, cx: &mut Context<Self>) {
         if self.diff_dock.detached {
@@ -335,7 +354,7 @@ impl PaneFlowApp {
                     cx.defer(move |cx| {
                         let _ = window.update(cx, |_, window, cx| {
                             app.update(cx, |app, cx| {
-                                app.focus_diff_tab(app.diff_dock.diff_active_tab, window, cx);
+                                app.focus_the_dock(window, cx);
                             });
                         });
                     });
@@ -399,7 +418,43 @@ impl PaneFlowApp {
     }
 
     fn focus_the_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_diff_tab(self.diff_dock.diff_active_tab, window, cx);
+        if self.diff_dock_picker_shown() {
+            window.focus(&self.diff_dock.picker_focus, cx);
+        } else {
+            self.focus_diff_tab(self.diff_dock.diff_active_tab, window, cx);
+        }
+    }
+
+    pub(crate) fn moved_to_the_dock_window(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> bool {
+        let Some(dock) = self.diff_dock.window else {
+            return false;
+        };
+        if !self.diff_dock.detached || self.is_dock_window(window) {
+            return false;
+        }
+        run_in_front(dock.into(), run, cx);
+        true
+    }
+
+    pub(crate) fn moved_to_the_main_window(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> bool {
+        let Some(main) = self.lua_config.window else {
+            return false;
+        };
+        if !self.is_dock_window(window) {
+            return false;
+        }
+        run_in_front(main, run, cx);
+        true
     }
 
     fn focused_dock_terminal(

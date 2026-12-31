@@ -153,12 +153,12 @@ impl PaneFlowApp {
         )
         .detach();
 
-        let focus = terminal.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
         self.diff_dock
             .diff_tabs
             .push(DiffDockTab::Terminal(terminal));
-        self.select_diff_tab(self.diff_dock.diff_tabs.len() - 1, cx);
+        let index = self.diff_dock.diff_tabs.len() - 1;
+        self.focus_diff_tab(index, window, cx);
+        self.select_diff_tab(index, cx);
     }
 
     pub(crate) fn open_diff_file_tab(
@@ -336,6 +336,11 @@ impl PaneFlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.moved_to_the_dock_window(window, cx, move |app, window, cx| {
+            app.focus_diff_tab(index, window, cx);
+        }) {
+            return;
+        }
         let focus = match self.diff_dock.diff_tabs.get(index) {
             Some(DiffDockTab::File(view)) => Some(view.read(cx).focus_handle(cx)),
             Some(DiffDockTab::Terminal(terminal)) => Some(terminal.read(cx).focus_handle(cx)),

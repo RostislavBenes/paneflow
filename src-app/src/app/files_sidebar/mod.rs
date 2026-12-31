@@ -104,6 +104,11 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn focus_files_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.moved_to_the_dock_window(window, cx, |app, window, cx| {
+            app.focus_files_sidebar(window, cx);
+        }) {
+            return;
+        }
         self.files_sidebar
             .read(cx)
             .focus_handle(cx)

@@ -196,7 +196,9 @@ impl PaneFlowApp {
             return dock_session_from(
                 Self::dock_entries(&self.diff_dock.diff_tabs, root, cx),
                 self.diff_dock.diff_active_tab,
-                self.diff_dock.open,
+                self.diff_dock
+                    .open_before_detached
+                    .unwrap_or(self.diff_dock.open),
                 tree,
             );
         }
