@@ -785,7 +785,13 @@ that opens the dock from the chrome: pane headers carry none. It holds the
 resting tint while the dock is open. Its tooltip reads `Show Changes dock`
 or `Hide Changes dock`. It opens the dock on the active tab's checkout and
 always closes an open dock; `toggle_diff_dock` (`Cmd/Ctrl+Alt+B`) and the
-command palette run the same toggle. It is absent in Settings and when no
+command palette run the same toggle. A right click opens a menu at the
+pointer with `Open in Separate Window`, which moves the dock into its own
+window with a title bar, no resize handle and no maximize button. That window
+shows the dock of the tab active in the main window. While it is open the
+tooltip reads `Show Changes window`, a click raises the window, and the menu
+and a button at the end of the dock's tab strip offer `Return to Main
+Window`, as does closing the window. The toggle is absent in Settings and when no
 workspace is shown. In Rounded, while the panes rise into the title row
 (see 4), the caption controls sit in the window controls card instead, with
 the diff dock toggle outside it, 8 px to its left and centered on the pane

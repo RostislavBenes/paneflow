@@ -288,14 +288,17 @@ impl PaneFlowApp {
             .collect();
         let live = self.diff_dock.owner == Some(tab_id)
             && self.diff_dock.diff_tabs.is_empty()
-            && !self.diff_dock.open;
+            && (!self.diff_dock.open || self.diff_dock.detached);
         if live {
             let has_tabs = !tabs.is_empty();
             self.diff_dock.diff_tabs = tabs;
             self.diff_dock.diff_active_tab = plan.active;
             self.diff_dock.picker = !has_tabs;
             self.diff_dock.picked = has_tabs;
-            if open {
+            if self.diff_dock.detached {
+                self.diff_dock.open_before_detached = Some(open);
+            }
+            if open || self.diff_dock.detached {
                 let cwd = self.active_checkout().unwrap_or_default();
                 self.open_diff_dock_panel(cwd, cx);
                 self.diff_dock.reveal_animation = None;
@@ -430,7 +433,11 @@ impl PaneFlowApp {
 
     fn park_live_diff_dock(&mut self, owner: Option<u64>, cx: &mut Context<Self>) {
         let slot = DiffDockSlot {
-            open: self.diff_dock.open,
+            open: self
+                .diff_dock
+                .open_before_detached
+                .take()
+                .unwrap_or(self.diff_dock.open),
             picker: self.diff_dock.picker,
             picked: self.diff_dock.picked,
             tabs: std::mem::take(&mut self.diff_dock.diff_tabs),
@@ -468,6 +475,10 @@ impl PaneFlowApp {
 
     fn restore_diff_dock(&mut self, session_id: Option<u64>, cx: &mut Context<Self>) {
         let Some(slot) = session_id.and_then(|id| self.diff_dock.parked.remove(&id)) else {
+            if self.diff_dock.detached && session_id.is_some() {
+                self.diff_dock.open_before_detached = Some(false);
+                self.open_diff_dock_on_the_shown_tab(cx);
+            }
             return;
         };
         let rescued = std::mem::take(&mut self.diff_dock.diff_tabs);
@@ -483,7 +494,11 @@ impl PaneFlowApp {
             .map(|data| data.cwd.clone())
             .filter(|cwd| !cwd.is_empty());
         self.diff_dock.data = slot.data;
-        if slot.open {
+        if self.diff_dock.detached {
+            self.diff_dock.open_before_detached = Some(slot.open);
+            self.diff_dock.picker = !self.diff_dock.picked;
+        }
+        if slot.open || self.diff_dock.detached {
             let cwd = cwd.or_else(|| self.active_checkout()).unwrap_or_default();
             self.open_diff_dock_panel(cwd, cx);
             self.diff_dock.reveal_animation = None;
@@ -514,11 +529,21 @@ impl PaneFlowApp {
         if !self.diff_dock_toggle_available() {
             return;
         }
+        if self.diff_dock.detached {
+            self.raise_dock_window(cx);
+            return;
+        }
         if self.diff_dock.open {
             self.dismiss_diff_dock_panel(cx);
             self.save_session(cx);
             return;
         }
+        self.open_diff_dock_on_the_shown_tab(cx);
+        self.diff_dock.picker_focus_pending = self.diff_dock.picker;
+        self.save_session(cx);
+    }
+
+    fn open_diff_dock_on_the_shown_tab(&mut self, cx: &mut Context<Self>) {
         let Some(cwd) = self
             .active_checkout()
             .or_else(|| self.active_workspace().map(|ws| ws.cwd.clone()))
@@ -526,9 +551,36 @@ impl PaneFlowApp {
             return;
         };
         self.diff_dock.picker = !self.diff_dock.picked;
-        self.diff_dock.picker_focus_pending = self.diff_dock.picker;
         self.open_diff_dock_panel(cwd, cx);
+        if self.diff_dock.detached {
+            self.diff_dock.reveal_animation = None;
+        }
+    }
+
+    pub(crate) fn mark_diff_dock_detached(&mut self, cx: &mut Context<Self>) {
+        self.sync_diff_dock_session(cx);
+        self.diff_dock.detached = true;
+        self.diff_dock.open_before_detached = Some(true);
+        self.diff_dock.maximized = None;
+        self.diff_dock.maximize_animation = None;
+        self.diff_dock.focus_after_restore = None;
+        self.diff_dock.reveal_animation = None;
+        self.diff_dock.resize = None;
+        self.diff_dock.title_bar_zone_left = None;
+        self.diff_dock.picker_focus_return = None;
+        if !self.diff_dock.open {
+            self.open_diff_dock_on_the_shown_tab(cx);
+        }
         self.save_session(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn mark_diff_dock_attached(&mut self, cx: &mut Context<Self>) {
+        self.diff_dock.detached = false;
+        self.diff_dock.open_before_detached = None;
+        self.diff_dock.picker_focus_return = None;
+        self.save_session(cx);
+        cx.notify();
     }
 
     pub(crate) fn handle_toggle_diff_dock_maximize(
@@ -548,6 +600,9 @@ impl PaneFlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.diff_dock.detached {
+            return;
+        }
         self.diff_dock.resize = None;
         let now = std::time::Instant::now();
         let full = self.diff_dock.pane_grid_width.get();
@@ -671,20 +726,52 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn diff_dock_visible(&self) -> bool {
-        self.diff_dock.open && self.settings_section.is_none()
+        self.diff_dock.open && (self.diff_dock.detached || self.settings_section.is_none())
+    }
+
+    pub(crate) fn diff_dock_in_main(&self) -> bool {
+        !self.diff_dock.detached && self.diff_dock_visible()
     }
 
     pub(crate) fn diff_dock_beside_grid(&self) -> bool {
-        self.diff_dock_visible() || self.diff_dock_closing()
+        self.diff_dock_in_main() || self.diff_dock_closing()
     }
 
     fn diff_dock_closing(&self) -> bool {
         !self.diff_dock.open
+            && !self.diff_dock.detached
             && self.settings_section.is_none()
             && self
                 .diff_dock
                 .reveal_animation
                 .is_some_and(|animation| animation.to_width == 0.)
+    }
+
+    pub(crate) fn dock_pointer_events(row: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        row.on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _w, cx| {
+            if this.diff_dock.h_scroll_drag.is_some() {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    this.drag_diff_dock_h_scrollbar(event.position.x, cx);
+                } else {
+                    this.end_diff_dock_h_scrollbar_drag(cx);
+                }
+            } else if this.diff_dock.resize.is_some() {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    this.drag_diff_dock_resize(f32::from(event.position.x), cx);
+                } else {
+                    this.end_diff_dock_resize(cx);
+                }
+            } else {
+                this.update_diff_dock_hover(event.position, cx);
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _e: &gpui::MouseUpEvent, _w, cx| {
+                this.end_diff_dock_h_scrollbar_drag(cx);
+                this.end_diff_dock_resize(cx);
+            }),
+        )
     }
 
     pub(crate) fn wrap_cli_diff_dock(
@@ -700,12 +787,15 @@ impl PaneFlowApp {
             header_trailing_inset,
             toolbar_clearance,
         } = slot;
+        self.sync_files_sidebar_session(cx);
+        if self.diff_dock.detached {
+            return body;
+        }
         self.diff_dock.header_trailing_inset = header_trailing_inset;
         self.diff_dock.toolbar_clearance = toolbar_clearance;
-        self.sync_files_sidebar_session(cx);
         let files_progress = self.rendered_files_sidebar_progress(window, cx);
         self.diff_dock.title_bar_zone_left = None;
-        if !self.diff_dock_visible() && !self.diff_dock_closing() {
+        if !self.diff_dock_beside_grid() {
             return body;
         }
         let flush_shell = self.flush_shell();
@@ -734,34 +824,7 @@ impl PaneFlowApp {
             bottom: true,
             left: grid == PaneGridLayout::Hidden,
         });
-        div()
-            .size_full()
-            .flex()
-            .flex_row()
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _w, cx| {
-                if this.diff_dock.h_scroll_drag.is_some() {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        this.drag_diff_dock_h_scrollbar(event.position.x, cx);
-                    } else {
-                        this.end_diff_dock_h_scrollbar_drag(cx);
-                    }
-                } else if this.diff_dock.resize.is_some() {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        this.drag_diff_dock_resize(f32::from(event.position.x), cx);
-                    } else {
-                        this.end_diff_dock_resize(cx);
-                    }
-                } else {
-                    this.update_diff_dock_hover(event.position, cx);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _e: &gpui::MouseUpEvent, _w, cx| {
-                    this.end_diff_dock_h_scrollbar_drag(cx);
-                    this.end_diff_dock_resize(cx);
-                }),
-            )
+        Self::dock_pointer_events(div().size_full().flex().flex_row(), cx)
             .map(|row| match grid {
                 PaneGridLayout::Flex => row.child(
                     div()

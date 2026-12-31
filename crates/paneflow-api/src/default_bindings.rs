@@ -553,6 +553,7 @@ pub fn context_for(action: &str) -> Option<Option<&'static str>> {
         | "fork_conversation"
         | "check_for_updates"
         | "clone_repository"
+        | "detach_diff_dock"
         | crate::methods::config::ENTER_MODE
         | crate::methods::config::EXIT_MODE
         | crate::methods::config::EXIT_ALL_MODES => Some(None),

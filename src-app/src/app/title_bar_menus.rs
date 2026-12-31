@@ -79,6 +79,32 @@ impl PaneFlowApp {
         self.open_external_url(url.to_string(), cx);
     }
 
+    pub(crate) fn render_diff_dock_menu(
+        &self,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let handlers = self.menu_handlers(
+            cx,
+            |this, action: &DiffDockMenuAction, _, cx| {
+                this.diff_dock_menu_open = None;
+                match action {
+                    DiffDockMenuAction::Move => this.move_diff_dock(cx),
+                }
+            },
+            |this| this.diff_dock_menu_open = None,
+        );
+        anchored_menu(
+            "diff-dock-menu",
+            diff_dock_menu(self.diff_dock.detached),
+            anchor,
+            handlers,
+            window,
+            cx,
+        )
+    }
+
     pub(crate) fn render_title_bar_menu(
         &self,
         anchor: Point<Pixels>,
@@ -187,6 +213,26 @@ impl PaneFlowApp {
     }
 }
 
+pub(crate) const OPEN_IN_SEPARATE_WINDOW: &str = "Open in Separate Window";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffDockMenuAction {
+    Move,
+}
+
+fn diff_dock_menu(detached: bool) -> ActionMenu<DiffDockMenuAction> {
+    let label = if detached {
+        crate::app::diff_dock::RETURN_TO_MAIN_WINDOW
+    } else {
+        OPEN_IN_SEPARATE_WINDOW
+    };
+    ActionMenu::new().item(
+        MenuItem::new(label, DiffDockMenuAction::Move)
+            .icon(icon::FLOAT_PANE)
+            .mnemonic('w'),
+    )
+}
+
 fn main_menu(sidebar_items: Vec<MenuItem<MainMenuAction>>) -> ActionMenu<MainMenuAction> {
     ActionMenu::new()
         .item(
@@ -263,7 +309,7 @@ fn help_menu() -> ActionMenu<MainMenuAction> {
 mod tests {
     use super::*;
 
-    fn outline(menu: &ActionMenu<MainMenuAction>) -> Vec<String> {
+    fn outline<A: Clone + 'static>(menu: &ActionMenu<A>) -> Vec<String> {
         use crate::ui_primitives::action_menu::MenuEntry;
         menu.entries()
             .iter()
@@ -301,5 +347,11 @@ mod tests {
                 "System Info…",
             ]
         );
+    }
+
+    #[test]
+    fn the_dock_menu_offers_the_move_that_applies() {
+        assert_eq!(outline(&diff_dock_menu(false)), ["Open in Separate Window"]);
+        assert_eq!(outline(&diff_dock_menu(true)), ["Return to Main Window"]);
     }
 }

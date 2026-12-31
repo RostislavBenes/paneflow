@@ -460,6 +460,7 @@ impl PaneFlowApp {
             pr_states: crate::app::pull_request::PrStates::default(),
             sidebar_customize_menu_open: false,
             title_bar_customize_menu: None,
+            diff_dock_menu_open: None,
             activity: std::cell::RefCell::default(),
             status_alerts: Default::default(),
             sidebar_space_menu_open: false,
@@ -577,6 +578,9 @@ impl PaneFlowApp {
             telemetry_enabled_last,
             diff_dock: crate::DiffDockState {
                 open: false,
+                detached: false,
+                open_before_detached: None,
+                window: None,
                 data: None,
                 collapsed: std::collections::HashSet::new(),
                 expanded_folds: std::collections::HashSet::new(),

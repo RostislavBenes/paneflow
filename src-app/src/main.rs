@@ -152,6 +152,9 @@ struct SelfUpdateState {
 
 struct DiffDockState {
     pub(crate) open: bool,
+    pub(crate) detached: bool,
+    pub(crate) open_before_detached: Option<bool>,
+    pub(crate) window: Option<gpui::WindowHandle<crate::app::dock_window::DockWindow>>,
     pub(crate) data: Option<crate::app::diff_dock::DiffDockData>,
     pub(crate) collapsed: std::collections::HashSet<String>,
     pub(crate) expanded_folds: std::collections::HashSet<String>,
@@ -330,6 +333,7 @@ struct PaneFlowApp {
     pub(crate) pr_states: crate::app::pull_request::PrStates,
     pub(crate) sidebar_customize_menu_open: bool,
     title_bar_customize_menu: Option<Point<Pixels>>,
+    diff_dock_menu_open: Option<Point<Pixels>>,
     pub(crate) activity: std::cell::RefCell<crate::app::activity::ActivityView>,
     pub(crate) status_alerts: crate::app::status_alerts::StatusAlerts,
     pub(crate) sidebar_space_menu_open: bool,

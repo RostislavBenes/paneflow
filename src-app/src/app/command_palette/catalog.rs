@@ -1181,6 +1181,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         kind: Kind::Action("toggle_diff_dock_maximize"),
     },
     Command {
+        label: "Open the Changes dock in a separate window",
+        icon: Some("icons/palette/layout-two-column.svg"),
+        keywords: "diff git review detach monitor screen return",
+        needs: Needs::Workspace,
+        section: Section::Workspaces,
+        kind: Kind::Action("detach_diff_dock"),
+    },
+    Command {
         label: "Changes dock: open a file tab",
         icon: Some("icons/palette/file-add.svg"),
         keywords: "diff git editor",

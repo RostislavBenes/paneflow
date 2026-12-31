@@ -1,0 +1,293 @@
+use std::time::{Duration, Instant};
+
+use gpui::{AppContext as _, EntityInputHandler as _, TestAppContext, VisualTestContext};
+use paneflow_config::schema::TerminalSurfaceProfile;
+
+use super::Rig;
+use crate::app::diff_dock::DiffDockTab;
+use crate::app::diff_dock::code::view::CodeView;
+use crate::app::workspace_ops::SurfaceLaunch;
+use crate::{NextTab, PreviousTab};
+
+fn open_second_tab(rig: &mut Rig<'_>) {
+    rig.act(|app, window, cx| {
+        app.open_tab_with_surface(
+            0,
+            TerminalSurfaceProfile::Normal,
+            SurfaceLaunch::default(),
+            window,
+            cx,
+        )
+    });
+}
+
+fn show_next_tab(rig: &mut Rig<'_>) {
+    rig.act(|app, window, cx| {
+        app.handle_next_tab(&NextTab, window, cx);
+        app.sync_diff_dock_session(cx);
+    });
+}
+
+fn show_previous_tab(rig: &mut Rig<'_>) {
+    rig.act(|app, window, cx| {
+        app.handle_previous_tab(&PreviousTab, window, cx);
+        app.sync_diff_dock_session(cx);
+    });
+}
+
+fn open_dock_with_a_file_tab(rig: &mut Rig<'_>) {
+    rig.act(|app, _, cx| {
+        app.sync_diff_dock_session(cx);
+        app.diff_dock.diff_tabs.push(DiffDockTab::PendingFile);
+        app.diff_dock.picked = true;
+        app.toggle_diff_dock(cx);
+    });
+}
+
+#[gpui::test]
+fn a_detached_dock_leaves_the_main_window(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(a_detached_dock_leaves_the_main_window) {
+        return;
+    }
+    let mut rig = Rig::mount(cx);
+    rig.workspace("alpha");
+    open_dock_with_a_file_tab(&mut rig);
+    rig.act(|app, _, cx| {
+        app.mark_diff_dock_detached(cx);
+        assert!(app.diff_dock_visible());
+        assert!(!app.diff_dock_in_main());
+        assert!(!app.diff_dock_beside_grid());
+
+        app.mark_diff_dock_attached(cx);
+        assert!(app.diff_dock_visible());
+        assert!(app.diff_dock_in_main());
+        assert!(app.diff_dock_beside_grid());
+    });
+}
+
+#[gpui::test]
+fn a_detached_dock_follows_the_shown_tab(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(a_detached_dock_follows_the_shown_tab) {
+        return;
+    }
+    let mut rig = Rig::mount(cx);
+    rig.workspace("alpha");
+    open_second_tab(&mut rig);
+    show_previous_tab(&mut rig);
+    open_dock_with_a_file_tab(&mut rig);
+    let first = rig.act(|app, _, cx| {
+        app.mark_diff_dock_detached(cx);
+        app.diff_dock.owner
+    });
+
+    show_next_tab(&mut rig);
+    rig.act(|app, _, _| {
+        assert_ne!(app.diff_dock.owner, first);
+        assert_eq!(app.diff_dock.owner, app.active_session_id());
+        assert!(app.diff_dock_visible(), "the window stays in use");
+        assert!(
+            app.diff_dock_picker_shown(),
+            "a new dock offers its surfaces"
+        );
+    });
+
+    show_previous_tab(&mut rig);
+    rig.act(|app, _, _| {
+        assert_eq!(app.diff_dock.owner, first);
+        assert!(matches!(
+            app.diff_dock.diff_tabs.as_slice(),
+            [DiffDockTab::PendingFile]
+        ));
+        assert!(!app.diff_dock_picker_shown());
+    });
+}
+
+#[gpui::test]
+fn a_tab_only_visited_while_detached_does_not_keep_the_dock_open(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(a_tab_only_visited_while_detached_does_not_keep_the_dock_open) {
+        return;
+    }
+    let mut rig = Rig::mount(cx);
+    rig.workspace("alpha");
+    open_second_tab(&mut rig);
+    show_previous_tab(&mut rig);
+    open_dock_with_a_file_tab(&mut rig);
+    rig.act(|app, _, cx| app.mark_diff_dock_detached(cx));
+    show_next_tab(&mut rig);
+    show_previous_tab(&mut rig);
+    rig.act(|app, _, cx| {
+        app.mark_diff_dock_attached(cx);
+        assert!(app.diff_dock_in_main());
+    });
+    show_next_tab(&mut rig);
+    rig.act(|app, _, _| assert!(!app.diff_dock.open));
+    show_previous_tab(&mut rig);
+    rig.act(|app, _, _| assert!(app.diff_dock.open));
+}
+
+#[gpui::test]
+fn reattaching_keeps_an_unsaved_file(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(reattaching_keeps_an_unsaved_file) {
+        return;
+    }
+    let mut rig = Rig::mount(cx);
+    rig.workspace("alpha");
+    rig.act(|app, window, cx| {
+        app.sync_diff_dock_session(cx);
+        let view =
+            cx.new(|cx| CodeView::ready_for_test("/repo/dirty.rs".into(), "fn main() {}\n", cx));
+        view.update(cx, |view, cx| {
+            view.replace_text_in_range(None, "edited ", window, cx);
+        });
+        app.diff_dock.diff_tabs.push(DiffDockTab::File(view));
+        app.diff_dock.picked = true;
+        app.toggle_diff_dock(cx);
+        app.mark_diff_dock_detached(cx);
+        app.mark_diff_dock_attached(cx);
+        assert_eq!(app.all_unsaved_views(cx).len(), 1);
+        assert!(app.unsaved_dialog.is_none());
+    });
+}
+
+#[gpui::test]
+fn a_detached_dock_ignores_dismissing_and_maximizing(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(a_detached_dock_ignores_dismissing_and_maximizing) {
+        return;
+    }
+    let mut rig = Rig::mount(cx);
+    rig.workspace("alpha");
+    open_dock_with_a_file_tab(&mut rig);
+    rig.act(|app, window, cx| {
+        app.mark_diff_dock_detached(cx);
+        app.dismiss_diff_dock_panel(cx);
+        app.toggle_diff_dock_maximize(window, cx);
+        assert!(app.diff_dock_visible());
+        assert!(!app.diff_dock_fills_panel());
+    });
+}
+
+fn detach(rig: &mut Rig<'_>) -> VisualTestContext {
+    rig.act(|app, _, cx| app.detach_diff_dock(cx));
+    let window = rig
+        .act(|app, _, _| app.diff_dock.window)
+        .expect("the dock has its own window");
+    VisualTestContext::from_window(window.into(), rig.cx)
+}
+
+fn window_count(rig: &mut Rig<'_>) -> usize {
+    rig.cx.update(|_, cx| cx.windows().len())
+}
+
+#[gpui::test]
+fn detaching_opens_one_window_and_draws_the_dock_there(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(detaching_opens_one_window_and_draws_the_dock_there) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    open_dock_with_a_file_tab(&mut rig);
+    let mut dock = detach(&mut rig);
+    assert_eq!(window_count(&mut rig), 2);
+    assert!(dock.debug_bounds("diff-dock-panel").is_some());
+    assert!(rig.cx.debug_bounds("diff-dock-panel").is_none());
+
+    rig.act(|app, _, cx| app.detach_diff_dock(cx));
+    assert_eq!(window_count(&mut rig), 2, "the dock has one window at most");
+}
+
+#[gpui::test]
+fn closing_the_dock_window_brings_the_dock_back(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(closing_the_dock_window_brings_the_dock_back) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    open_dock_with_a_file_tab(&mut rig);
+
+    detach(&mut rig);
+    rig.act(|app, _, cx| app.reattach_diff_dock(cx));
+    assert_eq!(window_count(&mut rig), 1);
+    rig.act(|app, _, _| assert!(app.diff_dock_in_main()));
+
+    let mut dock = detach(&mut rig);
+    assert!(dock.simulate_close(), "the window lets itself be closed");
+    dock.update(|window, _| window.remove_window());
+    rig.cx.run_until_parked();
+    assert_eq!(window_count(&mut rig), 1);
+    rig.act(|app, _, _| {
+        assert!(app.diff_dock_in_main());
+        assert!(app.diff_dock.window.is_none());
+    });
+    assert!(rig.cx.debug_bounds("diff-dock-panel").is_some());
+}
+
+#[gpui::test]
+fn toggling_a_detached_dock_raises_its_window(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(toggling_a_detached_dock_raises_its_window) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    let mut dock = detach(&mut rig);
+    rig.cx.update(|window, _| window.activate_window());
+    rig.cx.run_until_parked();
+    assert!(!dock.update(|window, _| window.is_window_active()));
+    rig.act(|app, _, cx| app.toggle_diff_dock(cx));
+    assert!(dock.update(|window, _| window.is_window_active()));
+    rig.act(|app, _, _| assert!(app.diff_dock.detached));
+}
+
+#[gpui::test]
+fn a_dock_window_without_a_workspace_stays_empty(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(a_dock_window_without_a_workspace_stays_empty) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    let mut dock = detach(&mut rig);
+    assert!(dock.debug_bounds("dock-window-empty").is_none());
+    rig.act(|app, window, cx| {
+        app.session_exit_pending = true;
+        app.close_workspace_at(0, window, cx);
+    });
+    assert!(dock.debug_bounds("dock-window-empty").is_some());
+    assert!(dock.debug_bounds("diff-dock-panel").is_none());
+}
+
+#[gpui::test]
+fn quitting_the_main_window_closes_the_dock_window(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(quitting_the_main_window_closes_the_dock_window) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    detach(&mut rig);
+    rig.act(|app, _, cx| {
+        app.cached_config.on_quit = Some(paneflow_config::schema::OnQuit::Keep);
+        app.request_quit(cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while window_count(&mut rig) > 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the dock window outlives the app"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        rig.cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn the_dock_menu_moves_the_dock_out_and_back(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(the_dock_menu_moves_the_dock_out_and_back) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    rig.act(|app, window, cx| app.handle_detach_diff_dock(&crate::DetachDiffDock, window, cx));
+    rig.act(|app, _, _| assert!(app.diff_dock.detached));
+    assert_eq!(window_count(&mut rig), 2);
+    rig.act(|app, window, cx| app.handle_detach_diff_dock(&crate::DetachDiffDock, window, cx));
+    rig.act(|app, _, _| assert!(app.diff_dock_in_main()));
+    assert_eq!(window_count(&mut rig), 1);
+}

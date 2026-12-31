@@ -102,6 +102,7 @@ actions!(
         ToggleWorkspacesSidebar,
         ToggleDiffDock,
         ToggleDiffDockMaximize,
+        DetachDiffDock,
         DiffNewFileTab,
         DiffNewTerminalTab,
         OpenFileFinder,

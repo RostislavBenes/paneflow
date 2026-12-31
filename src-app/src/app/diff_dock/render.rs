@@ -166,26 +166,37 @@ pub(super) fn render_diff_tab_strip(
                     trigger.child(render_diff_new_tab_menu(app, ui, can_reopen, cx))
                 }),
         )
-        .child(render_diff_header_icon_button(
-            "diff-dock-maximize",
-            if maximized {
-                "Restore panel"
-            } else {
-                "Maximize panel"
-            },
-            if maximized {
-                "icons/dock/arrow-shrink.svg"
-            } else {
-                "icons/dock/arrow-expand.svg"
-            },
-            cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.toggle_diff_dock_maximize(window, cx);
-            }),
-            ui.text_muted_color,
-        ))
+        .child(if app.diff_dock.detached {
+            render_diff_header_icon_button(
+                "diff-dock-reattach",
+                RETURN_TO_MAIN_WINDOW,
+                "icons/layout-sidebar-right.svg",
+                cx.listener(|this, _: &ClickEvent, _, cx| this.reattach_diff_dock(cx)),
+                ui.text_muted_color,
+            )
+        } else {
+            render_diff_header_icon_button(
+                "diff-dock-maximize",
+                if maximized {
+                    "Restore panel"
+                } else {
+                    "Maximize panel"
+                },
+                if maximized {
+                    "icons/dock/arrow-shrink.svg"
+                } else {
+                    "icons/dock/arrow-expand.svg"
+                },
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.toggle_diff_dock_maximize(window, cx);
+                }),
+                ui.text_muted_color,
+            )
+        })
         .into_any_element()
 }
 
+pub(crate) const RETURN_TO_MAIN_WINDOW: &str = "Return to Main Window";
 pub(super) const NEW_TAB_LABEL: &str = "New dock tab";
 
 fn new_tab_trigger(open: bool) -> gpui::Stateful<gpui::Div> {

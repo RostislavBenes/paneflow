@@ -571,6 +571,7 @@ impl PaneFlowApp {
         if let Some(stopping) = self.stopping_everything.take() {
             stopping.until_the_process_ends();
         }
+        self.close_dock_window(cx);
         cx.quit();
     }
 

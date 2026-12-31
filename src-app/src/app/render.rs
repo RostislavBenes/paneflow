@@ -451,8 +451,10 @@ impl Render for PaneFlowApp {
             )
             .into_any_element();
         }
-        self.settle_dock_restore_focus(window, cx);
-        self.settle_diff_dock_picker_focus(window, cx);
+        if !self.diff_dock.detached {
+            self.settle_dock_restore_focus(window, cx);
+            self.settle_diff_dock_picker_focus(window, cx);
+        }
         self.settle_layout_focus(window, cx);
         if std::mem::take(&mut self.user_moved_focus) {
             self.claim_the_focused_terminal(window, cx);
@@ -700,6 +702,7 @@ impl Render for PaneFlowApp {
                 .map(|ws| ws.sidebar_title().to_owned())
         };
         let update_pill = self.update_pill();
+        let diff_dock_detached = self.diff_dock.detached;
         let diff_dock_toggle = self
             .diff_dock_toggle_available()
             .then_some(self.diff_dock.open);
@@ -709,6 +712,7 @@ impl Render for PaneFlowApp {
             tb.sidebar_hidden_share = panel_edge_share;
             tb.panes_beside_menu = panes_in_title_band;
             tb.diff_dock_open = diff_dock_toggle;
+            tb.diff_dock_detached = diff_dock_detached;
             tb.left_rail_width = title_bar_rail_width;
             tb.compact_rail_width = compact_rail_width;
             tb.main_menu_open =
@@ -811,6 +815,7 @@ impl Render for PaneFlowApp {
             .on_action(cx.listener(Self::handle_focus_workspaces_sidebar))
             .on_action(cx.listener(Self::handle_toggle_workspaces_sidebar))
             .on_action(cx.listener(Self::handle_toggle_diff_dock))
+            .on_action(cx.listener(Self::handle_detach_diff_dock))
             .on_action(cx.listener(Self::handle_toggle_diff_dock_maximize))
             .on_action(cx.listener(Self::handle_open_command_palette))
             .on_action(cx.listener(Self::handle_open_terminal_host_picker))
@@ -1117,6 +1122,10 @@ impl Render for PaneFlowApp {
         if let Some(anchor) = self.title_bar_customize_menu {
             app_content =
                 app_content.child(self.render_title_bar_customize_menu(anchor, window, cx));
+        }
+
+        if let Some(anchor) = self.diff_dock_menu_open {
+            app_content = app_content.child(self.render_diff_dock_menu(anchor, window, cx));
         }
 
         if self.branch_prompt.is_some() {
