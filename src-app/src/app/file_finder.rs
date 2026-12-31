@@ -101,6 +101,7 @@ pub(crate) struct FileFinderState {
     query: String,
     generation: u64,
     searching: bool,
+    host: crate::OverlayHost,
     return_focus: crate::FocusReturn,
     scroll: UniformListScrollHandle,
     pointer: Point<Pixels>,
@@ -171,10 +172,11 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn open_file_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_finder.is_some() {
+        if self.file_finder_shown_in(self.overlay_host) {
             self.dismiss_file_finder(window, cx);
             return;
         }
+        self.file_finder = None;
         let Some(root) = self.files_root(cx) else {
             return;
         };
@@ -188,6 +190,7 @@ impl PaneFlowApp {
             query: String::new(),
             generation: 0,
             searching: false,
+            host: self.overlay_host,
             return_focus: crate::FocusReturn::capture(window, cx),
             scroll: UniformListScrollHandle::new(),
             pointer: window.mouse_position(),
@@ -228,7 +231,7 @@ impl PaneFlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file_finder.is_none() {
+        if !self.file_finder_shown_in(self.overlay_host) {
             self.open_file_finder(window, cx);
         }
         if self.file_finder.is_none() {
@@ -314,6 +317,12 @@ impl PaneFlowApp {
             },
         )
         .detach();
+    }
+
+    pub(crate) fn file_finder_shown_in(&self, host: crate::OverlayHost) -> bool {
+        self.file_finder
+            .as_ref()
+            .is_some_and(|finder| finder.host == host)
     }
 
     pub(crate) fn dismiss_file_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -155,6 +155,58 @@ impl PaneFlowApp {
             });
     }
 
+    pub(crate) fn touch_window(&mut self, host: OverlayHost, cx: &mut Context<Self>) {
+        if self.overlay_host != host {
+            self.overlay_host = host;
+            self.dismiss_transient_surfaces();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn render_shared_overlays(
+        &mut self,
+        host: OverlayHost,
+        ui: crate::theme::ColorPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let mut overlays = Vec::new();
+        if self.asks_about_unsaved_in(host) {
+            overlays.push(self.render_unsaved_dialog(window, cx));
+        }
+        if self.file_finder_shown_in(host) {
+            overlays.push(self.render_file_finder(window, cx));
+        }
+        if self.overlay_host != host {
+            return overlays;
+        }
+        if let Some(toast) =
+            self.shown_toast(self.primary_sidebar_visible() && self.settings_section.is_none())
+        {
+            overlays.push(self.render_toast(&toast, ui, window, cx));
+        }
+        if let Some(menu) = self.terminal_menu_open.clone() {
+            overlays.push(self.render_terminal_context_menu(menu, window, cx));
+        }
+        if let Some(menu) = self.files_menu_open.clone() {
+            overlays.push(self.render_files_context_menu(menu, ui, window, cx));
+        }
+        if let Some(offer) = self.comment_offer.clone() {
+            overlays.push(self.render_comment_agent_menu(offer, window, cx));
+        }
+        if let Some(menu) = self.diff_dock.tab_menu
+            && menu
+                .target
+                .is_none_or(|index| index < self.diff_dock.diff_tabs.len())
+        {
+            overlays.push(self.render_diff_tab_menu(menu, window, cx));
+        }
+        if let Some(menu) = self.diff_dock.crumb_menu.clone() {
+            overlays.push(self.render_crumb_menu(&menu, window, cx));
+        }
+        overlays
+    }
+
     fn menu_bar_actions(content: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         content
             .on_action(cx.listener(|this: &mut Self, _: &NewSession, window, cx| {
@@ -421,7 +473,7 @@ impl Render for PaneFlowApp {
             if self.quit_dialog.is_some() {
                 content = content.child(self.render_quit_dialog(window, cx));
             }
-            if self.unsaved_dialog.is_some() {
+            if self.asks_about_unsaved_in(OverlayHost::Main) {
                 content = content.child(self.render_unsaved_dialog(window, cx));
             }
             content = content.children(self.render_set_aside_dialog(window, cx));
@@ -432,12 +484,18 @@ impl Render for PaneFlowApp {
                 content = content.child(self.render_detached_menu(menu, window, cx));
             }
             content = content.children(self.render_key_mode_badge(ui));
-            if let Some(toast) = self.shown_toast(self.primary_sidebar_visible()) {
+            if self.overlay_host == OverlayHost::Main
+                && let Some(toast) = self.shown_toast(self.primary_sidebar_visible())
+            {
                 content = content.child(self.render_toast(&toast, ui, window, cx));
             }
             let content = Self::menu_bar_actions(content, cx)
+                .capture_any_mouse_down(
+                    cx.listener(|this, _, _, cx| this.touch_window(OverlayHost::Main, cx)),
+                )
                 .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                     this.window_touched = true;
+                    this.touch_window(OverlayHost::Main, cx);
                     this.handle_client_shortcut(event, window, cx);
                 }))
                 .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
@@ -825,6 +883,7 @@ impl Render for PaneFlowApp {
             .on_action(cx.listener(Self::handle_diff_new_terminal_tab))
             .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                 this.window_touched = true;
+                this.touch_window(OverlayHost::Main, cx);
                 if cx.has_active_drag() && e.keystroke.key == "escape" {
                     this.cancel_sidebar_tab_drag(cx);
                     cx.stop_active_drag(window);
@@ -838,12 +897,11 @@ impl Render for PaneFlowApp {
             .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
                 this.handle_client_key_up(event, cx);
             }))
-            .capture_any_mouse_down(
-                cx.listener(|this, _e: &gpui::MouseDownEvent, _window, _cx| {
-                    this.window_touched = true;
-                    this.sidebar_tab_drag.forget_press();
-                }),
-            )
+            .capture_any_mouse_down(cx.listener(|this, _e: &gpui::MouseDownEvent, _window, cx| {
+                this.window_touched = true;
+                this.touch_window(OverlayHost::Main, cx);
+                this.sidebar_tab_drag.forget_press();
+            }))
             .capture_any_mouse_up(cx.listener(|this, _e: &gpui::MouseUpEvent, window, cx| {
                 this.release_sidebar_tab(window, cx);
             }))
@@ -1110,11 +1168,6 @@ impl Render for PaneFlowApp {
             app_content = app_content.child(self.render_clone_bubble(window, cx));
         }
         app_content = app_content.children(self.render_key_mode_badge(ui));
-        if let Some(toast) =
-            self.shown_toast(self.primary_sidebar_visible() && self.settings_section.is_none())
-        {
-            app_content = app_content.child(self.render_toast(&toast, ui, window, cx));
-        }
 
         if let Some(anchor) = self.title_bar_menu_open {
             app_content = app_content.child(self.render_title_bar_menu(anchor, window, cx));
@@ -1189,10 +1242,6 @@ impl Render for PaneFlowApp {
             app_content = app_content.child(self.render_server_restart(window, cx));
         }
 
-        if self.unsaved_dialog.is_some() {
-            app_content = app_content.child(self.render_unsaved_dialog(window, cx));
-        }
-
         if self.worktree_remove_dialog.is_some() {
             app_content = app_content.child(self.render_worktree_remove_dialog(window, cx));
         }
@@ -1237,37 +1286,12 @@ impl Render for PaneFlowApp {
             app_content = app_content.child(self.render_pane_context_menu(menu, ui, window, cx));
         }
 
-        if let Some(menu) = self.terminal_menu_open.clone() {
-            app_content = app_content.child(self.render_terminal_context_menu(menu, window, cx));
-        }
-
         if let Some(menu) = self.pane_buttons_menu_open {
             app_content = app_content.child(self.render_pane_buttons_menu(menu, window, cx));
         }
 
-        if let Some(menu) = self.files_menu_open.clone() {
-            app_content = app_content.child(self.render_files_context_menu(menu, ui, window, cx));
-        }
-
-        if let Some(offer) = self.comment_offer.clone() {
-            app_content = app_content.child(self.render_comment_agent_menu(offer, window, cx));
-        }
-
-        if let Some(menu) = self.diff_dock.tab_menu
-            && menu
-                .target
-                .is_none_or(|index| index < self.diff_dock.diff_tabs.len())
-        {
-            app_content = app_content.child(self.render_diff_tab_menu(menu, window, cx));
-        }
-
-        if let Some(menu) = self.diff_dock.crumb_menu.clone() {
-            app_content = app_content.child(self.render_crumb_menu(&menu, window, cx));
-        }
-
-        if self.file_finder.is_some() {
-            app_content = app_content.child(self.render_file_finder(window, cx));
-        }
+        app_content =
+            app_content.children(self.render_shared_overlays(OverlayHost::Main, ui, window, cx));
         if self.recent_commands.is_some() {
             app_content = app_content.child(self.render_recent_commands(window, cx));
         }

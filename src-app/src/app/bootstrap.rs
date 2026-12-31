@@ -472,6 +472,7 @@ impl PaneFlowApp {
             pending_pane_focus: None,
             user_moved_focus: false,
             window_touched: false,
+            overlay_host: Default::default(),
             window_size: None,
             files_sidebar_open: false,
             files_tree_width: crate::window_state::files_tree_width()

@@ -345,6 +345,7 @@ struct PaneFlowApp {
     pending_pane_focus: Option<Entity<PaneGroup>>,
     user_moved_focus: bool,
     window_touched: bool,
+    overlay_host: OverlayHost,
     window_size: Option<gpui::Size<gpui::Pixels>>,
     files_sidebar_open: bool,
     files_sidebar_animation: Option<SidebarWidthAnimation>,

@@ -198,6 +198,7 @@ impl PaneFlowApp {
         if self.quit_dialog.is_some() || self.session_exit_pending {
             return;
         }
+        self.touch_window(crate::OverlayHost::Main, cx);
         let unsaved = self.all_unsaved_views(cx);
         if self.ask_about_unsaved(unsaved, UnsavedContinuation::Quit, cx) {
             return;
@@ -234,6 +235,7 @@ impl PaneFlowApp {
         if self.quit_dialog.is_some() || self.session_exit_pending {
             return;
         }
+        self.touch_window(crate::OverlayHost::Main, cx);
         let unsaved = self.all_unsaved_views(cx);
         if self.ask_about_unsaved(unsaved, UnsavedContinuation::UpdateRestart, cx) {
             return;

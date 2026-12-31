@@ -4,8 +4,8 @@ use gpui::{
     div, prelude::FluentBuilder, px, size,
 };
 
-use crate::PaneFlowApp;
 use crate::window_chrome::csd;
+use crate::{OverlayHost, PaneFlowApp};
 
 pub(crate) const DOCK_WINDOW_TITLE: &str = "Paneflow – Changes";
 const EMPTY_DOCK: &str = "Open a workspace to see its changes.";
@@ -42,6 +42,11 @@ impl DockWindow {
             #[cfg(target_os = "macos")]
             appearance: Default::default(),
         }
+    }
+
+    fn touch(&self, cx: &mut Context<Self>) {
+        self.app
+            .update(cx, |app, cx| app.touch_window(OverlayHost::Dock, cx));
     }
 
     fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -116,15 +121,16 @@ impl DockWindow {
 impl Render for DockWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title_bar = self.render_title_bar(window, cx);
-        let (dock, backdrop) = self.app.update(cx, |app, cx| {
+        let ui = crate::theme::active_palette();
+        let (dock, overlays, backdrop) = self.app.update(cx, |app, cx| {
             (
                 app.render_detached_diff_dock(window, cx),
+                app.render_shared_overlays(OverlayHost::Dock, ui, window, cx),
                 crate::window_chrome::frame_backdrop(&app.cached_config, window),
             )
         });
         #[cfg(target_os = "macos")]
         self.appearance.sync(window, backdrop);
-        let ui = crate::theme::active_palette();
         let shell_color = if window.is_window_active() {
             ui.title_bar_color
         } else {
@@ -135,13 +141,16 @@ impl Render for DockWindow {
             .size_full()
             .flex()
             .flex_col()
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.touch(cx)))
+            .capture_key_down(cx.listener(|this, _, _, cx| this.touch(cx)))
             .capture_any_mouse_up(|_, _, cx| {
                 if cx.has_active_drag() {
                     cx.defer(|cx| cx.refresh_windows());
                 }
             })
             .child(title_bar)
-            .child(div().flex_1().min_h_0().w_full().child(dock));
+            .child(div().flex_1().min_h_0().w_full().child(dock))
+            .children(overlays);
         csd::client_side_window_shell(
             content,
             window,

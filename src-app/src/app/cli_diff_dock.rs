@@ -579,6 +579,11 @@ impl PaneFlowApp {
         self.diff_dock.detached = false;
         self.diff_dock.open_before_detached = None;
         self.diff_dock.picker_focus_return = None;
+        self.touch_window(crate::OverlayHost::Main, cx);
+        self.bring_unsaved_dialog_here(cx);
+        if self.file_finder_shown_in(crate::OverlayHost::Dock) {
+            self.file_finder = None;
+        }
         self.save_session(cx);
         cx.notify();
     }

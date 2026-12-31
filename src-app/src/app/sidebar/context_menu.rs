@@ -172,6 +172,10 @@ pub(crate) fn render_context_menu<A: Clone + 'static>(
     let at = clamped_context_menu_position(position, size.width, size.height, window);
     let panel = menu
         .render(id.clone(), handlers, ui, window, cx)
+        .debug_selector({
+            let id = id.clone();
+            move || id.to_string()
+        })
         .occlude()
         .absolute()
         .left(at.x)

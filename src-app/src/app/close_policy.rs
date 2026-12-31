@@ -120,6 +120,7 @@ impl PaneFlowApp {
         cx: &mut Context<Self>,
     ) {
         if self.unsaved_dialog.is_some() {
+            self.bring_unsaved_dialog_here(cx);
             return;
         }
         if let CloseTarget::Workspace(idx) = &target

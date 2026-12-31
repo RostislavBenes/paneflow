@@ -335,3 +335,111 @@ fn the_files_of_a_workspace_without_a_folder_follow_its_terminal(cx: &mut TestAp
     enter(&mut rig, second.path());
     wait_for_the_files_of(&mut rig, &mut dock, &second.path().join("two"));
 }
+
+fn press(cx: &mut VisualTestContext, selector: &'static str, button: gpui::MouseButton) {
+    let position = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is drawn"))
+        .center();
+    cx.simulate_mouse_down(position, button, gpui::Modifiers::default());
+    cx.simulate_mouse_up(position, button, gpui::Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn open_a_tab_menu(dock: &mut VisualTestContext) {
+    press(dock, "diff-dock-tab-0", gpui::MouseButton::Right);
+}
+
+fn detach_an_unsaved_file(rig: &mut Rig<'_>) -> VisualTestContext {
+    rig.act(|app, window, cx| {
+        app.sync_diff_dock_session(cx);
+        let view =
+            cx.new(|cx| CodeView::ready_for_test("/repo/dirty.rs".into(), "fn main() {}\n", cx));
+        view.update(cx, |view, cx| {
+            view.replace_text_in_range(None, "edited ", window, cx);
+        });
+        app.diff_dock.diff_tabs.push(DiffDockTab::File(view));
+        app.diff_dock.picked = true;
+        app.toggle_diff_dock(cx);
+    });
+    detach(rig)
+}
+
+fn ask_about_the_file_from_the_dock(rig: &mut Rig<'_>, dock: &mut VisualTestContext) {
+    press(dock, "diff-dock-tab-0", gpui::MouseButton::Left);
+    rig.act(|app, _, cx| {
+        app.request_close(
+            crate::app::close_policy::CloseTarget::Workspace(0),
+            None,
+            cx,
+        );
+        assert!(app.unsaved_dialog.is_some());
+    });
+}
+
+#[gpui::test]
+fn a_dock_menu_opens_in_the_dock_window(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(a_dock_menu_opens_in_the_dock_window) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    open_dock_with_a_file_tab(&mut rig);
+    let mut dock = detach(&mut rig);
+    open_a_tab_menu(&mut dock);
+    rig.act(|app, _, _| assert!(app.diff_dock.tab_menu.is_some()));
+    assert!(dock.debug_bounds("diff-dock-tab-menu").is_some());
+    assert!(rig.cx.debug_bounds("diff-dock-tab-menu").is_none());
+}
+
+#[gpui::test]
+fn touching_the_other_window_closes_an_open_menu(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(touching_the_other_window_closes_an_open_menu) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    open_dock_with_a_file_tab(&mut rig);
+    let mut dock = detach(&mut rig);
+    open_a_tab_menu(&mut dock);
+    rig.act(|app, _, _| assert!(app.diff_dock.tab_menu.is_some()));
+    rig.cx.simulate_mouse_down(
+        gpui::point(gpui::px(300.), gpui::px(300.)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    rig.cx.run_until_parked();
+    rig.act(|app, _, _| assert!(app.diff_dock.tab_menu.is_none()));
+}
+
+#[gpui::test]
+fn unsaved_files_are_asked_about_in_the_window_in_use(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(unsaved_files_are_asked_about_in_the_window_in_use) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    let mut dock = detach_an_unsaved_file(&mut rig);
+    ask_about_the_file_from_the_dock(&mut rig, &mut dock);
+    assert!(dock.debug_bounds("unsaved-dialog").is_some());
+    assert!(rig.cx.debug_bounds("unsaved-dialog").is_none());
+
+    rig.act(|app, _, cx| app.reattach_diff_dock(cx));
+    assert!(rig.cx.debug_bounds("unsaved-dialog").is_some());
+    rig.act(|app, window, _| assert!(app.unsaved_dialog_focus.is_focused(window)));
+}
+
+#[gpui::test]
+fn quitting_brings_the_unsaved_question_to_the_main_window(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(quitting_brings_the_unsaved_question_to_the_main_window) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    rig.workspace("alpha");
+    let mut dock = detach_an_unsaved_file(&mut rig);
+    ask_about_the_file_from_the_dock(&mut rig, &mut dock);
+    rig.act(|app, _, cx| app.request_quit(cx));
+    assert!(rig.cx.debug_bounds("unsaved-dialog").is_some());
+    assert!(dock.debug_bounds("unsaved-dialog").is_none());
+    rig.act(|app, window, _| assert!(app.unsaved_dialog_focus.is_focused(window)));
+}
