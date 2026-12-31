@@ -291,3 +291,47 @@ fn the_dock_menu_moves_the_dock_out_and_back(cx: &mut TestAppContext) {
     rig.act(|app, _, _| assert!(app.diff_dock_in_main()));
     assert_eq!(window_count(&mut rig), 1);
 }
+
+fn wait_for_the_files_of(rig: &mut Rig<'_>, dock: &mut VisualTestContext, file: &std::path::Path) {
+    let file: &'static str = format!("files-row-{}", file.display()).leak();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while dock.debug_bounds(file).is_none() {
+        assert!(Instant::now() < deadline, "the tree never shows {file}");
+        std::thread::sleep(Duration::from_millis(5));
+        rig.cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn the_files_of_a_workspace_without_a_folder_follow_its_terminal(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(the_files_of_a_workspace_without_a_folder_follow_its_terminal) {
+        return;
+    }
+    let mut rig = Rig::mount_rendered(cx);
+    let ws = rig.workspace("alpha");
+    let first = tempfile::tempdir().expect("a folder");
+    let second = tempfile::tempdir().expect("another folder");
+    std::fs::create_dir(first.path().join("one")).expect("a subfolder");
+    std::fs::create_dir(second.path().join("two")).expect("a subfolder");
+    let terminal = rig.terminal("a");
+    let enter = |rig: &mut Rig<'_>, folder: &std::path::Path| {
+        let folder = folder.display().to_string();
+        rig.act(|_, _, cx| {
+            terminal.update(cx, |view, cx| {
+                view.terminal.reported_cwd = Some(folder);
+                cx.notify();
+            });
+            cx.notify();
+        });
+    };
+    rig.act(|app, _, _| app.workspaces[ws].cwd.clear());
+    enter(&mut rig, first.path());
+    let mut dock = detach(&mut rig);
+    dock.update(|window, cx| {
+        rig.app
+            .update(cx, |app, cx| app.open_diff_file_picker(window, cx));
+    });
+    wait_for_the_files_of(&mut rig, &mut dock, &first.path().join("one"));
+    enter(&mut rig, second.path());
+    wait_for_the_files_of(&mut rig, &mut dock, &second.path().join("two"));
+}

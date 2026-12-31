@@ -175,11 +175,7 @@ impl PaneFlowApp {
             self.dismiss_file_finder(window, cx);
             return;
         }
-        let Some(root) = self
-            .active_workspace()
-            .map(|ws| PathBuf::from(&ws.cwd))
-            .filter(|root| !root.as_os_str().is_empty())
-        else {
+        let Some(root) = self.files_root(cx) else {
             return;
         };
         self.dismiss_transient_surfaces();

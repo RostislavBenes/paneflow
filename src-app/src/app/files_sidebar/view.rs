@@ -186,6 +186,8 @@ impl FilesSidebar {
             } else {
                 NO_MATCHES
             }
+        } else if !self.active {
+            "Set a workspace folder to browse files."
         } else if self.model.root_listing_ready() {
             "This folder is empty."
         } else {
