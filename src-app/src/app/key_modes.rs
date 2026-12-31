@@ -204,7 +204,7 @@ impl PaneFlowApp {
             .unwrap_or(&self.lua_config.shortcuts)
     }
 
-    pub(super) fn handle_client_shortcut(
+    pub(crate) fn handle_client_shortcut(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -503,7 +503,7 @@ impl PaneFlowApp {
         });
     }
 
-    pub(super) fn handle_client_key_up(&mut self, event: &KeyUpEvent, cx: &gpui::App) {
+    pub(crate) fn handle_client_key_up(&mut self, event: &KeyUpEvent, cx: &gpui::App) {
         let known = self.key_modes.down.remove(&key_id(&event.keystroke));
         if known.is_none() && repeats_arrive_as_presses(cx) {
             self.key_modes.down.clear();

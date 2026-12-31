@@ -10,7 +10,7 @@ pub(crate) mod preview;
 mod render;
 #[cfg(test)]
 pub(crate) use render::render_diff_header_icon_button;
-pub(crate) use render::{DOCK_ACTION_GAP, DOCK_ACTION_SIZE};
+pub(crate) use render::{DOCK_ACTION_GAP, DOCK_ACTION_SIZE, RETURN_TO_MAIN_WINDOW};
 mod revert;
 mod surface_picker;
 mod tab_menu;
@@ -114,6 +114,9 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn dismiss_diff_dock_panel(&mut self, cx: &mut Context<Self>) {
+        if self.diff_dock.detached {
+            return;
+        }
         if !self.diff_dock_visible()
             || self.diff_dock_fills_panel()
             || crate::ui_primitives::reduce_motion()
@@ -667,12 +670,12 @@ impl PaneFlowApp {
         ui: crate::theme::ColorPalette,
         cx: &mut Context<Self>,
     ) -> (gpui::Div, Option<AnyElement>) {
-        let fills_panel = self.diff_dock_fills_panel();
+        let fills_panel = self.diff_dock.detached || self.diff_dock_fills_panel();
         let card_background = self.diff_dock_card_background(ui);
         let appearance =
             crate::pane_group::PaneAppearance::new(&self.cached_config, frame.into(), &ui, false);
         let edge = crate::pane_group::pane_edge_color(&ui);
-        let flush = self.diff_dock.title_bar_zone_left.is_some();
+        let flush = self.diff_dock.detached || self.diff_dock.title_bar_zone_left.is_some();
         let border = (!flush).then(|| appearance.border(card_background, edge, false));
         let panel = div()
             .debug_selector(|| "diff-dock-panel".into())

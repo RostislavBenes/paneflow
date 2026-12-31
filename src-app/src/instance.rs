@@ -1,10 +1,14 @@
 use std::fs::{File, TryLockError};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 pub(crate) const ALLOW_MULTIPLE_ENV: &str = "PANEFLOW_ALLOW_MULTIPLE";
+pub(crate) const INDEPENDENT_WINDOW_ENV: &str = "PANEFLOW_INDEPENDENT_WINDOW";
+const OPENED_BY_A_WINDOW_ENV: &str = "PANEFLOW_OPENED_BY_A_WINDOW";
 
 static HELD: OnceLock<File> = OnceLock::new();
+static OPENED: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 
 #[derive(Debug)]
 enum Claim {
@@ -27,6 +31,64 @@ pub(crate) fn claim_or_exit() {
         log::error!("instance guard: {refusal}");
         std::process::exit(1);
     }
+}
+
+pub(crate) fn open_another_window() -> std::io::Result<()> {
+    let window = another_window_command(&std::env::current_exe()?).spawn()?;
+    OPENED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(window);
+    Ok(())
+}
+
+pub(crate) fn another_window_is_open() -> bool {
+    if a_window_opened_here_still_runs() {
+        return true;
+    }
+    HELD.get().is_none()
+        && paneflow_home::paneflow_home().is_some_and(|home| {
+            matches!(
+                claim(&paneflow_home::window_lock_path_in(&home)),
+                Claim::HeldElsewhere
+            )
+        })
+}
+
+pub(crate) fn opened_by_another_window() -> bool {
+    std::env::var_os(OPENED_BY_A_WINDOW_ENV).is_some()
+}
+
+fn a_window_opened_here_still_runs() -> bool {
+    let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+    opened.retain_mut(|window| matches!(window.try_wait(), Ok(None)));
+    !opened.is_empty()
+}
+
+fn another_window_command(exe: &Path) -> Command {
+    let mut command = Command::new(exe);
+    command
+        .env(ALLOW_MULTIPLE_ENV, "1")
+        .env(INDEPENDENT_WINDOW_ENV, "1")
+        .env(OPENED_BY_A_WINDOW_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+        };
+        command.stderr(Stdio::null()).creation_flags(
+            CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
+        );
+    }
+    command
 }
 
 fn refusal(home: &Path) -> Option<String> {
@@ -180,6 +242,18 @@ mod tests {
             matches!(reclaimed, Claim::Claimed(_)),
             "an exited window never leaves a stale lock: {reclaimed:?}"
         );
+    }
+
+    #[test]
+    fn another_window_starts_beside_this_one_with_its_own_selection() {
+        let command = another_window_command(Path::new("paneflow"));
+        let env: Vec<_> = command.get_envs().collect();
+        for name in [ALLOW_MULTIPLE_ENV, INDEPENDENT_WINDOW_ENV] {
+            assert!(
+                env.contains(&(name.as_ref(), Some("1".as_ref()))),
+                "{name} is missing from {env:?}"
+            );
+        }
     }
 
     #[test]

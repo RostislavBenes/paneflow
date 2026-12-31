@@ -320,6 +320,11 @@ fn invoke_blocking(
         })
 }
 
+fn acts_on_the_panes(action: &str) -> bool {
+    paneflow_serve::control_lane::runs_on_server(action)
+        && !matches!(action, "next_tab" | "previous_tab")
+}
+
 impl PaneFlowApp {
     pub(crate) fn start_lua_config_stream(&mut self) {
         if self.lua_config.frames.is_some() {
@@ -339,6 +344,7 @@ impl PaneFlowApp {
         self.settle_key_modes(cx);
         let mut mode_actions = Vec::new();
         let mut stopped_scripts = Vec::new();
+        let mut followed = None;
         if let Some(stream) = &self.lua_config.client_actions {
             for index in 0..DRAIN_MAX_PER_TICK {
                 let Some(frame) = stream.try_recv() else {
@@ -361,12 +367,12 @@ impl PaneFlowApp {
                 let user = payload["user"] == true;
                 let repeat = payload["repeat"] == true;
                 if event["event"] == "client_shown" {
-                    let ours = self
-                        .lua_config
-                        .window
-                        .is_some_and(|handle| handle.window_id().as_u64() == id);
-                    if let Some(surface) = payload["surface_id"].as_u64().filter(|_| user && ours) {
-                        self.claim_shown_surface(surface, cx);
+                    let ours = self.window_with_id(id).is_some();
+                    if let Some(surface) = payload["surface_id"].as_u64().filter(|_| ours) {
+                        followed = Some(surface);
+                        if user {
+                            self.claim_shown_surface(surface, cx);
+                        }
                     }
                     continue;
                 }
@@ -374,10 +380,7 @@ impl PaneFlowApp {
                     .as_str()
                     .filter(|name| is_a_mode_action(name))
                 {
-                    let ours = self
-                        .lua_config
-                        .window
-                        .is_some_and(|handle| handle.window_id().as_u64() == id);
+                    let ours = self.window_with_id(id).is_some();
                     if ours {
                         mode_actions
                             .push((action.to_owned(), payload["args"].as_object().cloned()));
@@ -390,11 +393,7 @@ impl PaneFlowApp {
                 else {
                     continue;
                 };
-                let handle = self
-                    .lua_config
-                    .window
-                    .filter(|handle| handle.window_id().as_u64() == id);
-                if let Some(handle) = handle {
+                if let Some(handle) = self.window_with_id(id) {
                     cx.defer(move |cx| {
                         let _ = handle.update(cx, |_, window, cx| {
                             if user && repeat {
@@ -408,6 +407,9 @@ impl PaneFlowApp {
                     });
                 }
             }
+        }
+        if let Some(surface) = followed {
+            self.follow_shown_surface(surface);
         }
         for stopped in stopped_scripts {
             self.notice_stopped_script(&stopped, cx);
@@ -430,6 +432,14 @@ impl PaneFlowApp {
         for frame in pending {
             self.apply_lua_config_frame(frame, cx);
         }
+    }
+
+    fn window_with_id(&self, id: u64) -> Option<gpui::AnyWindowHandle> {
+        self.lua_config
+            .window
+            .into_iter()
+            .chain(self.diff_dock.window.map(Into::into))
+            .find(|handle| handle.window_id().as_u64() == id)
     }
 
     pub(crate) fn apply_lua_config_frame(&mut self, frame: ConfigFrame, cx: &mut Context<Self>) {
@@ -653,6 +663,9 @@ impl PaneFlowApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_dock_window(window) && acts_on_the_panes(&binding.action) {
+            return;
+        }
         if self.remote_hosts.shortcuts().is_some() {
             self.run_remote_action(binding.action, Some(binding.key), cx);
             return;

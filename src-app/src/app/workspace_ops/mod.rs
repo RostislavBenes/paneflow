@@ -99,6 +99,7 @@ impl PaneFlowApp {
     pub(crate) fn dismiss_transient_surfaces(&mut self) {
         self.title_bar_menu_open = None;
         self.title_bar_customize_menu = None;
+        self.diff_dock_menu_open = None;
         self.workspace_menu_open = None;
         self.sidebar_customize_menu_open = false;
         self.sidebar_space_menu_open = false;

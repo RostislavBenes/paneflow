@@ -198,6 +198,7 @@ impl PaneFlowApp {
         if self.quit_dialog.is_some() || self.session_exit_pending {
             return;
         }
+        self.touch_window(crate::OverlayHost::Main, cx);
         let unsaved = self.all_unsaved_views(cx);
         if self.ask_about_unsaved(unsaved, UnsavedContinuation::Quit, cx) {
             return;
@@ -207,6 +208,10 @@ impl PaneFlowApp {
 
     pub(crate) fn request_quit_checked(&mut self, cx: &mut Context<Self>) {
         if self.quit_dialog.is_some() || self.session_exit_pending {
+            return;
+        }
+        if crate::instance::another_window_is_open() {
+            self.quit_keeping_sessions(cx);
             return;
         }
         let policy = self.cached_config.resolved_on_quit();
@@ -230,6 +235,7 @@ impl PaneFlowApp {
         if self.quit_dialog.is_some() || self.session_exit_pending {
             return;
         }
+        self.touch_window(crate::OverlayHost::Main, cx);
         let unsaved = self.all_unsaved_views(cx);
         if self.ask_about_unsaved(unsaved, UnsavedContinuation::UpdateRestart, cx) {
             return;
@@ -567,6 +573,7 @@ impl PaneFlowApp {
         if let Some(stopping) = self.stopping_everything.take() {
             stopping.until_the_process_ends();
         }
+        self.close_dock_window(cx);
         cx.quit();
     }
 

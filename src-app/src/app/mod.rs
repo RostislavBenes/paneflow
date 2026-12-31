@@ -16,6 +16,7 @@ pub(crate) mod conversation_restore;
 pub mod custom_buttons_modal;
 pub(crate) mod declared_status;
 pub mod diff_dock;
+pub(crate) mod dock_window;
 pub mod drag;
 pub mod event_handlers;
 #[cfg(test)]

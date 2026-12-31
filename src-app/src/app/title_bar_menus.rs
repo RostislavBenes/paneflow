@@ -23,6 +23,7 @@ enum MainMenuAction {
     NewTab,
     NewSession,
     NewWorkspace,
+    NewWindow,
     Settings,
     Documentation,
     WhatsNew,
@@ -63,12 +64,45 @@ fn anchored_menu<A: Clone + 'static>(
 }
 
 impl PaneFlowApp {
+    pub(crate) fn open_another_window(&mut self, cx: &mut Context<Self>) {
+        match crate::instance::open_another_window() {
+            Ok(()) => self.layout.sync.become_independent(),
+            Err(error) => self.show_toast(format!("Could not open a new window: {error}"), cx),
+        }
+    }
+
     pub(crate) fn open_documentation(&mut self, cx: &mut Context<Self>) {
         self.open_help_url(DOCUMENTATION_URL, cx);
     }
 
     pub(crate) fn open_help_url(&mut self, url: &str, cx: &mut Context<Self>) {
         self.open_external_url(url.to_string(), cx);
+    }
+
+    pub(crate) fn render_diff_dock_menu(
+        &self,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let handlers = self.menu_handlers(
+            cx,
+            |this, action: &DiffDockMenuAction, _, cx| {
+                this.diff_dock_menu_open = None;
+                match action {
+                    DiffDockMenuAction::Move => this.move_diff_dock(cx),
+                }
+            },
+            |this| this.diff_dock_menu_open = None,
+        );
+        anchored_menu(
+            "diff-dock-menu",
+            diff_dock_menu(self.diff_dock.detached),
+            anchor,
+            handlers,
+            window,
+            cx,
+        )
     }
 
     pub(crate) fn render_title_bar_menu(
@@ -92,6 +126,7 @@ impl PaneFlowApp {
                     MainMenuAction::NewTab => this.handle_new_tab(&crate::NewTab, window, cx),
                     MainMenuAction::NewSession => this.start_session(window, cx),
                     MainMenuAction::NewWorkspace => this.create_workspace_with_picker(window, cx),
+                    MainMenuAction::NewWindow => this.open_another_window(cx),
                     MainMenuAction::Settings => this.open_settings_window(window, cx),
                     MainMenuAction::Documentation => this.open_help_url(DOCUMENTATION_URL, cx),
                     MainMenuAction::WhatsNew => this.open_help_url(RELEASES_URL, cx),
@@ -178,6 +213,26 @@ impl PaneFlowApp {
     }
 }
 
+pub(crate) const OPEN_IN_SEPARATE_WINDOW: &str = "Open in Separate Window";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffDockMenuAction {
+    Move,
+}
+
+fn diff_dock_menu(detached: bool) -> ActionMenu<DiffDockMenuAction> {
+    let label = if detached {
+        crate::app::diff_dock::RETURN_TO_MAIN_WINDOW
+    } else {
+        OPEN_IN_SEPARATE_WINDOW
+    };
+    ActionMenu::new().item(
+        MenuItem::new(label, DiffDockMenuAction::Move)
+            .icon(icon::FLOAT_PANE)
+            .mnemonic('w'),
+    )
+}
+
 fn main_menu(sidebar_items: Vec<MenuItem<MainMenuAction>>) -> ActionMenu<MainMenuAction> {
     ActionMenu::new()
         .item(
@@ -189,6 +244,11 @@ fn main_menu(sidebar_items: Vec<MenuItem<MainMenuAction>>) -> ActionMenu<MainMen
             MenuItem::new("Open Folder…", MainMenuAction::NewWorkspace)
                 .icon(icon::NEW_WORKSPACE)
                 .mnemonic('o'),
+        )
+        .item(
+            MenuItem::new("New Window", MainMenuAction::NewWindow)
+                .icon(icon::FLOAT_PANE)
+                .mnemonic('i'),
         )
         .item(
             MenuItem::new("Settings", MainMenuAction::Settings)
@@ -249,7 +309,7 @@ fn help_menu() -> ActionMenu<MainMenuAction> {
 mod tests {
     use super::*;
 
-    fn outline(menu: &ActionMenu<MainMenuAction>) -> Vec<String> {
+    fn outline<A: Clone + 'static>(menu: &ActionMenu<A>) -> Vec<String> {
         use crate::ui_primitives::action_menu::MenuEntry;
         menu.entries()
             .iter()
@@ -268,6 +328,7 @@ mod tests {
             [
                 "New Session",
                 "Open Folder…",
+                "New Window",
                 "Settings",
                 "---",
                 "Help",
@@ -286,5 +347,11 @@ mod tests {
                 "System Info…",
             ]
         );
+    }
+
+    #[test]
+    fn the_dock_menu_offers_the_move_that_applies() {
+        assert_eq!(outline(&diff_dock_menu(false)), ["Open in Separate Window"]);
+        assert_eq!(outline(&diff_dock_menu(true)), ["Return to Main Window"]);
     }
 }

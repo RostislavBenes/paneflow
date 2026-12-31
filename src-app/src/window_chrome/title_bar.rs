@@ -21,6 +21,7 @@ pub struct TitleBar {
     pub sidebar_hidden_share: f32,
     pub panes_beside_menu: bool,
     pub diff_dock_open: Option<bool>,
+    pub diff_dock_detached: bool,
     pub left_rail_width: f32,
     pub compact_rail_width: Option<f32>,
     pub main_menu_open: bool,
@@ -220,6 +221,7 @@ impl TitleBar {
             sidebar_hidden_share: 0.,
             panes_beside_menu: false,
             diff_dock_open: None,
+            diff_dock_detached: false,
             left_rail_width: SIDEBAR_WIDTH,
             compact_rail_width: None,
             main_menu_open: false,
@@ -364,7 +366,7 @@ impl TitleBar {
             || Self::renders_window_controls(window)
     }
 
-    fn renders_window_controls(window: &Window) -> bool {
+    pub(crate) fn renders_window_controls(window: &Window) -> bool {
         let is_csd = matches!(
             crate::window_chrome::csd::decorations(window),
             Decorations::Client { .. }
@@ -423,7 +425,10 @@ impl TitleBar {
 
         let diff_dock_toggle = self.diff_dock_open.map(|open| {
             let toggle_diff_dock_handle = cx.entity().downgrade();
-            let tooltip: gpui::SharedString = if open {
+            let menu_handle = cx.entity().downgrade();
+            let tooltip: gpui::SharedString = if self.diff_dock_detached {
+                "Show Changes window"
+            } else if open {
                 "Hide Changes dock"
             } else {
                 "Show Changes dock"
@@ -446,7 +451,14 @@ impl TitleBar {
                         });
                     }
                 },
-            );
+            )
+            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                cx.stop_propagation();
+                let anchor = event.position;
+                let _ = menu_handle.update(cx, |_, cx| {
+                    cx.emit(TitleBarEvent::OpenDiffDockMenu { anchor });
+                });
+            });
             #[cfg(test)]
             let toggle = toggle.debug_selector(|| "toggle-diff-dock".into());
             div()
@@ -550,6 +562,9 @@ fn position_probe(position: Rc<Cell<f32>>) -> impl IntoElement {
 pub enum TitleBarEvent {
     CloseRequested,
     ToggleDiffDock,
+    OpenDiffDockMenu {
+        anchor: gpui::Point<gpui::Pixels>,
+    },
     ToggleMainMenu {
         anchor: gpui::Point<gpui::Pixels>,
         was_open: bool,
@@ -697,7 +712,7 @@ const MENU_RULE_HEIGHT: gpui::Pixels = px(16.);
 
 const TRAFFIC_LIGHTS_EXTENT: gpui::Pixels = px(80.);
 
-fn traffic_lights_extent(window: &Window) -> Option<gpui::Pixels> {
+pub(crate) fn traffic_lights_extent(window: &Window) -> Option<gpui::Pixels> {
     (cfg!(target_os = "macos") && !window.is_fullscreen()).then_some(TRAFFIC_LIGHTS_EXTENT)
 }
 
@@ -903,6 +918,36 @@ mod tests {
             .expect("the toggle paints while a workspace is shown");
         assert_eq!(toggle.size, size(px(26.), px(24.)));
         assert!(toggle.origin.x > px(700.), "{toggle:?}");
+    }
+
+    #[gpui::test]
+    fn a_right_click_on_the_dock_toggle_asks_for_its_menu(cx: &mut gpui::TestAppContext) {
+        let (bar, cx) = cx.add_window_view(|_, cx| {
+            let mut bar = TitleBar::new(cx);
+            bar.cockpit = true;
+            bar.diff_dock_open = Some(false);
+            bar
+        });
+        let heard = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let events = heard.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&bar, move |_, event: &TitleBarEvent, _| {
+                events.borrow_mut().push(match event {
+                    TitleBarEvent::OpenDiffDockMenu { .. } => "menu",
+                    TitleBarEvent::ToggleDiffDock => "toggle",
+                    _ => "other",
+                });
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        let toggle = cx
+            .debug_bounds("toggle-diff-dock")
+            .expect("the toggle paints");
+        let none = gpui::Modifiers::default();
+        cx.simulate_mouse_down(toggle.center(), MouseButton::Right, none);
+        cx.simulate_mouse_up(toggle.center(), MouseButton::Right, none);
+        assert_eq!(*heard.borrow(), ["menu"]);
     }
 
     #[gpui::test]

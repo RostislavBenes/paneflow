@@ -1,6 +1,7 @@
 mod accounts;
 mod activity;
 mod create_close;
+mod dock_window;
 mod groups;
 #[cfg(windows)]
 mod hidden_shares;

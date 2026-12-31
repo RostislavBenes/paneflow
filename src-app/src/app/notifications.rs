@@ -400,6 +400,18 @@ impl PaneFlowApp {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
+        let acts_on_the_main_window = matches!(
+            action,
+            ToastAction::RetryUpdate | ToastAction::ReopenTab(_) | ToastAction::ShowSpace(_)
+        );
+        if acts_on_the_main_window
+            && self.moved_to_the_main_window(window, cx, {
+                let action = action.clone();
+                move |app, window, cx| app.run_toast_action(&action, window, cx)
+            })
+        {
+            return;
+        }
         match action {
             ToastAction::RetryUpdate => {
                 window.dispatch_action(Box::new(StartSelfUpdate), cx);

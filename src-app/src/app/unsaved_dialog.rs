@@ -42,6 +42,7 @@ pub(crate) struct UnsavedDialog {
     tabs: Vec<u64>,
     saving: bool,
     focused: bool,
+    host: crate::OverlayHost,
     return_focus: crate::FocusReturn,
 }
 
@@ -128,11 +129,32 @@ impl PaneFlowApp {
                 tabs,
                 saving: false,
                 focused: false,
+                host: self.overlay_host,
                 return_focus: crate::FocusReturn::default(),
             });
             cx.notify();
+        } else {
+            self.bring_unsaved_dialog_here(cx);
         }
         true
+    }
+
+    pub(crate) fn bring_unsaved_dialog_here(&mut self, cx: &mut Context<Self>) {
+        let host = self.overlay_host;
+        if let Some(dialog) = self.unsaved_dialog.as_mut()
+            && dialog.host != host
+        {
+            dialog.host = host;
+            dialog.focused = false;
+            dialog.return_focus = crate::FocusReturn::default();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn asks_about_unsaved_in(&self, host: crate::OverlayHost) -> bool {
+        self.unsaved_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.host == host)
     }
 
     pub(crate) fn close_unsaved_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -213,7 +235,7 @@ impl PaneFlowApp {
                         failures.push(message);
                     }
                 }
-                let _ = window_handle.update(cx, |_, window, cx| {
+                let answered = window_handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |app: &mut Self, cx: &mut Context<Self>| {
                         let Some(dialog) = app.unsaved_dialog.take() else {
                             return;
@@ -235,6 +257,14 @@ impl PaneFlowApp {
                         cx.notify();
                     });
                 });
+                if answered.is_err() {
+                    let _ = this.update(cx, |app: &mut Self, cx: &mut Context<Self>| {
+                        if let Some(dialog) = app.unsaved_dialog.as_mut() {
+                            dialog.saving = false;
+                            cx.notify();
+                        }
+                    });
+                }
             },
         )
         .detach();
@@ -329,6 +359,7 @@ impl PaneFlowApp {
                 .child(explanation)
                 .child(footer),
         )
+        .debug_selector(|| "unsaved-dialog".into())
         .track_focus(&self.unsaved_dialog_focus)
         .on_key_down(cx.listener(Self::handle_unsaved_dialog_key_down));
 

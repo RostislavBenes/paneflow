@@ -57,6 +57,11 @@ impl PaneFlowApp {
                     self.toggle_diff_dock(cx);
                 }
             }
+            title_bar::TitleBarEvent::OpenDiffDockMenu { anchor } => {
+                self.dismiss_transient_surfaces();
+                self.diff_dock_menu_open = Some(*anchor);
+                cx.notify();
+            }
             title_bar::TitleBarEvent::ToggleMainMenu { anchor, was_open } => {
                 self.dismiss_transient_surfaces();
                 self.title_bar_menu_open = (!was_open).then_some(*anchor);

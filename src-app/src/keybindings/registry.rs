@@ -622,6 +622,12 @@ pub(super) const ACTIONS: &[ActionMeta] = &[
         group: ShortcutGroup::Diff,
     },
     ActionMeta {
+        name: "detach_diff_dock",
+        factory: || Box::new(crate::DetachDiffDock),
+        description: "Open the Changes dock in a separate window",
+        group: ShortcutGroup::Diff,
+    },
+    ActionMeta {
         name: "diff_new_file_tab",
         factory: || Box::new(crate::DiffNewFileTab),
         description: "Diff dock: open a file tab",

@@ -152,6 +152,7 @@ pub(crate) enum Incoming {
     Applied {
         token: u64,
         ids: BTreeMap<u64, u64>,
+        created_panes: Vec<u64>,
     },
     Refused {
         token: u64,
@@ -672,6 +673,7 @@ fn drain(shared: &Shared, link: &Link, client_id: &str, inbox: &Inbox) -> bool {
                 Ok(applied) => Incoming::Applied {
                     token,
                     ids: placeholder_ids(&applied["ids"]),
+                    created_panes: created_panes(&applied["results"]),
                 },
                 Err(error) if error.is_transport() => {
                     let _ = inbox.send(Incoming::Refused {
@@ -853,6 +855,17 @@ fn open_terminal_on(
     if let Err(error) = spawned {
         let _ = inbox.send(Incoming::TerminalNotOpened(error.to_string()));
     }
+}
+
+fn created_panes(results: &Value) -> Vec<u64> {
+    results
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|result| result["created_pane_ids"].as_array())
+        .flatten()
+        .filter_map(Value::as_u64)
+        .collect()
 }
 
 fn placeholder_ids(ids: &Value) -> BTreeMap<u64, u64> {

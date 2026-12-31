@@ -1,3 +1,5 @@
+mod independent_windows;
+
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};

@@ -141,11 +141,12 @@ fn cap_malloc_arenas() {
 fn cap_malloc_arenas() {}
 
 pub(crate) const MAIN_WINDOW_TITLE: &str = "Paneflow";
+const SECOND_WINDOW_SHIFT: gpui::Pixels = gpui::px(40.);
 
 #[cfg_attr(target_os = "macos", allow(clippy::needless_update))]
-fn main_window_titlebar() -> gpui::TitlebarOptions {
+pub(crate) fn window_titlebar(title: &'static str) -> gpui::TitlebarOptions {
     gpui::TitlebarOptions {
-        title: Some(MAIN_WINDOW_TITLE.into()),
+        title: Some(title.into()),
         appears_transparent: true,
         #[cfg(target_os = "macos")]
         traffic_light_position: Some(crate::window_chrome::traffic_lights::origin_centered_in(
@@ -155,13 +156,10 @@ fn main_window_titlebar() -> gpui::TitlebarOptions {
     }
 }
 
-fn open_main_window<V: Render + 'static>(
-    cx: &mut App,
+pub(crate) fn window_decorations(
     config: &paneflow_config::schema::PaneFlowConfig,
-    mount: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
-) -> anyhow::Result<()> {
-    let bounds = crate::window_state::initial_bounds(cx);
-    let decorations = match config.window_decorations.as_deref() {
+) -> WindowDecorations {
+    match config.window_decorations.as_deref() {
         Some("server") => WindowDecorations::Server,
         Some("client") | None => WindowDecorations::Client,
         Some(other) => {
@@ -171,9 +169,44 @@ fn open_main_window<V: Render + 'static>(
             );
             WindowDecorations::Client
         }
-    };
+    }
+}
 
-    let titlebar_options = main_window_titlebar();
+#[cfg_attr(target_os = "macos", allow(unused_variables))]
+pub(crate) fn dress_window(
+    window: &mut Window,
+    config: &paneflow_config::schema::PaneFlowConfig,
+    cx: &mut App,
+) {
+    crate::app_icon::apply_to_window(window, config.resolved_app_icon());
+    #[cfg(target_os = "windows")]
+    if crate::app::constants::windows_supports_system_backdrop() {
+        crate::window_chrome::backdrop::apply_system_backdrop(
+            window,
+            crate::theme::active_palette().background.l > 0.5,
+            crate::window_chrome::frame_backdrop(config, window).is_blended(),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    crate::window_chrome::linux_backdrop::sync_window_backdrop(
+        window,
+        crate::window_chrome::frame_backdrop(config, window).is_blended(),
+        cx,
+    );
+}
+
+fn open_main_window<V: Render + 'static>(
+    cx: &mut App,
+    config: &paneflow_config::schema::PaneFlowConfig,
+    mount: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+) -> anyhow::Result<()> {
+    let mut bounds = crate::window_state::initial_bounds(cx);
+    if crate::instance::opened_by_another_window() {
+        bounds.origin += gpui::point(SECOND_WINDOW_SHIFT, SECOND_WINDOW_SHIFT);
+    }
+    let decorations = window_decorations(config);
+
+    let titlebar_options = window_titlebar(MAIN_WINDOW_TITLE);
 
     startup_trace::mark("window_requested");
     let options = WindowOptions {
@@ -187,21 +220,7 @@ fn open_main_window<V: Render + 'static>(
         ..crate::frame_policy::paced_window_options()
     };
     cx.open_window(options, |window, cx| {
-        crate::app_icon::apply_to_window(window, config.resolved_app_icon());
-        #[cfg(target_os = "windows")]
-        if crate::app::constants::windows_supports_system_backdrop() {
-            crate::window_chrome::backdrop::apply_system_backdrop(
-                window,
-                crate::theme::active_palette().background.l > 0.5,
-                crate::window_chrome::frame_backdrop(config, window).is_blended(),
-            );
-        }
-        #[cfg(target_os = "linux")]
-        crate::window_chrome::linux_backdrop::sync_window_backdrop(
-            window,
-            crate::window_chrome::frame_backdrop(config, window).is_blended(),
-            cx,
-        );
+        dress_window(window, config, cx);
 
         startup_trace::mark("window_created");
         mount(window, cx)
@@ -430,13 +449,13 @@ mod windows_startup_console_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_LOG_FILTER, Invocation, MAIN_WINDOW_TITLE, main_window_titlebar, refused_update,
-        should_load_login_shell_env_for_startup,
+        DEFAULT_LOG_FILTER, Invocation, MAIN_WINDOW_TITLE, refused_update,
+        should_load_login_shell_env_for_startup, window_titlebar,
     };
 
     #[test]
     fn the_main_window_is_named_paneflow_for_window_managers_and_switchers() {
-        let titlebar = main_window_titlebar();
+        let titlebar = window_titlebar(MAIN_WINDOW_TITLE);
         assert_eq!(titlebar.title.as_deref(), Some(MAIN_WINDOW_TITLE));
         assert_eq!(MAIN_WINDOW_TITLE, "Paneflow");
         assert!(titlebar.appears_transparent);

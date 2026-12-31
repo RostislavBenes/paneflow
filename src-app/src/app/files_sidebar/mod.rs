@@ -104,10 +104,29 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn focus_files_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.moved_to_the_dock_window(window, cx, |app, window, cx| {
+            app.focus_files_sidebar(window, cx);
+        }) {
+            return;
+        }
         self.files_sidebar
             .read(cx)
             .focus_handle(cx)
             .focus(window, cx);
+    }
+
+    pub(crate) fn files_root(&self, cx: &gpui::App) -> Option<PathBuf> {
+        let ws = self.active_workspace()?;
+        if !ws.cwd.is_empty() {
+            return Some(PathBuf::from(&ws.cwd));
+        }
+        let tab = ws.active_tab();
+        let pane = self
+            .focused_layout_pane()
+            .filter(|pane| tab.shows_pane(pane))
+            .or_else(|| tab.first_pane())?;
+        let terminal = pane.read(cx).active_terminal_opt()?;
+        terminal.read(cx).inherited_cwd()
     }
 
     pub(crate) fn toggle_files_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -118,11 +137,10 @@ impl PaneFlowApp {
         let Some(ws) = self.active_workspace() else {
             return;
         };
-        if ws.cwd.is_empty() {
+        let Some(root) = self.files_root(cx) else {
             self.show_toast("Set a workspace folder to browse files", cx);
             return;
-        }
-        let root = PathBuf::from(&ws.cwd);
+        };
         let persisted = ws.files_expanded.clone();
         self.files_sidebar_workspace = Some(ws.id);
         self.dismiss_transient_surfaces();
@@ -204,9 +222,16 @@ impl PaneFlowApp {
 
     pub(crate) fn sync_files_sidebar_session(&mut self, cx: &mut Context<Self>) {
         self.sync_diff_dock_session(cx);
-        let wanted = self
-            .active_workspace()
-            .is_some_and(|ws| !ws.cwd.is_empty() && ws.active_tab().files_sidebar_open);
+        let workspace = self.active_workspace().map(|ws| ws.id);
+        let root = self.files_root(cx).or_else(|| {
+            self.files_sidebar_root
+                .clone()
+                .filter(|_| self.files_sidebar_workspace == workspace)
+        });
+        let wanted = root.is_some()
+            && self
+                .active_workspace()
+                .is_some_and(|ws| ws.active_tab().files_sidebar_open);
         if wanted != self.files_sidebar_open {
             if wanted {
                 self.toggle_files_sidebar(cx);
@@ -218,10 +243,9 @@ impl PaneFlowApp {
         if !self.files_sidebar_open {
             return;
         }
-        let Some(ws) = self.active_workspace() else {
+        let (Some(ws), Some(root)) = (self.active_workspace(), root) else {
             return;
         };
-        let root = PathBuf::from(&ws.cwd);
         if self.files_sidebar_root.as_ref() == Some(&root)
             && self.files_sidebar_workspace == Some(ws.id)
         {

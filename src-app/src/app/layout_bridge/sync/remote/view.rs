@@ -257,6 +257,7 @@ impl Page {
             "toggle_files_sidebar"
             | "toggle_diff_dock"
             | "toggle_diff_dock_maximize"
+            | "detach_diff_dock"
             | "diff_new_file_tab"
             | "diff_new_terminal_tab"
             | "open_file_finder"

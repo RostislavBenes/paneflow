@@ -199,6 +199,13 @@ impl FocusReturn {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OverlayHost {
+    #[default]
+    Main,
+    Dock,
+}
+
 #[derive(Clone)]
 pub(crate) struct FilesContextMenu {
     pub(crate) root: std::path::PathBuf,
