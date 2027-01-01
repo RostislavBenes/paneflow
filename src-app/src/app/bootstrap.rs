@@ -67,6 +67,15 @@ impl PaneFlowApp {
         crate::instance::claim_or_exit();
         crate::startup_trace::mark("instance_claimed");
         let requests = perform_queue::start();
+        cx.on_app_quit(|app, _| {
+            let closing = app.remote_hosts.close_every_forward();
+            smol::unblock(move || {
+                for forward in closing {
+                    let _ = forward.join();
+                }
+            })
+        })
+        .detach();
         cx.on_app_quit(|_, cx| {
             let language_servers =
                 crate::app::diff_dock::code::language_server::client_for_quit(cx);
@@ -525,6 +534,7 @@ impl PaneFlowApp {
             about_dialog: None,
             set_aside_dialog: crate::app::set_aside_dialog::SetAsideDialog::new(cx.focus_handle()),
             system_info_dialog: None,
+            quick_look: None,
             quit_dialog: None,
             quit_dialog_focus: cx.focus_handle(),
             fleet_search: None,
@@ -535,6 +545,7 @@ impl PaneFlowApp {
             branch_prompt_focus: cx.focus_handle(),
             recent_workspaces,
             star_prompt: crate::app::star_prompt::load(),
+            followed_link: None,
             onboarding,
             welcome_focus: cx.focus_handle(),
             clone_repo: None,

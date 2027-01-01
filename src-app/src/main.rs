@@ -65,9 +65,11 @@ mod pane_group;
 mod pane_state;
 mod pane_text;
 mod perform_queue;
+mod port_forward;
 mod probe_log;
 #[cfg(test)]
 mod redraw_guard;
+mod remote_file;
 mod runtime_paths;
 #[cfg(all(test, target_os = "linux"))]
 mod scene_export;
@@ -402,6 +404,7 @@ struct PaneFlowApp {
     usage: crate::app::usage::UsagePanel,
     about_dialog: Option<crate::app::about_dialog::AboutDialog>,
     set_aside_dialog: crate::app::set_aside_dialog::SetAsideDialog,
+    quick_look: Option<gpui::Entity<crate::app::quick_look::QuickLookView>>,
     system_info_dialog: Option<crate::app::system_info_dialog::SystemInfoDialog>,
     quit_dialog: Option<crate::app::quit_dialog::QuitDialog>,
     quit_dialog_focus: FocusHandle,
@@ -413,6 +416,7 @@ struct PaneFlowApp {
     branch_prompt_focus: FocusHandle,
     recent_workspaces: Vec<app::recents::RecentWorkspace>,
     star_prompt: app::star_prompt::StarPrompt,
+    followed_link: Option<gpui::Task<()>>,
     onboarding: app::onboarding::OnboardingView,
     welcome_focus: FocusHandle,
     clone_repo: Option<app::clone_repo::CloneRepoState>,

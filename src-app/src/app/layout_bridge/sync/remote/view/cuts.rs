@@ -20,7 +20,12 @@ use crate::test_server::{Relay, TestServer, call, listen_until_a_line_comes};
 use crate::workspace::{Workspace as Local, next_workspace_id_in};
 
 mod detached;
+mod drags;
+mod files;
+mod forwards;
 mod grid;
+mod links;
+mod pages;
 mod tabs;
 
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -1476,7 +1481,11 @@ fn a_window_selects_during_a_cut_the_text_its_server_gives_for_the_same_gesture(
         .iter()
         .rposition(|line| line.starts_with("alpha beta delta"))
         .unwrap() as f32;
-    let tail = (columns / 2) as f32;
+    let server = Pointing::at(&mut lab, pane);
+
+    lab.relay.mute.store(true, Ordering::Release);
+    lab.wait_for_a_reconnecting_pane(pane);
+    let tail = (long.len() - lab.grid_of(&terminal).0) as f32;
     let gestures = [
         ((7.5, 0.0), (7.5, 0.0), 2, false, "beta".to_owned()),
         (
@@ -1500,10 +1509,6 @@ fn a_window_selects_during_a_cut_the_text_its_server_gives_for_the_same_gesture(
         };
         (gesture, expected)
     });
-    let server = Pointing::at(&mut lab, pane);
-
-    lab.relay.mute.store(true, Ordering::Release);
-    lab.wait_for_a_reconnecting_pane(pane);
     for (gesture, expected) in &gestures {
         let shown = lab.selected_in_the_window(pane, gesture);
         assert_eq!(shown.as_ref(), Some(expected), "in the window");

@@ -15,6 +15,7 @@ use crate::app::floating_panes::shared::toggle_op;
 #[cfg(test)]
 use crate::app::layout_bridge::sync::PLACEHOLDER_FLOOR;
 use crate::app::layout_bridge::{gestures::terminal_definition, remote_grid::LOCAL_ONLY};
+use crate::app::remote_files::{FileSource, RemoteFile};
 use crate::app::window::FocusReturn;
 use crate::keybindings::ShortcutTable;
 use crate::pane::PaneSurface;
@@ -423,6 +424,11 @@ impl RemoteHosts {
             .iter()
             .filter_map(|item| item.page.actions_due.front())
             .map(|due| due.until)
+            .chain(
+                self.hosts
+                    .iter()
+                    .filter_map(|item| item.forwards.next_end()),
+            )
             .min()
     }
 
@@ -700,10 +706,26 @@ impl RemoteHosts {
                             if matches!(
                                 event,
                                 TerminalEvent::SelectionCopied
+                                    | TerminalEvent::OpenWorkspaceLink(_)
                                     | TerminalEvent::Notice(_)
                                     | TerminalEvent::NoticeOver(_)
                             ) {
                                 app.handle_terminal_event(source.clone(), event, cx);
+                            }
+                            if let TerminalEvent::OpenForwardedPage(address) = event {
+                                app.forward_port_of(&id, address.clone(), true, cx);
+                            }
+                            if let TerminalEvent::QuickLook { files, window } = event {
+                                let host = Some(id.clone());
+                                app.show_quick_look(files.clone(), &source, host, *window, cx);
+                            }
+                            if let TerminalEvent::OpenRemoteFile(path) = event {
+                                let file = RemoteFile {
+                                    host: id.clone(),
+                                    source: FileSource::Terminal(source.downgrade()),
+                                    path: path.clone(),
+                                };
+                                app.open_remote_file(file, cx);
                             }
                             if matches!(event, TerminalEvent::RemoteSessionMissing)
                                 && let Some(host) = app.remote_hosts.live(&id)

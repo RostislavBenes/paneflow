@@ -21,7 +21,7 @@ share a lineage, not a stylesheet.
 | --- | --- |
 | `DESIGN.md` | Visual thesis, tokens, geometry, motion, component contracts, states, validation gate |
 | `AGENTS.md` | Engineering gates, cross-platform rules, commit conventions, no-comment policy |
-| `src-app/src/theme/` | Concrete palette values for the 32 bundled themes |
+| `src-app/src/theme/` | Concrete palette values for the 33 bundled themes |
 | `src-app/src/ui_primitives.rs`, `src-app/src/settings/components.rs`, `src-app/src/app/constants.rs` | The shared primitives and constants every surface must consume |
 | [paneflow.dev/docs](https://paneflow.dev/docs) | User-facing vocabulary (Agents, Workspaces, Settings pages) |
 
@@ -177,7 +177,7 @@ Section 4.9 lists what Classic changes.
 | Region | Role | Geometry | Source |
 | --- | --- | --- | --- |
 | Window | Client-side decorations on every platform | Default 1200 by 800, minimum 800 by 500, corner radius 10, border 1, resize border 10, shadow black 0.4 blurred 5 when floating | `src-app/src/window_state.rs`, `src-app/src/app/constants.rs`, `src-app/src/window_chrome/csd.rs` |
-| Title bar | Drag region, the app icon (`icons/paneflow-app-icon.svg`, the Paneflow mark on every platform: two panes joined by one flowing stroke, warm orange at the top right cooling through pink and lavender to sky blue at the bottom left, a 96 px raster of the portable master, a 16 px glyph centered in a 20 px control) before the main menu while the sidebar shows, the main menu, the sidebar's actions (over a compact sidebar, the main menu alone, centered over the tiles, or after the traffic lights on macOS), workspace name, diff dock toggle, caption controls | Height max(1.75 rem, 32 px); control size 20; edge inset 8; control spacing 12; macOS brand padding 80 for the traffic lights | `src-app/src/window_chrome/title_bar.rs` |
+| Title bar | Drag region, the app icon (`icons/paneflow-app-icon.svg`, the Paneflow mark on every platform: an indigo cloud holding a white `>_` prompt, lilac and pale blue at the top deepening through violet and sky blue to indigo at the bottom, a 96 px raster of the portable master, a 16 px glyph centered in a 20 px control) before the main menu while the sidebar shows, the main menu, the sidebar's actions (over a compact sidebar, the main menu alone, centered over the tiles, or after the traffic lights on macOS), workspace name, diff dock toggle, caption controls | Height max(1.75 rem, 32 px); control size 20; edge inset 8; control spacing 12; macOS brand padding 80 for the traffic lights | `src-app/src/window_chrome/title_bar.rs` |
 | Primary sidebar | Workspaces rail in Agents, navigation in Settings | The Workspaces rail sits on the left, or on the right when `tab_placement` is `right`, is 240 wide by default and resizes by the edge facing the panes from 44 up to what leaves the main panel 200 px, collapsing below 22, with a detent on the default; the Settings navigation is a fixed 300; slides in 150 ms | `src-app/src/app/sidebar/mod.rs`, `src-app/src/app/sidebar/resize.rs`, `src-app/src/app/render.rs` |
 | Tab bar | The tabs of the shown workspace when `tab_placement` is `above` (the default) or `below`: the title bar's leading controls, Show Activity, Command Palette, the workspace button, the tabs, then New tab | Full width, 38 high with 6 px kept on the window side, so tabs are 32 high; tabs are 240 wide and shrink to 80 before the bar scrolls, 4 px apart. The bar looks the same in Rounded and Classic, except its tabs, which follow **Sidebar tabs**. New tab is a 26 by 24 px header button with the hover of the others. Above, it takes the place of the title row: the panes start 4 px under it, and the window controls are 42 high so they end on the panes' top edge (a 1 px divider there in Classic). Below, the panes rise to the window top. The sidebar then opens over the panes on demand | `src-app/src/app/sidebar/tab_strip.rs` |
 | Main panel | The inset card that holds the pane grid or a Settings page | Inset 4 on right and bottom, and on the left only when the sidebar is hidden; radius 10; four corner masks painted in the shell color, transparent while a chrome material is active, so no surface inside the panel paints its own square background | `src-app/src/app/render.rs`, `src-app/src/window_chrome/mod.rs` |
@@ -219,7 +219,7 @@ hides the workspace name while Settings is open.
 | Quit dialog | Centered | The card of the unsaved files dialog at `PANE_CARD_RADIUS`, 460 wide: the question with the session and agent counts (detached terminals are counted and named as such), one muted line of consequence, the `Remember my choice` toggle row on `surface_hover_color` at 0.5 on radius 8 (after a failed stop, a muted 11 px `Show details` trigger with a 12 px chevron instead, collapsed by default, that unfolds a `menu_panel` of the raw host errors, one per line in Geist Mono 11, scrolling past 160 px), then a footer whose alternative destructive action (`destructive_button`) sits alone on the leading edge, apart from `Cancel` and the default action on the trailing edge. The default action is the one Enter runs: a solid `switch_blue` button, or `Cancel` when every other choice ends sessions. When the setting is to stop everything and the window has not reached a server that is starting, the same card shows the server's step and says programs keep running, with only `Cancel` and `Quit anyway`. Tab, Shift-Tab, left and right move a 1 px `outline_color` ring at 0.35, drawn 3 px outside the control with a concentric radius, across the toggle row or the details trigger and the buttons; Enter or Space runs the ringed control and Escape cancels | `src-app/src/app/quit_dialog.rs` |
 | Layout notice dialog | Centered | The card of the unsaved files dialog at `PANE_CARD_RADIUS`, 520 wide: what happened to the saved layout, then a `menu_panel` with the file and its whole folder in Geist Mono 12, wrapped and never cut, beside a 48 px muted label column. The programs left without a tab follow in the band of the confirmation dialogs, running ones first, twins on one row, scrolling past 200 px, then the muted line that says how cleanup resumes. `Copy path` and `Reveal in File Explorer` (or Finder, or File Manager) stay beside a solid `Close` in `switch_blue`. Escape and Enter close, a second notice waits for the first, and focus returns to where it was | `src-app/src/app/set_aside_dialog.rs` |
 | System Info dialog | Centered | The card of the unsaved files dialog at squircle 20, 560 wide, padding 20: a 44 px app icon beside a 16 px Semibold title and the build line at 11 px muted, then one 11 px muted eyebrow and one `menu_panel` per report section (`System`, `Rendering`) whose rows set a 116 px muted label column beside the value in Geist Mono 12, then the privacy line at 11 px muted, `Close`, and a solid `Copy` button in the toggle blue `#339cff` with a white label (`solid_button`). Escape closes, Enter copies, and focus returns to where it was | `src-app/src/app/system_info_dialog.rs` |
-| About dialog | Centered | Opened by the app icon at the top left of the title bar, the main menu, the command palette and the macOS app menu. A compact card at squircle 8 (`PANE_RADIUS`), 320 wide: an 80 px box holding the full-color app icon (`icons/paneflow-app-icon-large.svg`, the Paneflow mark about 64 px), `Paneflow` at 16 px Semibold, `Version <version>` and `Built on <Month D, YYYY>` at 13 px muted, `Copyright <year> Arthur Jean` 16 px below, and a centered update button that follows the update state the title bar pill shows (`about_update_button`): `Check for Updates` before any check or after a failed one, `Checking…`, `Up to Date` once the last check found nothing, `Try Again` after a failed manual check, `Update to <version>` in blue (`#1a6ff6`) when an update is available (it starts the same install as the pill), `Downloading…` and `Installing…`, `Restart to Update` in blue, `Retry Update`, and `Update via rpm-ostree` or `Update via Package Manager` for a system install. A state with nothing to do draws the button disabled: `surface_hover_color` at 0.5, muted ink at 0.7, no hover. A 24 px close button with a 12 px glyph sits 12 px from the top right corner. The build date comes from `build.rs` (`PANEFLOW_BUILD_DATE`, `SOURCE_DATE_EPOCH` when set, otherwise the day the build script last ran, so an incremental debug build can show an older day). Escape, Enter and a click outside the card close it, and focus returns to where it was. Like every dialog on `modal_backdrop`, the 0.55 black scrim occludes the window: nothing behind it takes a hover, a click or a selection, and the click that closes it reaches nothing else | `src-app/src/app/about_dialog.rs` |
+| About dialog | Centered | Opened by the app icon at the top left of the title bar, the main menu, the command palette and the macOS app menu. A compact card at squircle 8 (`PANE_RADIUS`), 320 wide: an 80 px box holding the full-color app icon (`icons/paneflow-app-icon-large.svg`, the Paneflow mark about 64 px), `Paneflow` at 16 px Semibold, `Version <version>` and `Built on <Month D, YYYY>` at 13 px muted, `Copyright <year> Arthur Jean` 16 px below, and a centered update button (`about_update_button`), one neutral fill in every state: `Check for Updates`, `Checking for Updates…`, `Up to Date` only after a check started from this opening of the dialog found nothing, `Install Update`, also after a failed install, `Downloading Update…`, `Installing Update…`, `Restart to Update`, `Restarting…`, and `Update via rpm-ostree` or `Update via Package Manager` for a system install. A failed check returns to `Check for Updates`. Its tooltip reads `Last Checked: 5 minutes ago`, and is absent before the first check. The check itself is told by the update toasts, which stay above the scrim. A state with nothing to do draws the button disabled: `surface_hover_color` at 0.5, muted ink at 0.7, no hover. A 24 px close button with a 12 px glyph sits 12 px from the top right corner. The build date comes from `build.rs` (`PANEFLOW_BUILD_DATE`, `SOURCE_DATE_EPOCH` when set, otherwise the day the build script last ran, so an incremental debug build can show an older day). Escape, Enter and a click outside the card close it, and focus returns to where it was. Like every dialog on `modal_backdrop`, the 0.55 black scrim occludes the window: nothing behind it takes a hover, a click or a selection, and the click that closes it reaches nothing else | `src-app/src/app/about_dialog.rs` |
 
 ## 4. Foundations
 
@@ -246,37 +246,45 @@ inside `theme/builtin.rs`.
 
 ### 4.2 Semantic roles
 
-Tidepool is the built-in dark default. Default Light is the built-in light default.
+Default Dark is the built-in dark default. Default Light is the built-in light
+default. Default Dark mirrors Default Light: neutral greys, a frame darker than
+the work surface, cards lighter than it, the GitHub dark ANSI colors for the
+GitHub light ones, and Catppuccin Mocha syntax for Latte, with comments one step
+lighter to stay legible. Its greys rise in even steps from the frame to the work
+surface, the cards, the resting control fill and the hairlines. A dark
+`divider_color` is opaque: edges such as `surface_edge` replace its alpha, which
+turns a translucent white into a bright line.
 
-| Role | Use | Tidepool | Default Light |
+| Role | Use | Default Dark | Default Light |
 | --- | --- | --- | --- |
-| `background` | Terminal and panel background, the work surface; the Settings page paints `settings_page_color` instead, which is `background` in dark and `card_color` blended 5% toward `text_color` in light; under Blended it takes the terminal card color of the table in section 7 | `#14181a` | `#fafafa` |
-| `foreground` | Terminal default text | `#c8d3d3` | `#1f2328` |
-| `cursor`, `cursor_text` | Terminal cursor and the glyph drawn under a block cursor | `#7fd8c4`, `#14181a` | `#1f2328`, `#fafafa` |
-| `terminal_selection_background` | Terminal selection; its foreground is recomputed, never set | `#23393c` | `#b6d5fb` |
-| `surface_color` | Cards inside a panel, menu surfaces, the title bar of Default | `#111516` | `#e6e6e9` |
-| `surface_hover_color` | Pills, search fields, resting control fill | `#191d1f` | `#d7d7dc` |
-| `divider_color` | Hairlines, card outlines, pane card border | `#42484a` | black at 0.2 |
-| `text_color` | Primary text, icons on hover | `#c8d3d3` | `#111318` |
-| `text_muted_color` | Secondary text, icons at rest, eyebrows | `#949d9e` | `#464a52` |
-| `overlay_tint_color` | The color every hover, pressed and selected fill tints at an alpha | `#c8d3d3` | `#000000` |
-| `scrollbar_bar_color`, `scrollbar_active_color` | Scrollbar thumb at rest, and while hovered or dragged; the track is the thumb at 0.10 | `#42484a`, `#4e5556` | `#a9abb0`, `#6a6d74` |
-| `tooltip_background_color`, `tooltip_border_color`, `tooltip_text_color`, `tooltip_alt_text_color` | Tooltip fill, edge, label and secondary label | `#222628`, `#42484a`, `#c8d3d3`, `#949d9e` | `#ffffff`, `#a9abb0`, `#111318`, `#50545c` |
-| `accent_color` | Links, selected metadata, the one primary action | `#7fd8c4` | `#0969da` |
+| `background` | Terminal and panel background, the work surface; the Settings page paints `settings_page_color` instead, which is `background` in dark and `card_color` blended 5% toward `text_color` in light; under Blended it takes the terminal card color of the table in section 7 | `#17181b` | `#fafafa` |
+| `foreground` | Terminal default text | `#dfe2e7` | `#1f2328` |
+| `cursor`, `cursor_text` | Terminal cursor and the glyph drawn under a block cursor | `#dfe2e7`, `#17181b` | `#1f2328`, `#fafafa` |
+| `terminal_selection_background` | Terminal selection; its foreground is recomputed, never set | `#234a7d` | `#b6d5fb` |
+| `surface_color` | Cards inside a panel, menu surfaces, the title bar of Default | `#0e0f11` | `#e6e6e9` |
+| `surface_hover_color` | Pills, search fields, resting control fill | `#28292c` | `#d7d7dc` |
+| `divider_color` | Hairlines, card outlines, pane card border | `#303135` | black at 0.2 |
+| `text_color` | Primary text, icons on hover | `#eeeff2` | `#111318` |
+| `text_muted_color` | Secondary text, icons at rest, eyebrows | `#a9adb6` | `#464a52` |
+| `overlay_tint_color` | The color every hover, pressed and selected fill tints at an alpha | `#ffffff` | `#000000` |
+| `scrollbar_bar_color`, `scrollbar_active_color` | Scrollbar thumb at rest, and while hovered or dragged; the track is the thumb at 0.10 | `#484b51`, `#7f838b` | `#a9abb0`, `#6a6d74` |
+| `tooltip_background_color`, `tooltip_border_color`, `tooltip_text_color`, `tooltip_alt_text_color` | Tooltip fill, edge, label and secondary label | `#1d1e21`, `#36373b`, `#eeeff2`, `#a1a5ae` | `#ffffff`, `#a9abb0`, `#111318`, `#50545c` |
+| `accent_color` | Links, selected metadata | `#58a6ff` | `#0969da` |
+| `accent_fill_color` | The onboarding primary button, under a white or black label; the accent in every catalog theme | `#0969da` | `#0969da` |
 | `danger_color` | Failed agent state, destructive text | `#ff6963` | `#db262e` |
 | `outline_color` | Keyboard focus rings, drawn at 0.35 | `#2f6feb` | `#2f6feb` |
 | `highlight_color` | Search matches of the editor | `#ffd60a` at 0.45 | `#ffd60a` at 0.45 |
 | `selection_background`, `selection_foreground` | The clone bubble's primary action | `#1b3fa2`, `#ffffff` | `#1b3fa2`, `#ffffff` |
-| `colors[0..16]` | The sixteen ANSI colors | `#1f2527`, `#de7b73`, `#7cbfa0`, `#d2b071`, `#729fc0`, `#a68fc0`, `#66c2b5`, `#a9b7b7`, `#8d9b9d`, `#ea948d`, `#97d5b7`, `#e3c78e`, `#8fb8d4`, `#bcaad4`, `#86d9cc`, `#e5eded` | `#24292f` `#cf222e` `#116329` `#9d5c00` `#0969da` `#8250df` `#1b7c83` `#6e7781`, bright `#57606a` `#a40e26` `#1a7f37` `#a86a00` `#1f6feb` `#9a5cf0` `#2b8a99` `#8c959f` |
-| `title_bar_color`, `title_bar_inactive_color` | Window chrome; Default paints it with `surface_color` | `#111516` | `#e6e6e9` |
-| `card_color` | Modal cards; a Settings card (`kit::group`) paints white at 0.031 in dark and 0.4 in light inside a `text_color` edge at 0.04 (0.09 in light) instead | `#222628` | `#ffffff` |
-| `chrome_color` | Popups and floating chrome | `#222628` | `#ffffff` |
-| `added_color`, `modified_color`, `deleted_color`, `conflict_color` | Diffstat, status letters, change bars, attention border | `#7cbfa0`, `#d2b071`, `#de7b73`, `#d99672` | `#1a7f37`, `#9d5c00`, `#cf222e`, `#bc4c00` |
+| `colors[0..16]` | The sixteen ANSI colors | `#26282c` `#ff7b72` `#3fb950` `#d29922` `#58a6ff` `#bc8cff` `#39c5cf` `#b1bac4`, bright `#969ca5` `#ffa198` `#56d364` `#e3b341` `#79c0ff` `#d2a8ff` `#56d4dd` `#f0f3f6` | `#24292f` `#cf222e` `#116329` `#9d5c00` `#0969da` `#8250df` `#1b7c83` `#6e7781`, bright `#57606a` `#a40e26` `#1a7f37` `#a86a00` `#1f6feb` `#9a5cf0` `#2b8a99` `#8c959f` |
+| `title_bar_color`, `title_bar_inactive_color` | Window chrome; Default paints it with `surface_color` | `#0e0f11` | `#e6e6e9` |
+| `card_color` | Modal cards; a Settings card (`kit::group`) paints white at 0.031 in dark and 0.4 in light inside a `text_color` edge at 0.04 (0.09 in light) instead | `#1d1e21` | `#ffffff` |
+| `chrome_color` | Popups and floating chrome | `#1d1e21` | `#ffffff` |
+| `added_color`, `modified_color`, `deleted_color`, `conflict_color` | Diffstat, status letters, change bars, attention border | `#3fb950`, `#d29922`, `#ff7b72`, `#f0883e` | `#1a7f37`, `#9d5c00`, `#cf222e`, `#bc4c00` |
 | `added_background_color`, `deleted_background_color` | Row washes in the diff for a theme that sets `own_diff_washes`; every other theme washes rows with the change color at 0.07 over `background` | added, deleted at 0.12 | `#2da44e`, `#cf222e` at 0.16 |
 | `added_word_color`, `deleted_word_color` | Word washes inside a changed diff row for a theme that sets `own_diff_washes` | added, deleted at 0.40 | `#2da44e`, `#cf222e` at 0.40 |
 
-The other 30 themes in `src-app/src/theme/catalog.rs` include 8 light and
-22 dark palettes, listed alphabetically. They share four UI colors with the default palettes
+The other 31 themes in `src-app/src/theme/catalog.rs` include 8 light and
+23 dark palettes, listed alphabetically. They share four UI colors with the default palettes
 (`outline_color`, `highlight_color`, `selection_background`,
 `selection_foreground`). Additional roles are derived from the
 file: the title bar paints `surface_color` and cards and chrome paint
@@ -352,7 +360,6 @@ to the surfaces named:
 | `#83c3ff`, light `#0369a1` | Workspace row and Agents section `Done` badge | Light blue completion signal, identical in every theme of an appearance; the light value keeps the 10 px word at 4.5:1 |
 | `#408fff` (`STATUS_DONE_RGBA`, 0.25 0.56 1.0) and `#f27a29` (`STATUS_BLOCKED_RGBA`, 0.95 0.48 0.16) | Tab row icon badge of a Done and of a Blocked tab, and the activity view's `Done` and `Blocked` headings | Fixed status hues, identical in every theme and appearance; Error uses `danger_color` |
 | `#1a6ff6` | About dialog update button when a release is known or staged for restart | White label in every theme, with the shared button hover |
-| Logo gradient (`icons/brand-gradient.webp`) | Title bar update pill when a release is known or staged for restart | The colors of the app logo, blue to pink to orange, under white dots, glyph and label in every theme |
 | `#3553e2` | Sidebar star banner | Solid blue in both themes. White dots fade near the white label to keep the letters clear. |
 | `hsl(40 85% 55%)` | Callout warning, plan usage `Warn` level | Severity hue independent of theme |
 | `#D97757` | Claude Code logo in the usage capsule, bubble, and Settings card | Brand mark color, identical in every theme |
@@ -397,7 +404,7 @@ reporting no limits draws the bare track and never tints the capsule.
 | Usage ring | full | stroked circle, round caps | 14 px diameter, 2 px stroke, track in `text_color` at 0.13 |
 | Primary sidebar inline hover actions | 8 | continuous corner approximation | no border |
 | Sidebar row glyphs revealed on hover (tab close) | 8 | a 20 px target around the 11 px glyph, with the shared button hover, 6 px from the row's top, bottom and trailing edge; with no lane slot the glyph keeps 3.5 px (`SIDEBAR_GLYPH_EDGE_SPACE`) after it for that inset | no border |
-| Tab icon cards, shared row skin, secondary button, title bar update pill, sidebar update banner | 14 | squircle | tab icon card, 1 px `divider_color` |
+| Tab icon cards, shared row skin, secondary button | 14 | squircle | tab icon card, 1 px `divider_color` |
 | Tooltip | 4 | round | 1 px `tooltip_border_color` |
 | Tab card | 11: the 5 of its rows, 5 of padding and the 1 px edge | round | 1 px `tooltip_border_color` |
 | Theme tile | 16 | squircle in both interface styles | 1 px `divider_color` of the active theme; when selected, a 3 px `accent_color` ring of the active theme around it, 2 px off, concentric at 21 |
@@ -444,7 +451,11 @@ call site never branches on the style to pick a radius.
 | Sidebar header actions | 9 px from the sidebar edge, as many 26 px slots as fit after the title bar's leading controls (at least 64 px), none in the compact layout. The main menu lists the ones that do not fit, or all of them while the sidebar is compact or hidden: Show Activity (which opens the sidebar in full), Command Palette, a Switch Space submenu and Customize Sidebar…, which opens its menu in place of the main one |
 | Compact sidebar | below 120 px wide: margin 6 and 8 above the first tile, so the 44 px minimum holds square tiles; tabs are 32 px icon tiles with the tab icon (or a 16 px terminal glyph) centered and the title in the tab card, and a working tab pulses a `status_working_color` dot (1.4 s, 0.35 to 1); folding does not apply, so a folded workspace shows its tabs too, and an empty one a tile with its name; a 13 px divider stands between two workspaces only, a 1 px `divider_color` line inset 6 with the name in a tooltip, which a click or the arrow keys skip; once a remote host is saved, a divider stands above every workspace and its tooltip reads `host · workspace`; the title row keeps only the main menu; no header actions, no Agents or activity rows, no filter, no banner; the empty state, a failed worker, a wait for the server (a 16 px `clock` glyph in `text_muted_color` with the step in its tooltip, not a control) and remote workspaces are tiles as well; the footer stacks the usage capsule above New session |
 | Host header | 32 px tall, 4 px side padding, gap 6, 4 px above the first header and 12 px above the others. Medium 40/3 px label and icon, the icon centered in 20 px, in `text_color` at 0.7 opacity, or 0.35 once the user disconnected the host. While Paneflow connects, the icon pulses like a working tab. After a failure, a 44/3 px `triangle-alert` in `host_warning_color` replaces it: its tooltip, 280 px wide at most, gives the reason, and a click retries. The compact sidebar shows only the icon, centered in a 28 px row, in `text_muted_color`. Seven icons, `globe` by default (`HOST_ICONS` in `app/remote_hosts.rs`). `This Computer` has a header too, only while at least one remote host is saved, with the `laptop` icon when the computer has a battery and `monitor` otherwise. Hovering a header shows two 22 px heading buttons: plus at 0.5 opacity, which opens a session there and is absent while the host is not connected, then the chevron at 0.7. A click on the header or the chevron folds the sessions in 150 ms, ease-out cubic; showing a session unfolds its host. `Install` stands before the buttons, always visible, only when Paneflow is missing on the host. A right-click opens the host menu, in the compact sidebar too. `Edit Host` is a 440 px dialog with Host URL, Name, and Icon |
-| Remote workspace | The same heading, tab rows, tiles, tab card, rename field, and loader as a local workspace (`sidebar/remote_rows.rs`). Listening ports follow the title in `text_muted_color`. Each window keeps its own folds, in `window-state.json`. A click on the heading shows the workspace, then folds it. A right-click opens the row menu, with `Move Tab Up` and `Move Tab Down` in place of dragging. While the host is not connected, the rows stay and an action answers with a toast. The workspace opens in the normal window (`layout_bridge/remote_grid.rs`): same pane grid, headers, floating windows, and tab bar, where the workspace button names the host. The files sidebar, the dock, and the commands that open a local folder answer `Available for workspaces on this machine.` |
+| Remote workspace | The same heading, tab rows, tiles, tab card, rename field, and loader as a local workspace (`sidebar/remote_rows.rs`). Listening ports follow the title in `text_muted_color`. Each window keeps its own folds, in `window-state.json`. A click on the heading shows the workspace, then folds it. Tabs and headings are dragged with the same motion (`sidebar/drag_row.rs`), among the workspaces of their own host only. A dropped row stays in place until the server answers. A right-click opens the row menu, which also has `Move Tab Up` and `Move Tab Down`. `Close Other Workspaces` asks first, with the count and the computer in one line and no list. `Copy Workspace Link`, in the menu of local workspaces too, answers with a toast; a link that opens nothing within 10 seconds says why for 8 s (`app/workspace_links.rs`). While the host is not connected, the rows stay and an action answers with a toast. The workspace opens in the normal window (`layout_bridge/remote_grid.rs`): same pane grid, headers, floating windows, and tab bar, where the workspace button names the host. The files sidebar, the dock, and the commands that open a local folder answer `Available for workspaces on this machine.` |
+| Port forwards | Two command palette pages (`app/port_forwards.rs`), with the `link-square-02` icon on every row. `Forward port…`, in a remote workspace only: what was typed comes first, as `Forward host:port`, or as the forward that already runs for it, then the host's forwards, newest first. A forward is titled `localhost:port`, or `Forwarding host:port…` while it starts, with `host:port`, or `target via host` for another machine, then `Starting…`, `Reconnecting…`, or its number of connections. Enter opens a running one in the browser. `Close port forward…` lists the forwards of every host, then `Close all port forwards` once there are two. Toasts tell when a forward starts, fails, or closes. A sign-in page asked for by a program of the host (`app/opened_pages.rs`) gets its own forward on the same port: `Forwarding localhost:port for sign-in`, then `The forward closes when the sign-in is over.`, for 8 s. When the port cannot be had, the page still opens and the toast says why. That forward ends 3 s after the program stops listening, and after 15 minutes at most |
+| Remote file | Toasts only (`app/remote_files.rs`). `Downloading “name”` appears after 200 ms and stays until the file arrives. `Opened a copy of “name”` holds 2.5 s with `Show in folder`. A failure holds 8 s, with its reason on a second line. A file that could act on this computer reads `“name” was not opened`, with why on a second line and `Open anyway`. Nothing appears once the host is disconnected |
+| Quick Look | Modal card of 780 by 560 px, or the window less 48 px (`app/quick_look/`). Header: a 28 px file icon, the name, then the facts joined by `  ·  ` (`2 of 5`, `RS text`, `120 lines`, `800 × 600`, `Remote`, the size). Body: an image never larger than its own size, or text in the code font with line numbers, up to 256 KB. Any other state is one centered line of muted text, with a 220 px bar while a remote file downloads. The two 32 px arrows show when the pointer moves and hide when a key is pressed. `Left` and `Right` turn around the list, `Enter` opens, `Escape` closes |
+| Drag out of a Files pane | The system's own drag cursor from the moment the pointer leaves the window (`terminal/drag_out/`). Nothing shows while a remote file is copied after the drop. A failure is a toast, `Couldn't drag: reason`. A file brought back over a pane is copied there by the hosts, like a drag that never left |
 | Sidebar server notice | margin 8 with 4 below, the row padding and radius, 11 px text, gap 4. A failure fills with `danger_color` at 0.08 and offers `Retry`. A wait for the server appears only after 3 seconds, on the tab hover fill, with `Waiting for the server` in `text_color` over the current step in `text_muted_color` and no action; while the sidebar is hidden or Settings is open, the same words stand in a toast that stays until the wait ends and gives way to any other toast (`render_worker_notice`, `server_wait.rs`) |
 | Sidebar scrollbar | floating thumb 6 wide, radius 2, 4 px from the right edge and from both ends, at least 24 tall, `overlay_tint_color` at 0.25, shown only when the list overflows; the edge fades stay |
 | Sidebar tab icon | Up to six overlapping pane cards centered on the row, with a 24 by 20 px front card |
@@ -553,7 +564,7 @@ changes nothing. It sits in the sidebar capsule at 14 px.
 | Pane header buttons | 120 ms | ease-out quint | Tint of the action buttons and the close glyph; the close slot itself toggles with the header hover |
 | Unfocused pane dim | 130 ms, scaled by distance | ease-out quint | Overlay of the terminal background |
 | Primary sidebar slide | 150 ms | cubic ease-out | The panel inset follows the width. Double-clicking the resize handle glides the width back to the default on the same curve |
-| Star field (sidebar banner, update pill) | 350 ms fade after 150 ms, 2.9, 2.2 and 1.7 s per direction | ease-in-out | Three layers of six dots drift vertically between -3 and 3 px. Reduce Motion shows a still field immediately. |
+| Star field (sidebar banner) | 350 ms fade after 150 ms, 2.9, 2.2 and 1.7 s per direction | ease-in-out | Three layers of six dots drift vertically between -3 and 3 px. Reduce Motion shows a still field immediately. |
 | Resize edge nudge | 220 ms | smoothstep out over the first 32 %, smoothstep home over the rest | `resize_edge`: a drag that reaches the floor or the ceiling of a resizable edge pushes it 5 px past the limit and brings it home, once per visit to the limit however long the pointer is held there; the stored size never leaves its range. Used by the Workspaces sidebar |
 | Resize detent settle | 120 ms | cubic ease-out | `resize_edge`: when a drag catches or leaves a detent, the edge eases over the gap instead of jumping, trailing the pointer by the detent reach at most. Used by the Workspaces sidebar's default width |
 | Workspaces rows | 150 ms | cubic ease-out | `SidebarRowMotion`: folding or unfolding a workspace folder, or filtering the rail, fades each tab row while its measured height grows or shrinks, the group gap below a folder follows the last row, and the folder glyph crossfades between `folder.svg` and `folder-open.svg`; a new toggle retargets from the current state, and a folder seen for the first time rests |
@@ -567,7 +578,7 @@ changes nothing. It sits in the sidebar capsule at 14 px.
 | Terminal fling | `v(t) = v0 * exp(-4 t)` | exponential decay | Linux only (Wayland, and X11 under the libinput driver), from a stroke ending at 40 px/s or faster; the decay target is adjusted so the fling rests on a whole row. A new stroke, a key that returns to the live bottom, a scrollbar drag, a search match, a prompt jump, a page key or hiding the pane stops it |
 | Toast | 180 ms in, 1440 ms hold, 180 ms out | ease-in-out | 8 px lift on entry, 8 px drop on exit |
 | Status spinner | 1 s loop | linear rotate | Empty states (`panel_empty_state`). Static under reduced motion |
-| Comet spinner | 700 ms loop | linear rotate | `comet_spinner` on `icons/comet.svg`: a ring stroked at 0.12 of its size whose opacity ramps linearly from 0 to 1 clockwise from the top, with a round head at the top; every busy state of the title bar update pill. Static under reduced motion |
+| Comet spinner | 700 ms loop | linear rotate | `comet_spinner` on `icons/comet.svg`: a ring stroked at 0.12 of its size whose opacity ramps linearly from 0 to 1 clockwise from the top, with a round head at the top; the running states of the update toast. Static under reduced motion |
 | Sidebar loader | 0.7 to 5.2 s cycle, by style | per style | `sidebar_loader` (Settings, Interface, **Loader**): `infinity`, `wave`, `elastic`, `helix`, `waltz` (default), `droplet`, `rain`, `pulse`, `cube`, `globe`, `saturn`, `tornado`, `parade`, `halo` and `crown`, drawn as vector paths in a 14 px box and sampled every 30 ms by the shared sidebar clock. Reduce motion holds one pose |
 | Three dots and Matrix loaders | 1200 and 720 ms cycles | stepped every 90 ms | `dots`: three 3.5 px dots on a 5.5 px pitch, fading between 0.30 and 0.85, 0.2 s apart. `matrix`: 3 by 3 dots of 3 px, gap 1, trailing opacities 0.81, 0.49, 0.26 over a 0.06 base |
 | Startup splash | 2600 ms shimmer, 900 ms minimum on screen | linear | Letters at 0.54 alpha, shimmer to 0.82 |
@@ -740,7 +751,7 @@ Classic also changes the shell, after T3 Code: `flush_shell` in
 | --- | --- | --- |
 | Main panel | The shell has zero inset. Tiled panes meet at shared dividers. | `app/render.rs`, `PaneAppearance::new` in `pane_group/appearance.rs`, `flush_corner_radii` and `flush_border` in `layout/edges.rs` |
 | Dividers | 1 px `divider_color` lines: one down the right edge of the primary sidebar and one at the left edge of the compact dock | `app/render.rs`, `app/cli_diff_dock.rs` |
-| Title band | The title bar paints bare, its background and drag region only, under the panel. The shell overlays the brand (app icon while the sidebar shows, main menu) at the top left and the trailing controls (update pill, dock toggle, caption controls) at the top right | `render_brand`, `render_trailing` in `window_chrome/title_bar.rs` |
+| Title band | The title bar paints bare, its background and drag region only, under the panel. The shell overlays the brand (app icon while the sidebar shows, main menu) at the top left and the trailing controls (dock toggle, caption controls) at the top right | `render_brand`, `render_trailing` in `window_chrome/title_bar.rs` |
 | Pane headers | Every pane header is as tall as the title bar instead of 44. The pane grid starts at the top of the window, so the headers of the top row sit in the title band. The top-left header starts its tabs 13 px past the menu button when the sidebar is hidden, and the top-right header keeps its actions 8 px clear of the trailing controls when no dock is open; both widths are measured by zero-size probes. The empty part of a top-row header drags the window and zooms it on a double-click, while tabs, the new tab button and the header actions keep the press | `window_chrome/title_band.rs`, `pane_group.rs` |
 | Dock | The dock tab strip sits in the title band above the dock column, on the dock card background, followed by the trailing controls. The dock column has no header row and no card border, and the strip starts past the brand when the dock fills the panel with the sidebar hidden | `render_diff_dock_title_strip` in `app/diff_dock/mod.rs` |
 | Settings, onboarding, empty state, empty workspace, remote workspace that is loading or closed | The page background fills the title band up to the window's top edge, with no bar and no line. The content starts one title bar height lower, and the trailing controls sit on the page background. Only the tab bar placed above keeps a 1 px `divider_color` line under it | `app/render.rs`, `render_terminal_card` in `app/welcome.rs` |
@@ -826,31 +837,13 @@ red with a white glyph and follows the card's top-right corner. The header under
 room for the toggle and the card together. The card is not drawn when it would hold
 nothing, as on macOS with no workspace shown. On Windows, when the caption glyphs are visible, a
 centered 1 px by 16 px `divider_color` divider follows it after an 8 px gap; with no
-caption controls it keeps the 8 px edge inset. Between the center and the diff dock
-toggle sits the update pill, the single control for every update state
-(`resolve_update_pill` in `app/self_update_flow.rs`): height 24, padding 10,
-gap 5, squircle 14 through `squircle_skin`, no border, 12 px Medium like
-`solid_button`, except when a release is ready to install. Any known
-release raises it, whether the startup check, the four-hourly recheck, or
-`Help > Check for Updates…` (the `PaneFlow` menu on macOS) found it.
-`v<x.y.z> available` and `Restart to update` share the look of the sidebar star
-banner: height 28, padding 24, 13 px Semibold, and the drifting white dots, over
-the logo gradient (`brand_gradient_fill`) instead of blue, with a white
-download or refresh glyph and label; a click installs or restarts. Every
-actionable state fires on click release, never on press, and exposes the
-button role with its label as the accessible name. Once `Restart to update` is
-clicked the button keeps its gradient with its label while the sessions stop and the
-app restarts, the refresh glyph swapped for the white comet spinner, and further
-clicks do nothing.
-`Downloading update…` and `Installing update…` show the 12 px comet spinner in
-`text_color` on `surface_hover_color` at 0.7 opacity; `Update via rpm-ostree` and `Update via package
-manager` show the tool glyph on `surface_hover_color`; a failed install reads `Retry update`
-with the 12 px alert glyph in `deleted_color` on its 0.12 wash and retries on
-click. No state carries a dismiss control: the pill stays until the release is
-installed. A manual check lays its transient states over the same slot: `Checking for
-updates…` with the comet spinner on `surface_hover_color` at 0.7 opacity, then `Paneflow is up to
-date` in `added_color` with no glyph, or `Retry update check` with the alert glyph
-in `deleted_color`, each on its 0.12 wash and gone after 3 s. On Windows the caption glyphs are native Windows 11
+caption controls it keeps the 8 px edge inset. The bar holds no update control:
+toasts tell the news (5.8), the button of the About dialog acts on it, and while a
+release is known or staged a dot marks the app icon (`update_dot`), whose click opens
+that dialog. The dot is centered on the top-right corner of the 16 px icon: a 3 px
+radius disc in `#408fff` over a 4 px radius disc in `surface_color`. A sidebar that is
+hidden or compact takes the icon and its dot with it.
+On Windows the caption glyphs are native Windows 11
 shapes; on macOS the traffic lights get 80 px of brand padding. The title bar
 draws no bottom hairline inside the cockpit shell; the panel inset separates
 it from the content. In the Classic style the bar paints bare and the shell
@@ -1205,14 +1198,8 @@ until the server confirms the order. Escape cancels either drag.
 Folder drop placeholder while dragging: margin 6, radius 8, blue at 0.10 with a 0.22
 border and a 2 px line.
 
-The footer stacks, top to bottom: the manual-check failed
-banner when the last manual check could not reach the feed (margin 6, height
-30, padding 8 leading and 3 trailing, squircle 14 on the active row tint, a
-14 px `deleted_color` alert glyph, `Update check failed` at 12 px Medium, a 24 px
-`Retry` button at 12 px Medium on `text_color` at 0.08 to 0.12, and a
-`dismiss_button`, both squircle 7 so they sit concentric in the banner; the
-banner itself is not clickable), the star banner in its place when it does not
-show, from the first launch until it is used or dismissed (36 px tall, inset
+The footer stacks, top to bottom: the star banner,
+from the first launch until it is used or dismissed (36 px tall, inset
 8 px on each side, squircle 14). The banner centers `Star on GitHub` in
 13 px Semibold over a field of white dots on solid blue. Below 180 px the
 label shortens to `Star`. The background darkens on hover and returns to
@@ -1773,7 +1760,7 @@ page, and reduced motion jumps. 15 px under the names a 6 px thumb in
 drags. A card pads 16, 12 at the bottom. Picking a tile sets the theme of that
 appearance (`light_theme` or `dark_theme`) without changing the mode, so the
 window repaints only when the tile's appearance is the one it shows.
-In General, the App icon row shows its four icons (Default, Dawn, Dusk, Gleam) at once, under
+In General, the App icon row shows its four icons (Nebula, Aurora, Eclipse, Nova) at once, under
 its title: a 40 px icon centered in an 88 by 64 card, 16 px
 apart, wrapping when the page is narrow. The cards share the plate, the
 selection ring and the centered name of the theme tiles, and picking one applies
@@ -2280,6 +2267,17 @@ and get the 15 px error icon. The release toast is an ordinary toast: the line
 `paneflow.dev/docs/changelog/<tag>` and dismisses it. It lands 1500 ms after
 boot, once the window is painted, and holds four times the default.
 
+Updates speak through one toast (`UpdateToast`), each message
+replacing the last in place, without a new entry motion. `Checking for updates…` and
+`Downloading update…` show the comet spinner and stay until the next message.
+`Paneflow is up to date` shows `icons/info.svg` and holds 2.5 s. `An update is
+available` (`icons/download.svg` in `accent_color`, `Download`), `Update failed` with
+its reason on a second line (alert glyph, `Retry`), and `Update installed.`
+(`icons/circle-check.svg` in `added_color`, `Relaunch Now`) stay until answered or
+closed with the 24 px dismiss button. Any other toast passes in front of a staying one,
+which then returns. A release found in the background shows `An update is available`
+once; its download and its install speak like the ones asked for by hand.
+
 Terminal connection notices stay centered 10 px above the bottom of their
 pane, up to 420 px wide. They share the toast surface, padding, and Glass
 setting. In Rounded, their actions use the same capsule buttons as toasts.
@@ -2612,7 +2610,7 @@ design review would raise anywhere.
 
 Before a UI change is ready for review, confirm on a real build:
 
-1. Tidepool and Default Light, plus one other light and one other dark
+1. Default Dark and Default Light, plus one other light and one other dark
    theme of the catalog.
 2. The native material on and off on the platform you are on, and a stated
    inspection of the other two platforms if you cannot run them.

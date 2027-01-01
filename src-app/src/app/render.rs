@@ -855,7 +855,7 @@ impl Render for PaneFlowApp {
                     .map(|ws| ws.sidebar_title().to_owned()),
             }
         };
-        let update_pill = self.update_pill();
+        let update_waiting = self.offered_version().is_some();
         let diff_dock_detached = self.diff_dock.detached;
         let diff_dock_toggle = self
             .diff_dock_toggle_available()
@@ -880,7 +880,7 @@ impl Render for PaneFlowApp {
             tb.compact_rail_width = compact_rail_width;
             tb.main_menu_open =
                 self.title_bar_menu_open.is_some() || self.title_bar_customize_menu.is_some();
-            tb.update_pill = update_pill;
+            tb.update_waiting = update_waiting;
             tb.cockpit = true;
             tb.cockpit_material_active = backdrop.is_blended();
             tb.detached = true;
@@ -982,6 +982,8 @@ impl Render for PaneFlowApp {
             .on_action(cx.listener(Self::handle_toggle_diff_dock_maximize))
             .on_action(cx.listener(Self::handle_open_command_palette))
             .on_action(cx.listener(Self::handle_open_terminal_host_picker))
+            .on_action(cx.listener(Self::handle_forward_port))
+            .on_action(cx.listener(Self::handle_close_port_forward))
             .on_action(cx.listener(Self::handle_clone_repository))
             .on_action(cx.listener(Self::handle_diff_new_file_tab))
             .on_action(cx.listener(Self::handle_open_file_finder))
@@ -1446,6 +1448,8 @@ impl Render for PaneFlowApp {
         app_content = app_content.children(self.render_set_aside_dialog(window, cx));
         app_content = app_content.children(self.render_surface_creator(window, cx));
         app_content = app_content.children(self.render_host_dialogs(window, cx));
+
+        app_content = app_content.children(self.quick_look.clone());
 
         if self.system_info_dialog.is_some() {
             app_content = app_content.child(self.render_system_info_dialog(cx));

@@ -354,6 +354,103 @@ fn a_link_rewritten_in_place_opens_its_new_address(cx: &mut gpui::TestAppContext
 }
 
 #[gpui::test]
+fn a_local_page_of_a_remote_pane_is_asked_for_through_a_forward(cx: &mut gpui::TestAppContext) {
+    let (terminal, _host, cx) = pumped_terminal_printing(cx, "");
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = std::rc::Rc::clone(&asked);
+    cx.update(|_, cx| {
+        cx.subscribe(&terminal, move |_, event: &TerminalEvent, _| {
+            if let TerminalEvent::OpenForwardedPage(address) = event {
+                seen.borrow_mut().push(address.page_at(9));
+            }
+        })
+        .detach();
+    });
+    terminal.update(cx, |view, _| {
+        view.terminal.remote = true;
+        view.open_url = |url| panic!("{url} opened on this computer");
+    });
+    let link = "\x1b[3;1H\x1b]8;;http://127.0.0.1:3000/app\x1b\\open\x1b]8;;\x1b\\";
+    paint(&terminal, cx, &format!("\x1b[2J{link}\x1b[5;1H1"));
+    let position = at(&terminal, cx, 2, 1.5);
+    cx.simulate_mouse_move(position, None, link_modifiers());
+    assert!(hovered_uri(&terminal, cx).is_some());
+    cx.simulate_mouse_down(position, MouseButton::Left, link_modifiers());
+    cx.simulate_mouse_up(position, MouseButton::Left, link_modifiers());
+    settle_until(cx, "the asked page", |_| !asked.borrow().is_empty());
+    assert_eq!(*asked.borrow(), ["http://localhost:9/app"]);
+}
+
+#[gpui::test]
+fn a_workspace_link_opens_in_the_window(cx: &mut gpui::TestAppContext) {
+    let (terminal, _host, cx) = pumped_terminal_printing(cx, "");
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = std::rc::Rc::clone(&asked);
+    cx.update(|_, cx| {
+        cx.subscribe(&terminal, move |_, event: &TerminalEvent, _| {
+            if let TerminalEvent::OpenWorkspaceLink(link) = event {
+                seen.borrow_mut().push(link.clone());
+            }
+        })
+        .detach();
+    });
+    terminal.update(cx, |view, _| {
+        view.open_url = |url| panic!("{url} left the window");
+    });
+    let link = "paneflow://workspace/4?host=ab";
+    paint(&terminal, cx, &format!("\x1b[2J\x1b[3;1H{link}\x1b[5;1H1"));
+    let position = at(&terminal, cx, 2, 1.5);
+    cx.simulate_mouse_move(position, None, link_modifiers());
+    cx.simulate_mouse_down(position, MouseButton::Left, link_modifiers());
+    cx.simulate_mouse_up(position, MouseButton::Left, link_modifiers());
+    settle_until(cx, "the asked workspace", |_| !asked.borrow().is_empty());
+    assert_eq!(*asked.borrow(), [link]);
+}
+
+#[gpui::test]
+fn a_file_link_of_a_remote_pane_is_asked_for_on_its_host(cx: &mut gpui::TestAppContext) {
+    let (terminal, _host, cx) = pumped_terminal_printing(cx, "");
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = std::rc::Rc::clone(&asked);
+    cx.update(|_, cx| {
+        cx.subscribe(&terminal, move |_, event: &TerminalEvent, _| match event {
+            TerminalEvent::OpenRemoteFile(path) => seen.borrow_mut().push(path.clone()),
+            TerminalEvent::OpenForwardedPage(address) => {
+                seen.borrow_mut().push(address.page_at(9));
+            }
+            _ => {}
+        })
+        .detach();
+    });
+    terminal.update(cx, |view, _| {
+        view.terminal.remote = true;
+        view.open_url = |url| panic!("{url} opened on this computer");
+    });
+    let printed = [
+        "\x1b]8;;file://devbox/srv/my%20plot.png\x1b\\open\x1b]8;;\x1b\\",
+        "out/plot.png:3",
+        "http://localhost:3000/app",
+    ];
+    paint(
+        &terminal,
+        cx,
+        &format!("\x1b[2J\x1b[H{}", printed.join("\r\n")),
+    );
+    for (row, expected) in ["/srv/my plot.png", "out/plot.png", "http://localhost:9/app"]
+        .into_iter()
+        .enumerate()
+    {
+        let position = at(&terminal, cx, row, 1.5);
+        cx.simulate_mouse_move(position, None, link_modifiers());
+        assert!(hovered_uri(&terminal, cx).is_some(), "{expected}");
+        cx.simulate_mouse_down(position, MouseButton::Left, link_modifiers());
+        cx.simulate_mouse_up(position, MouseButton::Left, link_modifiers());
+        settle_until(cx, expected, |_| !asked.borrow().is_empty());
+        assert_eq!(std::mem::take(&mut *asked.borrow_mut()), [expected]);
+    }
+}
+
+#[gpui::test]
 fn a_program_reads_the_cell_under_the_pointer_at_every_size(cx: &mut gpui::TestAppContext) {
     use paneflow_api::methods::surface::{MouseAction, SurfaceEvent};
     use paneflow_terminal_ghostty as ghostty;
@@ -426,4 +523,99 @@ fn a_program_reads_the_cell_under_the_pointer_at_every_size(cx: &mut gpui::TestA
             );
         }
     }
+}
+
+fn quick_looked(
+    terminal: &Entity<TerminalView>,
+    cx: &mut gpui::VisualTestContext,
+) -> Vec<crate::terminal::LinkedFile> {
+    let told = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let seen = std::rc::Rc::clone(&told);
+    cx.update(|window, cx| {
+        cx.subscribe(terminal, move |_, event: &TerminalEvent, _| {
+            if let TerminalEvent::QuickLook { files, .. } = event {
+                *seen.borrow_mut() = Some(files.clone());
+            }
+        })
+        .detach();
+        let window = window.window_handle();
+        terminal.update(cx, |view, cx| view.quick_look(window, cx));
+    });
+    settle_until(cx, "the files on screen", |_| told.borrow().is_some());
+    told.take().unwrap()
+}
+
+#[gpui::test]
+fn quick_look_finds_the_files_on_screen_in_reading_order(cx: &mut gpui::TestAppContext) {
+    use crate::terminal::LinkedFile;
+
+    let (terminal, _host, cx) = pumped_terminal_printing(cx, "");
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::create_dir(folder.path().join("out")).unwrap();
+    for name in ["out/plot.png", "notes.md", "main.rs", "linked.bin"] {
+        std::fs::write(folder.path().join(name), "x").unwrap();
+    }
+    let linked = folder.path().join("linked.bin");
+    let address = linked.to_string_lossy().replace('\\', "/");
+    let address = address.trim_start_matches('/');
+    paint(
+        &terminal,
+        cx,
+        &format!(
+            "\x1b[2J\x1b[Hsaved out/plot.png, notes.md\r\n\x1b]8;;file:///{address}\x1b\\here\x1b]8;;\x1b\\ gone.md https://a.example/b.png\r\nmain.rs:3 and notes.md"
+        ),
+    );
+    terminal.update(cx, |view, _| {
+        view.terminal.current_cwd = Some(folder.path().to_string_lossy().into_owned());
+    });
+    let found = quick_looked(&terminal, cx);
+    let names: Vec<_> = found
+        .iter()
+        .map(|file| match file {
+            LinkedFile::Here { path, line, .. } => {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, *line)
+            }
+            LinkedFile::OnItsHost(path) => panic!("{path} is on this computer"),
+        })
+        .collect();
+    let named = |name: &str, line| (name.to_owned(), line);
+    assert_eq!(
+        names,
+        [
+            named("plot.png", None),
+            named("notes.md", None),
+            named("linked.bin", None),
+            named("main.rs", Some(3)),
+        ]
+    );
+
+    let folder_shown = folder.path().join("out");
+    paint(
+        &terminal,
+        cx,
+        &format!(
+            "\x1b[2J\x1b[Hcd {}\r\n...\\out ../gone/out ...\\gone.md C:\\...\\gone\\a.rs",
+            folder_shown.display()
+        ),
+    );
+    assert_eq!(
+        quick_looked(&terminal, cx),
+        [],
+        "a folder or a missing file"
+    );
+
+    terminal.update(cx, |view, _| view.terminal.remote = true);
+    paint(
+        &terminal,
+        cx,
+        "\x1b[2J\x1b[H\x1b]8;;file://devbox/srv/my%20plot.png\x1b\\open\x1b]8;;\x1b\\ out/a.log:3 plain",
+    );
+    assert_eq!(
+        quick_looked(&terminal, cx),
+        ["/srv/my plot.png", "out/a.log"].map(|path| LinkedFile::OnItsHost(path.into()))
+    );
+
+    terminal.update(cx, |view, _| view.terminal.on_another_host = true);
+    assert!(quick_looked(&terminal, cx).is_empty());
 }

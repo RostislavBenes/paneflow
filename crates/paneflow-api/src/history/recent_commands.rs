@@ -1,6 +1,6 @@
-use super::{Revision, dropped_flags};
+use super::{Revision, open_pages};
 
-pub(super) const REVISION: u32 = dropped_flags::REVISION + 1;
+pub(super) const REVISION: u32 = open_pages::REVISION + 1;
 
 pub(super) fn revision() -> Revision {
     Revision {

@@ -31,7 +31,7 @@ path = "tests/main.rs"
 gpui = { git = "https://github.com/zed-industries/zed", rev = "c016f436e60bfa5105de53837935e9de94eb0867" }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "c016f436e60bfa5105de53837935e9de94eb0867", features = ["font-kit"] }
 
-image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff", "jpeg", "gif", "webp", "ico"] }
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff", "jpeg", "gif", "webp", "ico", "tga", "hdr", "pnm"] }
 
 resvg = { version = "0.46.0", default-features = false, features = ["raster-images"] }
 
@@ -154,12 +154,16 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
 ] }
 paneflow-dock-tile = { path = "../crates/paneflow-dock-tile" }
 
+[target.'cfg(unix)'.dependencies]
+xattr = "1.6"
+
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_Foundation",
     "Win32_Media",
+    "Win32_Networking_WinSock",
     "Win32_Graphics_Gdi",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
@@ -185,17 +189,21 @@ windows-sys = { version = "0.59", features = [
 widestring.workspace = true
 win32job = "2.0.3"
 windows-registry = "0.5"
+windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
     "Win32_System_Variant",
     "Win32_System_Ole",
+    "Win32_System_SystemServices",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

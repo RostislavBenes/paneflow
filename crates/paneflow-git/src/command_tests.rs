@@ -631,12 +631,9 @@ fn a_config_written_in_one_workspace_reruns_the_filter_query_for_that_workspace_
 }
 
 fn refused_as_owned_by_another(folder: &Path) -> String {
-    let refused = fixture::command(folder, &["status"])
-        .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
-        .output()
-        .unwrap();
-    assert!(!refused.status.success(), "{refused:?}");
-    let said = why_git_failed(&refused.stderr, Some(folder));
+    let mut asked = fixture::command(folder, &["status"]);
+    asked.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+    let said = crate::worktree::answer(asked, &["status"], Duration::from_secs(60)).unwrap_err();
     assert!(said.contains("another account owns it"), "{said}");
     said
 }
@@ -790,5 +787,18 @@ fn a_background_status_runs_no_filter_whatever_settings_the_environment_gives() 
             assert!(told.status.success(), "{given:?}, {is_known}: {told:?}");
             assert_eq!(bench.ran(), "", "{given:?}, {is_known}");
         }
+    }
+}
+
+#[test]
+fn the_version_is_read_from_every_platform_of_git() {
+    for (told, version) in [
+        ("git version 2.98.0\n", Some((2, 98))),
+        ("git version 2.55.0.windows.1\n", Some((2, 55))),
+        ("git version 2.50.1 (Apple Git-155)\n", Some((2, 50))),
+        ("git version 3.0\n", Some((3, 0))),
+        ("not git", None),
+    ] {
+        assert_eq!(git_version(told), version, "{told}");
     }
 }

@@ -2946,6 +2946,139 @@ mod tests {
         server.stop().unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_quit_that_stops_everything_restores_a_live_shell_per_pane() {
+        use paneflow_host::{HostClient, protocol::ClientHello};
+        use std::sync::Arc;
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("paneflow.json"),
+            serde_json::to_vec(
+                &serde_json::json!({"default_shell": TEST_SHELL, "shell_integration": false}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let endpoint = paneflow_home::host_endpoint_path(home.path());
+        let host = paneflow_host::SessionHost::open(
+            home.path(),
+            &endpoint,
+            paneflow_host::HostTimings {
+                follow_keepalive: std::time::Duration::from_millis(50),
+                ..paneflow_host::HostTimings::default()
+            },
+        )
+        .unwrap();
+        let worker =
+            paneflow_serve::open_with(&host, paneflow_serve::Launching::default()).unwrap();
+        host.serve_worker_lane(worker.control_lane());
+        let server =
+            paneflow_host::ServerHandle::spawn(Arc::clone(&host), endpoint.clone()).unwrap();
+        let mut control =
+            HostClient::connect(&endpoint, &ClientHello::control("quit-cut-test")).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        control
+            .call(
+                "workspace.up",
+                serde_json::json!({"panes": [{"cwd": cwd.path()}, {"cwd": cwd.path()}]}),
+            )
+            .expect("the worker starts two terminals");
+        let view = control.call("layout.view", serde_json::json!({})).unwrap();
+        let state: paneflow_layout::State =
+            serde_json::from_value(view["view"]["state"].clone()).unwrap();
+        let bound = |state: &paneflow_layout::State| -> Vec<SessionId> {
+            state
+                .workspaces
+                .iter()
+                .flat_map(|ws| ws.tabs.iter())
+                .flat_map(paneflow_layout::Tab::panes)
+                .map(|pane| &pane.surface)
+                .filter_map(|surface| surface.definition.session.clone())
+                .collect()
+        };
+        let sessions = bound(&state);
+        assert_eq!(sessions.len(), 2);
+
+        drop(control);
+        host.shut_down(true, true)
+            .expect("the server stops every program");
+        assert!(host.live_sessions().is_empty());
+        server.stop().unwrap();
+        worker.stop();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while Arc::strong_count(&host) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a host connection outlived the shutdown"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(host);
+        let saved = paneflow_serve::state_store::open(home.path())
+            .expect("the server saved its layout")
+            .model;
+        assert_eq!(
+            bound(saved.state()),
+            sessions,
+            "the stopped server keeps its terminals in the layout"
+        );
+
+        let host = paneflow_host::SessionHost::open(
+            home.path(),
+            &endpoint,
+            paneflow_host::HostTimings {
+                owner_lock_wait: std::time::Duration::from_secs(30),
+                ..paneflow_host::HostTimings::default()
+            },
+        )
+        .unwrap();
+        assert!(host.live_sessions().is_empty());
+        let server =
+            paneflow_host::ServerHandle::spawn(Arc::clone(&host), endpoint.clone()).unwrap();
+        let target = HostEndpoint {
+            home: home.path().to_path_buf(),
+            endpoint,
+        };
+        for session in &sessions {
+            let Ok(ResolveOutcome::Ended(end, _)) = resolve_at(
+                shell_request(SessionIntent::Reattach, session.clone()),
+                target.clone(),
+            ) else {
+                panic!("a stopped or removed session ends its restored pane");
+            };
+            let Some((intent, fresh_identity)) = end.restore_recovery(None) else {
+                panic!("{:?} recovers on the next start", end.kind);
+            };
+            let recovered = if fresh_identity {
+                SessionId::new()
+            } else {
+                session.clone()
+            };
+            let settled = smol::block_on(resolve_until_settled(
+                recovered.clone(),
+                async |_| resolve_at(shell_request(intent, recovered.clone()), target.clone()),
+                async |pause| {
+                    std::thread::sleep(pause.quiet + pause.visible);
+                    true
+                },
+            ));
+            let Some(Ok(ResolveOutcome::Attached(hosted, _))) = settled else {
+                panic!("{:?} recovers into a live shell", end.kind);
+            };
+            assert_eq!(hosted.attachment.session, recovered);
+            assert!(
+                host.inspect(&recovered).unwrap().live,
+                "the pane runs a fresh shell"
+            );
+        }
+
+        for summary in host.list(None) {
+            host.stop(&summary.manifest.session, None).unwrap();
+        }
+        server.stop().unwrap();
+    }
+
     fn request_count(host: &paneflow_host::SessionHost, name: &str) -> u64 {
         host.work_counters()[name]
             .as_u64()

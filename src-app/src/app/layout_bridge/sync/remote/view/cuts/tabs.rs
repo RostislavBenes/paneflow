@@ -21,7 +21,7 @@ impl Lab<'_> {
         self.cx.run_until_parked();
     }
 
-    fn choose(&mut self, row: &str, entry: &str) {
+    pub(super) fn choose(&mut self, row: &str, entry: &str) {
         self.right_click(row);
         self.click(entry);
     }
@@ -54,7 +54,7 @@ impl Lab<'_> {
         self.cx.run_until_parked();
     }
 
-    fn session(&mut self, what: &str, done: impl Fn(&Workspace) -> bool) -> Workspace {
+    pub(super) fn session(&mut self, what: &str, done: impl Fn(&Workspace) -> bool) -> Workspace {
         let id = self.workspace;
         self.pump(what, |app, _| {
             let host = &app.remote_hosts.hosts[0];
@@ -70,11 +70,11 @@ impl Lab<'_> {
             .update(|_, cx| crate::ui_primitives::set_reduce_motion(true, cx));
     }
 
-    fn heading(&self) -> String {
+    pub(super) fn heading(&self) -> String {
         format!("remote-{LAB}-{}", self.workspace)
     }
 
-    fn open_a_second_tab(&mut self) -> [String; 2] {
+    pub(super) fn open_a_second_tab(&mut self) -> [String; 2] {
         self.click(&format!("remote-new-tab-{}", self.heading()));
         let layout = self.session("the new tab", |ws| ws.tabs.len() == 2 && ws.active_tab == 1);
         self.wait_for_panes(1);
@@ -82,7 +82,7 @@ impl Lab<'_> {
     }
 }
 
-fn order(layout: &Workspace) -> Vec<u64> {
+pub(super) fn order(layout: &Workspace) -> Vec<u64> {
     layout.tabs.iter().map(|tab| tab.id.0).collect()
 }
 
@@ -236,5 +236,40 @@ fn a_tab_of_a_server_that_is_cut_off_is_kept_and_says_why(cx: &mut TestAppContex
     assert!(lab.painted(&second).is_some());
     lab.come_back();
     lab.session("both tabs kept", |ws| ws.tabs.len() == 2);
+    lab.leave();
+}
+
+#[gpui::test]
+fn the_other_sessions_of_a_computer_close_once_their_question_is_answered(cx: &mut TestAppContext) {
+    if ran_in_its_own_home(the_other_sessions_of_a_computer_close_once_their_question_is_answered) {
+        return;
+    }
+    const QUESTION: &str = "close-other-workspaces";
+    let mut lab = Lab::open(cx);
+    lab.still_motion();
+    let heading = lab.heading();
+    lab.choose(&heading, "remote-menu-close-others");
+    assert!(lab.painted(QUESTION).is_none(), "nothing else to close");
+    lab.cx.simulate_keystrokes("escape");
+
+    let kept = lab.workspace;
+    lab.a_second_session();
+    lab.choose(&heading, "remote-menu-close-others");
+    assert!(lab.painted(QUESTION).is_some());
+    lab.cx.simulate_keystrokes("escape");
+    lab.pump("the question dismissed", |_, _| true);
+    assert!(lab.painted(QUESTION).is_none());
+    assert_eq!(lab.sessions().len(), 2);
+
+    lab.choose(&heading, "remote-menu-close-others");
+    lab.painted(QUESTION).unwrap();
+    lab.cx.simulate_keystrokes("enter");
+    lab.pump("the other session closed", |app, _| {
+        let host = &app.remote_hosts.hosts[0];
+        host.sync.is_settled() && host.rows().len() == 1
+    });
+    assert_eq!(lab.sessions(), [kept]);
+    let locals = lab.app.read_with(lab.cx, |app, _| app.workspaces.len());
+    assert_eq!(locals, 1, "the workspaces of this computer stay");
     lab.leave();
 }

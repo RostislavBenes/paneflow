@@ -31,6 +31,7 @@ mod moved_surfaces;
 mod navigation;
 mod network_details;
 mod network_plugins;
+mod open_pages;
 mod pairing;
 mod pairing_relay;
 mod pending_launches;
@@ -351,6 +352,7 @@ impl History {
                 aimed_input::revision(),
                 held_notifications::revision(),
                 dropped_flags::revision(),
+                open_pages::revision(),
                 recent_commands::revision(),
             ],
         }

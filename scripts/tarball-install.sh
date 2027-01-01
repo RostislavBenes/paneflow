@@ -79,7 +79,7 @@ fi
 
 DESKTOP_SRC="$APP/share/applications/paneflow.desktop"
 if [ -f "$DESKTOP_SRC" ]; then
-    sed "s|^Exec=.*|Exec=$BIN/paneflow|" "$DESKTOP_SRC" > "$APPS/paneflow.desktop"
+    sed "s|^Exec=.*|Exec=$BIN/paneflow %u|" "$DESKTOP_SRC" > "$APPS/paneflow.desktop"
 fi
 
 if [ -d "$APP/share/icons/hicolor" ]; then
@@ -88,7 +88,8 @@ if [ -d "$APP/share/icons/hicolor" ]; then
         if [ -f "$src" ]; then
             dest="$ICONS/${size}x${size}/apps"
             mkdir -p "$dest"
-            cp -f "$src" "$dest/paneflow.png"
+            rm -f "$dest/paneflow.png"
+            cp "$src" "$dest/paneflow.png"
         fi
     done
 fi

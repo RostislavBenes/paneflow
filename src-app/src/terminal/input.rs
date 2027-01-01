@@ -1307,21 +1307,43 @@ impl TerminalView {
                     window: window.window_handle(),
                 });
             }
-            HyperlinkSource::Osc8 | HyperlinkSource::Regex => {
+            HyperlinkSource::Osc8 | HyperlinkSource::Regex | HyperlinkSource::RemotePath => {
                 let link = link.clone();
                 let open_url = self.open_url;
+                let remote = self.terminal.remote;
                 cx.spawn(async move |this, cx| {
-                    let opened = smol::unblock(move || {
-                        let link = address_now
+                    let link = smol::unblock(move || {
+                        address_now
                             .and_then(|answer| answer.recv_timeout(PRESSED_LINK_PATIENCE).ok()?)
-                            .unwrap_or(link);
-                        if link.is_openable {
-                            open_url(link.uri)
-                        } else {
-                            Ok(())
-                        }
+                            .unwrap_or(link)
+                    })
+                    .await;
+                    let asked = this.update(cx, |view, cx| {
+                        let Some(path) = view.path_on_its_host(&link) else {
+                            return false;
+                        };
+                        cx.emit(TerminalEvent::OpenRemoteFile(path));
+                        true
                     });
-                    let Err(err) = opened.await else {
+                    if asked.unwrap_or(true) || !link.is_openable {
+                        return;
+                    }
+                    if crate::app::workspace_links::names_a_workspace(&link.uri) {
+                        let _ = this.update(cx, |_, cx| {
+                            cx.emit(TerminalEvent::OpenWorkspaceLink(link.uri));
+                        });
+                        return;
+                    }
+                    let forwarded = remote
+                        .then(|| crate::port_forward::Address::of_a_local_page(&link.uri))
+                        .flatten();
+                    if let Some(address) = forwarded {
+                        let _ = this.update(cx, |_, cx| {
+                            cx.emit(TerminalEvent::OpenForwardedPage(address));
+                        });
+                        return;
+                    }
+                    let Err(err) = smol::unblock(move || open_url(link.uri)).await else {
                         return;
                     };
                     log::warn!("terminal: open URL failed: {err}");
@@ -1451,7 +1473,7 @@ impl TerminalView {
         self.release_selection_at(event.position);
 
         if let Some(link) = down_link
-            && link.is_openable
+            && (link.is_openable || self.path_on_its_host(&link).is_some())
         {
             backend.clear_selection();
             let alternate = event.modifiers.shift && !mode.intersects(Modes::MOUSE_MODE);
@@ -1715,9 +1737,15 @@ impl TerminalView {
     pub(super) fn handle_file_drop(
         &mut self,
         paths: &ExternalPaths,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(origin) = super::drag_out::origin_of(paths.paths()) {
+            if self.can_take_surface_file() {
+                self.take_surface_file(origin, window, cx);
+            }
+            return;
+        }
         if !paths.paths().is_empty() {
             self.terminal.claim_terminal();
             self.give_files(Given::Paths(paths.paths().to_vec()), cx);

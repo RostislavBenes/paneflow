@@ -22,8 +22,9 @@ use serde_json::{Value, json};
 
 use super::set_aside::{self, Told};
 use crate::app::host_agents::LIFECYCLE_EVENTS;
+use crate::app::opened_pages::AskedPage;
 use crate::app::wake::AppWake;
-use crate::control_link::StreamFrame;
+use crate::control_link::{PERFORM_EVENT, StreamFrame, answer};
 use crate::terminal::host_link::LaunchedProgram;
 
 const RETRY: Duration = Duration::from_millis(500);
@@ -105,6 +106,7 @@ impl Request {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Connected {
     pub(crate) server: Option<HostInstanceToken>,
+    pub(crate) machine: Option<String>,
     pub(crate) rows: Vec<WorkspaceRow>,
     pub(crate) views: Vec<WorkspaceView>,
     pub(crate) limits: paneflow_layout::Limits,
@@ -144,6 +146,7 @@ pub(crate) enum Incoming {
     SessionOpened(u64),
     SessionNotOpened(String),
     AccessRemoved,
+    PageAsked(AskedPage),
     RemoteAction {
         target: u64,
         action: String,
@@ -204,9 +207,24 @@ struct Shared {
     ready: Condvar,
     relaying: AtomicBool,
     generation: u64,
+    farewells: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+fn lock_farewells(shared: &Shared) -> MutexGuard<'_, Vec<std::thread::JoinHandle<()>>> {
+    shared
+        .farewells
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Shared {
+    fn close(&self, link: &Link) {
+        for farewell in lock_farewells(self).drain(..) {
+            let _ = farewell.join();
+        }
+        link.close();
+    }
+
     fn lock(&self) -> MutexGuard<'_, Outbox> {
         self.outbox.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -329,9 +347,24 @@ impl LayoutLink {
                         crate::control_link::APP_KIND,
                         crate::terminal::host_link::CLIENT_NAME,
                         env!("CARGO_PKG_VERSION"),
-                    );
+                    )
+                    .performing([paneflow_host::pages::SHOWS_PAGES]);
 
-                    Link::open_once(endpoint, hello, move |_, event| match event {
+                    Link::open_once(endpoint, hello, move |link, event| match event {
+                        LinkEvent::Event {
+                            event_type,
+                            payload,
+                        } if event_type == PERFORM_EVENT => {
+                            let page = AskedPage::asked_by(&payload);
+                            let answered = page
+                                .as_ref()
+                                .map(|_| json!({"opened": true}))
+                                .map_err(Clone::clone);
+                            answer(link, payload, |_| answered);
+                            if let Ok(page) = page {
+                                events.send(Incoming::PageAsked(page));
+                            }
+                        }
                         LinkEvent::Event {
                             event_type,
                             payload,
@@ -409,6 +442,7 @@ impl LayoutLink {
                     .inspect(|_| attach_the_shown_workspace(&link, shown))
                     .map(|connected| Connected {
                         server: crate::terminal::host_link::server_at(&link),
+                        machine: machine_of(&link),
                         ..connected
                     })
                     .and_then(|connected| Ok((connected, read_keymap(&link)?)));
@@ -428,7 +462,7 @@ impl LayoutLink {
                         inbox.send(Incoming::RemoteError(error.message));
                     }
                 }
-                link.close();
+                serving.close(&link);
                 serving.lock().remote = None;
             })
             .map_err(|error| error.to_string())?;
@@ -437,6 +471,10 @@ impl LayoutLink {
 
     pub(crate) fn control(&self) -> Option<Link> {
         self.shared.lock().remote.clone()
+    }
+
+    pub(crate) fn close_after(&self, farewells: Vec<std::thread::JoinHandle<()>>) {
+        lock_farewells(&self.shared).extend(farewells);
     }
 
     pub(crate) fn send(&self, request: Request) {
@@ -456,10 +494,16 @@ impl Drop for LayoutLink {
             outbox.remote.take()
         };
         if let Some(link) = remote {
-            smol::spawn(smol::unblock(move || link.close())).detach();
+            let shared = Arc::clone(&self.shared);
+            smol::spawn(smol::unblock(move || shared.close(&link))).detach();
         }
         self.shared.ready.notify_all();
     }
+}
+
+fn machine_of(link: &Link) -> Option<String> {
+    let status = call(link, "server.status", json!({})).ok()?;
+    status["host_id"].as_str().map(str::to_owned)
 }
 
 fn call(link: &Link, method: &str, params: Value) -> Result<Value, LinkError> {
@@ -540,6 +584,7 @@ fn bootstrap(link: &Link, preferred: Option<u64>, shared: &Shared) -> Result<Con
     }
     let rows = bootstrap.workspaces;
     Ok(Connected {
+        machine: None,
         server: None,
         rows,
         views,

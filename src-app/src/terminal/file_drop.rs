@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::io::{self, BufWriter, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -10,17 +11,17 @@ use gpui::{Context, IntoElement, Render, Styled, Window, div};
 use paneflow_api::methods::surface_type::{Described, DragCell, Dragged};
 use paneflow_api::methods::terminal_files::{Dropped, ItemToSend, MOST_ITEMS_DROPPED, UPLOAD};
 use paneflow_files::{Budget, Plan, shown};
-use paneflow_wire::bytes::{self, BYTES_SUBPROTOCOL, ByteStream, EndCode};
-use paneflow_wire::data::Ticket;
+use paneflow_wire::bytes::{ByteStream, EndCode};
 use paneflow_wire::link::{Link, LinkError};
 use serde_json::{Value, json};
 
+use super::drag_out::Offer;
 use super::host_link::HostRoute;
 use super::{TerminalEvent, TerminalView};
 use crate::app::diff_dock::code::spawn_blocking_then;
 use crate::surface_ui::{DeclaredType, SurfaceDrop};
 
-const ANSWER: Duration = Duration::from_secs(30);
+pub(super) const ANSWER: Duration = Duration::from_secs(30);
 const SENT_TOGETHER: usize = 8;
 const PIECE: usize = 64 * 1024;
 const LONGEST_REASON: u64 = 4096;
@@ -33,7 +34,11 @@ pub(super) enum Given {
     Image(PathBuf),
 }
 
-pub(crate) struct SurfaceFileDrag(pub(super) RefCell<Option<DragOrigin>>);
+#[derive(Default)]
+pub(crate) struct SurfaceFileDrag(
+    pub(super) Rc<RefCell<Option<DragOrigin>>>,
+    pub(super) RefCell<Option<Arc<Offer>>>,
+);
 
 impl SurfaceFileDrag {
     pub(crate) fn refused(&self, style: gpui::StyleRefinement) -> gpui::StyleRefinement {
@@ -45,10 +50,11 @@ impl SurfaceFileDrag {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct DragOrigin {
-    route: HostRoute,
-    surface: u64,
-    at: DragCell,
+    pub(super) route: HostRoute,
+    pub(super) surface: u64,
+    pub(super) at: DragCell,
 }
 
 pub(super) struct FileDragPreview;
@@ -273,7 +279,7 @@ fn described_surface(link: &Link, surface: u64) -> Result<Described, String> {
     serde_json::from_value(response).map_err(|error| error.to_string())
 }
 
-fn surface_result(response: Value) -> Value {
+pub(super) fn surface_result(response: Value) -> Value {
     response.get("result").cloned().unwrap_or(response)
 }
 
@@ -300,24 +306,13 @@ fn send_all(
     first_failure().take().map_or(Ok(()), Err)
 }
 
-fn open_stream(link: &Link, surface: u64, reference: &str) -> Result<ByteStream, String> {
-    let connected = link
-        .call(
-            "data.connect",
-            json!({
-                "surface_id": surface,
-                "ref": reference,
-                "subprotocol": BYTES_SUBPROTOCOL,
-            }),
-            ANSWER,
-        )
-        .map_err(|error| error.message)?;
-    let ticket = connected["ticket"]
-        .as_str()
-        .and_then(Ticket::decode)
-        .ok_or("The server gave no ticket")?;
-    bytes::open(link.endpoint().clone(), BYTES_SUBPROTOCOL, ticket, ANSWER)
-        .map_err(|error| error.to_string())
+pub(super) fn open_stream(
+    link: &Link,
+    surface: u64,
+    reference: &str,
+) -> Result<ByteStream, String> {
+    link.open_bytes(surface, reference, ANSWER)
+        .map_err(|error| error.message)
 }
 
 fn finish(stream: &ByteStream, written: io::Result<()>) -> Result<(), String> {
@@ -416,13 +411,22 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_take_surface_file() {
-            return;
+        if self.can_take_surface_file()
+            && let Some(origin) = drag.0.borrow_mut().take()
+        {
+            self.take_surface_file(origin, window, cx);
         }
-        let (Some(route), Some(at), Some(origin)) = (
+    }
+
+    pub(super) fn take_surface_file(
+        &mut self,
+        origin: DragOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(route), Some(at)) = (
             self.route_for_files(),
             self.file_drag_cell_at(window.mouse_position()),
-            drag.0.borrow_mut().take(),
         ) else {
             return;
         };
@@ -515,7 +519,6 @@ impl TerminalView {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::rc::Rc;
     use std::time::Instant;
 
     use gpui::{
@@ -527,6 +530,7 @@ mod tests {
     use paneflow_wire::transport::{RecvHalf, RemoteStream, SendHalf};
 
     use super::*;
+    use crate::app::layout_pins::ran_in_its_own_home;
     use crate::terminal::host_link::HostLinkState;
     use crate::test_server::TestServer;
 
@@ -963,6 +967,209 @@ mod tests {
         }
         assert_eq!(layout()["surfaces"].as_array().unwrap().len(), before);
         link.close();
+    }
+
+    #[cfg(windows)]
+    fn drag_the_first_row_out(
+        pane: &mut Pane,
+        name: &str,
+        cx: &mut VisualTestContext,
+    ) -> crate::terminal::drag_out::windows::Carried {
+        pane.type_in("r");
+        pane.until("the file is not listed", cx, |pane, _| {
+            pane.text().contains(name)
+        });
+        let start = pane.view.read_with(cx, |view, _| {
+            let (origin, width, height) = view.first_cell_for_test();
+            origin + point(px(width * 3.5), px(height * 2.5))
+        });
+        let held = Some(MouseButton::Left);
+        let modifiers = Modifiers::default();
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(start + point(px(8.), px(0.)), held, modifiers);
+        cx.update(|_, cx| assert!(cx.has_active_drag()));
+        assert!(crate::terminal::drag_out::what_is_outside().is_none());
+        cx.simulate_mouse_move(point(px(-40.), start.y), held, modifiers);
+        cx.update(|_, cx| assert!(!cx.has_active_drag()));
+        let offer = crate::terminal::drag_out::what_is_outside().expect("nothing left the window");
+        offer.offered().as_ref().map_err(Clone::clone).unwrap();
+        crate::terminal::drag_out::windows::Carried::new(offer)
+    }
+
+    #[cfg(windows)]
+    fn wait_for_the_copy(path: &Path) -> String {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            match fs::read_to_string(path) {
+                Ok(text) if !text.is_empty() => return text,
+                _ => assert!(
+                    Instant::now() < deadline,
+                    "{} never arrived",
+                    path.display()
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn a_file_of_another_machine_is_copied_when_the_folder_takes_it(cx: &mut TestAppContext) {
+        if ran_in_its_own_home(a_file_of_another_machine_is_copied_when_the_folder_takes_it) {
+            return;
+        }
+        let (mut pane, cx) = Pane::open_surface(on_another_machine, Some("files.browser"), cx);
+        fs::write(pane.shell_folder.path().join("far.txt"), "from far away").unwrap();
+        let carried = drag_the_first_row_out(&mut pane, "far.txt", cx);
+
+        let shown = carried.shown_paths().unwrap();
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].ends_with("far.txt"));
+        assert!(carried.has_a_picture());
+        assert!(!shown[0].exists(), "it was copied before the drop");
+
+        assert_eq!(carried.drop_on_the_folder(pane.desktop.path()), None);
+        let dropped = pane.desktop.path().join("far.txt");
+        assert_eq!(wait_for_the_copy(&dropped), "from far away");
+        assert!(shown[0].exists());
+        let mark = fs::read_to_string(format!("{}:Zone.Identifier", shown[0].display())).unwrap();
+        assert!(mark.contains("ZoneId=3"));
+        pane.close(cx);
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn a_folder_of_another_machine_is_copied_whole(cx: &mut TestAppContext) {
+        if ran_in_its_own_home(a_folder_of_another_machine_is_copied_whole) {
+            return;
+        }
+        let (mut pane, cx) = Pane::open_surface(on_another_machine, Some("files.browser"), cx);
+        let notes = pane.shell_folder.path().join("notes");
+        fs::create_dir_all(notes.join("deep")).unwrap();
+        fs::write(notes.join("deep").join("note.txt"), "a note").unwrap();
+        let carried = drag_the_first_row_out(&mut pane, "notes", cx);
+        assert!(carried.has_a_picture());
+        assert_eq!(carried.drop_on_the_folder(pane.desktop.path()), None);
+        let note = pane.desktop.path().join("notes/deep/note.txt");
+        assert_eq!(wait_for_the_copy(&note), "a note");
+        pane.close(cx);
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn a_file_of_this_machine_leaves_from_where_it_is(cx: &mut TestAppContext) {
+        if ran_in_its_own_home(a_file_of_this_machine_leaves_from_where_it_is) {
+            return;
+        }
+        let endpoint = |server: &TestServer| server.endpoint.as_path().into();
+        let (mut pane, cx) = Pane::open_surface(endpoint, Some("files.browser"), cx);
+        let near = pane.shell_folder.path().join("near.txt");
+        fs::write(&near, "from here").unwrap();
+        let carried = drag_the_first_row_out(&mut pane, "near.txt", cx);
+        let shown = carried.shown_paths().unwrap();
+        assert_eq!(
+            fs::canonicalize(&shown[0]).unwrap(),
+            fs::canonicalize(&near).unwrap()
+        );
+        assert!(carried.has_a_picture());
+        assert_eq!(carried.drop_on_the_folder(pane.desktop.path()), None);
+        let dropped = pane.desktop.path().join("near.txt");
+        assert_eq!(wait_for_the_copy(&dropped), "from here");
+        assert!(near.exists());
+        pane.close(cx);
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn a_file_brought_back_to_another_pane_is_copied_by_the_servers(cx: &mut TestAppContext) {
+        if ran_in_its_own_home(a_file_brought_back_to_another_pane_is_copied_by_the_servers) {
+            return;
+        }
+        let (mut pane, cx) = Pane::open_surface(on_another_machine, Some("files.browser"), cx);
+        fs::write(pane.shell_folder.path().join("back.txt"), "back again").unwrap();
+        let carried = drag_the_first_row_out(&mut pane, "back.txt", cx);
+        let shown = carried.shown_paths().unwrap();
+        assert!(!shown[0].exists());
+        let (mut other, cx) = Pane::open_surface(on_another_machine, Some("files.browser"), cx);
+        let position = point(px(60.), px(60.));
+        cx.simulate_event(FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths(shown.into()),
+        });
+        cx.simulate_event(FileDropEvent::Submit { position });
+        other.until("the file did not come back", cx, |other, _| {
+            fs::read_to_string(other.shell_folder.path().join("back.txt"))
+                .is_ok_and(|text| text == "back again")
+        });
+        assert!(other.notices.borrow().is_empty());
+        other.close(cx);
+        pane.close(cx);
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn a_copy_that_fails_says_why_and_leaves_nothing(cx: &mut TestAppContext) {
+        if ran_in_its_own_home(a_copy_that_fails_says_why_and_leaves_nothing) {
+            return;
+        }
+        let (mut pane, cx) = Pane::open_surface(on_another_machine, Some("files.browser"), cx);
+        fs::write(pane.shell_folder.path().join("lost.txt"), "lost").unwrap();
+        let carried = drag_the_first_row_out(&mut pane, "lost.txt", cx);
+        pane.link.close();
+        let reason = carried.drop_on_the_folder(pane.desktop.path());
+        assert_eq!(
+            reason.as_deref(),
+            Some("The connection to the computer the drag came from was lost.")
+        );
+        assert_eq!(fs::read_dir(pane.desktop.path()).unwrap().count(), 0);
+        pane.close(cx);
+    }
+
+    #[gpui::test]
+    fn a_system_that_needs_the_file_at_once_gets_only_what_is_here(cx: &mut TestAppContext) {
+        if ran_in_its_own_home(a_system_that_needs_the_file_at_once_gets_only_what_is_here) {
+            return;
+        }
+        let (mut pane, cx) = Pane::open_surface(
+            |server| server.endpoint.as_path().into(),
+            Some("files.browser"),
+            cx,
+        );
+        let near = pane.shell_folder.path().join("near.txt");
+        fs::write(&near, "from here").unwrap();
+        pane.type_in("r");
+        pane.until("the file is not listed", cx, |pane, _| {
+            pane.text().contains("near.txt")
+        });
+        let far = on_another_machine(&pane.server);
+        let hello = LinkHello::new("app", "paneflow-desktop", env!("CARGO_PKG_VERSION"));
+        let far = Link::open(far, hello, |_, _| {}).unwrap();
+        let asked = |route: HostRoute| {
+            let surface = pane.view.read_with(cx, |view, _| view.surface_id());
+            let at = DragCell { row: 2, column: 3 };
+            let drag = SurfaceFileDrag::default();
+            *drag.0.borrow_mut() = Some(DragOrigin { route, surface, at });
+            drag.ask();
+            let offer = drag.1.borrow().clone().unwrap();
+            offer.offered().as_ref().map_err(Clone::clone).unwrap();
+            drag.payload()
+        };
+        let here = asked(HostRoute::Local(pane.server.endpoint.clone())).unwrap();
+        let Some(gpui::ExternalDragPayload::Files(paths)) = here else {
+            panic!("the file of this computer was not offered");
+        };
+        let [(path, is_a_folder)] = paths.entries() else {
+            panic!("one file");
+        };
+        assert_eq!(fs::read_to_string(path).unwrap(), "from here");
+        assert!(!is_a_folder);
+        let refusal = asked(HostRoute::Remote(far.clone())).unwrap_err();
+        assert!(
+            refusal.contains("only the files of this computer"),
+            "{refusal}"
+        );
+        far.close();
+        pane.close(cx);
     }
 
     #[gpui::test]

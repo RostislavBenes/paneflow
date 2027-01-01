@@ -1,7 +1,10 @@
 use gpui::{Pixels, Point, Stateful};
 use paneflow_layout::{Slot, TabId, Workspace as RemoteLayout};
 
+use super::context_menu::{CLOSE_OTHER_WORKSPACES, COPY_WORKSPACE_LINK};
 use super::detached::REMOTE_NOT_CONNECTED;
+use super::drag_row::DragSpot;
+use super::drop::GroupKey;
 use super::*;
 use crate::app::layout_bridge::sync::{RemoteChange, RemoteHost, RemoteTabKey, RemoteWorkspace};
 use crate::app::menu_icons as icon;
@@ -58,6 +61,8 @@ enum RemoteRowAction {
     MarkUnread,
     MarkRead,
     CloseSession,
+    CloseOtherSessions,
+    CopyLink,
 }
 
 fn named_pane(tab: &paneflow_layout::Tab) -> Option<Slot<'_>> {
@@ -118,18 +123,16 @@ fn move_items(
     at: usize,
     count: usize,
     what: &str,
-    change: impl Fn(bool) -> RemoteChange,
+    change: impl Fn(usize) -> RemoteChange,
 ) -> [MenuItem<RemoteRowAction>; 2] {
-    let item = |label: String, up: bool, can_move: bool| {
-        if can_move {
-            MenuItem::new(label, RemoteRowAction::Change(change(up)))
-        } else {
-            MenuItem::disabled(label)
-        }
+    let item = |label: String, to: Option<usize>| match to {
+        Some(to) => MenuItem::new(label, RemoteRowAction::Change(change(to))),
+        None => MenuItem::disabled(label),
     };
+    let below = (at + 1 < count).then_some(at + 1);
     [
-        item(format!("Move {what} Up"), true, at > 0).id("remote-menu-move-up"),
-        item(format!("Move {what} Down"), false, at + 1 < count).id("remote-menu-move-down"),
+        item(format!("Move {what} Up"), at.checked_sub(1)).id("remote-menu-move-up"),
+        item(format!("Move {what} Down"), below).id("remote-menu-move-down"),
     ]
 }
 
@@ -272,24 +275,88 @@ impl PaneFlowApp {
             let folded = !compact
                 && query.is_empty()
                 && crate::window_state::session_is_folded(&at.host, at.workspace);
-            elements.push(if compact {
+            let id = at.id();
+            let takes_drops = query.is_empty() && item.is_live();
+            let tabs: Vec<_> = layout
+                .filter(|layout| compact || !layout.is_empty_shell())
+                .map(|layout| {
+                    self.shown_remote_tabs(item, layout, &query, cx)
+                        .into_iter()
+                        .map(|index| (layout, index))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let spot = DragSpot {
+                key: GroupKey {
+                    machine: at.machine_id(),
+                    workspace: id,
+                },
+                tab: None,
+                first: elements.is_empty(),
+                last: folded || tabs.is_empty(),
+                takes_drops,
+            };
+            let heading = if compact {
                 compact_session_divider(item, &at, &row.title, ui, cx)
             } else {
-                self.render_remote_heading(item, &at, &row.title, elements.is_empty(), ui, cx)
-            });
+                self.render_remote_heading(item, &at, &row.title, spot.first, ui, cx)
+            };
+            elements.push(self.draggable_row(heading, spot, cx).into_any_element());
             let mut body = Vec::new();
-            if let Some(layout) = layout.filter(|layout| compact || !layout.is_empty_shell()) {
-                for index in self.shown_remote_tabs(item, layout, &query, cx) {
-                    body.push(with_tab_style(self.cached_config.sidebar_tab_style, || {
-                        self.render_remote_tab(item, &at, layout, index, ui, cx)
-                    }));
-                }
+            let count = tabs.len();
+            for (at_row, (layout, index)) in tabs.into_iter().enumerate() {
+                let tab = RemoteTabKey::of(&at, layout.tabs[index].id).id(0);
+                let content = with_tab_style(self.cached_config.sidebar_tab_style, || {
+                    self.render_remote_tab(item, &at, layout, index, ui, cx)
+                });
+                body.push(self.space_above_a_tab(id, Some(tab)).into_any_element());
+                body.push(if folded {
+                    content
+                } else {
+                    let spot = DragSpot {
+                        tab: Some(tab),
+                        first: false,
+                        last: at_row + 1 == count,
+                        ..spot
+                    };
+                    self.draggable_row(content, spot, cx).into_any_element()
+                });
             }
-            body.extend(
-                self.remote_detached_rows(&at, &query, cx)
-                    .into_iter()
-                    .map(|held| self.render_detached_row(held, ui, cx).into_any_element()),
-            );
+            let landing = self.space_above_a_tab(id, None).into_any_element();
+            let (shift, moving) = self
+                .sidebar_tab_drag
+                .drops
+                .workspace_offset(id, std::time::Instant::now());
+            let detached = self
+                .remote_detached_rows(&at, &query, cx)
+                .into_iter()
+                .map(|held| {
+                    let row = self.render_detached_row(held, ui, cx).into_any_element();
+                    let row = if moving {
+                        gpui::deferred(row)
+                            .with_priority(tab_drag::LIFTED_ROW_LAYER)
+                            .into_any_element()
+                    } else {
+                        row
+                    };
+                    div()
+                        .relative()
+                        .flex_none()
+                        .w_full()
+                        .child(div().relative().top(px(shift)).child(row))
+                        .child(drag_row::extends_its_group(
+                            (takes_drops && !folded).then_some(id),
+                            cx,
+                        ))
+                        .into_any_element()
+                });
+            if folded {
+                body.extend(detached);
+                elements.push(landing);
+            } else {
+                body.push(landing);
+                body.extend(detached);
+            }
             if compact {
                 elements.extend(body);
             } else {
@@ -343,6 +410,9 @@ impl PaneFlowApp {
                 move |shell| shell.delayed_tooltip(crate::ui_primitives::text_tooltip(session))
             })
             .group(group.clone())
+            .when(item.is_live(), |shell| {
+                drag_row::drags_a_workspace(shell, at.id(), cx)
+            })
             .on_activate(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.dismiss_transient_surfaces();
                 let was_renaming = this.is_renaming();
@@ -530,6 +600,10 @@ impl PaneFlowApp {
             working_agents,
             fan_panes: fan,
         } = self.remote_signals(item, at, tab, cx);
+        let drag = &self.sidebar_tab_drag;
+        let now = std::time::Instant::now();
+        let lifted = drag.drops.workspace_offset(at.id(), now).1
+            || drag.is_lifted(key.id(0), cx.has_active_drag(), now);
         let working = state == PaneState::Working;
         let muted = tab.extras.muted && !working;
         let shown = self.remote_hosts.shows_tab(at, tab_id);
@@ -555,7 +629,7 @@ impl PaneFlowApp {
                             .notifications
                             .animate_blocked_tabs_enabled(),
                         flagged: self.cached_config.sidebar_show.status_cards_enabled(),
-                        lifted: false,
+                        lifted,
                     },
                 )
             });
@@ -634,7 +708,14 @@ impl PaneFlowApp {
             .when(!renaming, |shell| {
                 self.with_tab_card(shell, tab_hover_card::CardKey::Remote(key))
             })
-            .group(group.clone());
+            .group(group.clone())
+            .when(item.is_live(), |shell| {
+                let drag = TabDrag {
+                    workspace_id: at.id(),
+                    tab_id: key.id(0),
+                };
+                drag_row::drags_a_tab(shell, drag, |at| at, cx)
+            });
         let pointed = RemoteRow {
             at: at.clone(),
             tab: (!stands_for_session).then_some(tab_id),
@@ -733,22 +814,34 @@ impl PaneFlowApp {
             })
             .with_motion(SIDEBAR_MOTION, crate::ui_primitives::ease_out_cubic);
         div()
-            .flex_none()
-            .w_full()
-            .pt(px(SIDEBAR_ROW_SPACING))
-            .child(
-                div()
-                    .mx(px(sidebar_row_margin_x(self.sidebar_width())))
-                    .flex()
-                    .flex_col()
-                    .relative()
-                    .child(card)
-                    .when(indent_guide, |slot| {
-                        slot.child(render_sidebar_indent_guide(ui))
-                    })
-                    .child(row),
-            )
+            .mx(px(sidebar_row_margin_x(self.sidebar_width())))
+            .flex()
+            .flex_col()
+            .relative()
+            .child(card)
+            .when(indent_guide, |slot| {
+                slot.child(render_sidebar_indent_guide(ui))
+            })
+            .child(row)
             .into_any_element()
+    }
+
+    pub(super) fn unfold_remote_session(&mut self, at: &RemoteWorkspace, cx: &mut Context<Self>) {
+        if crate::window_state::session_is_folded(&at.host, at.workspace) {
+            self.toggle_remote_session(at, cx);
+        }
+    }
+
+    pub(super) fn show_remote_tab(
+        &mut self,
+        at: &RemoteWorkspace,
+        tab: TabId,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.remote_hosts.select_tab(at, tab) {
+            self.show_toast(REMOTE_NOT_CONNECTED, cx);
+        }
+        cx.notify();
     }
 
     fn toggle_remote_session(&mut self, at: &RemoteWorkspace, cx: &mut Context<Self>) {
@@ -869,8 +962,8 @@ impl PaneFlowApp {
                     .mnemonic('u'),
                 )
                 .separator()
-                .items(move_items(index, layout.tabs.len(), "Tab", |up| {
-                    RemoteChange::MoveTab { tab: tab_id, up }
+                .items(move_items(index, layout.tabs.len(), "Tab", |to| {
+                    RemoteChange::MoveTab { tab: tab_id, to }
                 }))
                 .separator()
                 .item(
@@ -929,14 +1022,28 @@ impl PaneFlowApp {
                         .id("remote-menu-mark-read"),
                 )
                 .separator()
-                .items(move_items(index, rows.len(), "Workspace", |up| {
-                    RemoteChange::MoveSession { up }
+                .items(move_items(index, rows.len(), "Workspace", |to| {
+                    RemoteChange::MoveSession { to }
                 }))
                 .separator()
+                .item(
+                    MenuItem::new(COPY_WORKSPACE_LINK, RemoteRowAction::CopyLink)
+                        .id("remote-menu-copy-link")
+                        .icon(icon::COPY)
+                        .mnemonic('l'),
+                )
                 .item(
                     MenuItem::new("Close Workspace", RemoteRowAction::CloseSession)
                         .id("remote-menu-close")
                         .icon(icon::CLOSE),
+                )
+                .item(
+                    if rows.len() > 1 {
+                        MenuItem::new(CLOSE_OTHER_WORKSPACES, RemoteRowAction::CloseOtherSessions)
+                    } else {
+                        MenuItem::disabled(CLOSE_OTHER_WORKSPACES)
+                    }
+                    .id("remote-menu-close-others"),
                 ),
         )
     }
@@ -983,7 +1090,11 @@ impl PaneFlowApp {
                 let records = self.remote_hosts.records_in(&row.at, row.tab);
                 self.mark_records(&records, unread, cx);
             }
+            RemoteRowAction::CopyLink => self.copy_remote_workspace_link(&row.at, cx),
             RemoteRowAction::CloseSession => self.close_remote_workspace(row.at.clone(), cx),
+            RemoteRowAction::CloseOtherSessions => {
+                self.ask_to_close_the_remote_others(row.at.clone(), cx);
+            }
         }
     }
 }
@@ -1051,9 +1162,7 @@ fn remote_tab_opens(
         } else if this.remote_rows.renaming.as_ref() != Some(&row) {
             this.commit_rename(cx);
             this.tab_strip.close_sidebar();
-            if !this.remote_hosts.select_tab(&at, tab_id) {
-                this.show_toast(REMOTE_NOT_CONNECTED, cx);
-            }
+            this.show_remote_tab(&at, tab_id, cx);
         }
         cx.notify();
     }))

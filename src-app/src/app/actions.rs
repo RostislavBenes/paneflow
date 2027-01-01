@@ -108,8 +108,11 @@ actions!(
         OpenFileFinder,
         OpenCommandPalette,
         OpenTerminalHostPicker,
+        ForwardPort,
+        ClosePortForward,
         CloneRepository,
         InsertPath,
+        QuickLook,
         ForkConversation
     ]
 );

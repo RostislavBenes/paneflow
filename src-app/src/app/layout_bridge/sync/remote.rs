@@ -10,8 +10,10 @@ use paneflow_host::ssh::{Asker, Questions, REFUSED, Stop};
 use paneflow_wire::link::Link;
 
 use super::{DRAIN_MAX_PER_TICK, Incoming, LayoutLink, LayoutSync, Phase, refusal_message};
+use crate::app::opened_pages::AskedPage;
 use crate::app::wake::AppWake;
 use crate::keybindings::ShortcutTable;
+use crate::remote_file::Wanted;
 use crate::window_state::LastHost;
 
 pub(crate) const THIS_COMPUTER: &str = "";
@@ -29,6 +31,9 @@ pub(crate) struct RemoteHosts {
     action_timer: Option<Instant>,
     close_asked: Option<RemoteWorkspace>,
     reopening: Option<Reopening>,
+    forward_news: Vec<ForwardNews>,
+    asked_pages: Vec<(String, AskedPage)>,
+    pub(crate) arriving: Vec<crate::app::remote_files::RemoteFile>,
 }
 
 struct Reopening {
@@ -37,10 +42,12 @@ struct Reopening {
 }
 
 mod detached;
+mod forwards;
 mod tabs;
 mod view;
 
 pub(crate) use detached::RemoteWorkspace;
+pub(crate) use forwards::{ForwardNews, ForwardRow, SignIn};
 pub(crate) use tabs::{RemoteChange, RemoteTabKey};
 pub(in crate::app::layout_bridge) use view::{PageDrawing, RemotePage, Route};
 
@@ -76,8 +83,10 @@ pub(crate) struct RemoteHost {
     connection: Arc<Mutex<()>>,
     generation: u64,
     server: Option<HostInstanceToken>,
+    machine: Option<String>,
     control: Option<Link>,
     shortcuts: ShortcutTable,
+    forwards: forwards::Forwards,
     pub(crate) error: Option<String>,
     unsaid: Vec<(String, view::Dropped)>,
 }
@@ -93,6 +102,7 @@ enum Received {
     Changed,
     Refused(u64, String),
     CloseAsked(u64),
+    PageAsked(AskedPage),
     NotOpened(String),
 }
 
@@ -119,8 +129,10 @@ impl RemoteHost {
             connection: Arc::default(),
             generation: 0,
             server: None,
+            machine: None,
             control: None,
             shortcuts: ShortcutTable::default(),
+            forwards: Default::default(),
             dial: None,
             new_questions: None,
             questions: None,
@@ -137,6 +149,10 @@ impl RemoteHost {
         }
     }
 
+    pub(crate) fn machine(&self) -> Option<&str> {
+        self.machine.as_deref().or(self.host.host_id.as_deref())
+    }
+
     pub(crate) fn is_dialed(&self) -> bool {
         self.dial.is_some()
     }
@@ -146,6 +162,28 @@ impl RemoteHost {
             self.reset();
         }
         self.host = host;
+    }
+
+    fn session_of(&self, surface: u64) -> Option<String> {
+        self.sync
+            .views
+            .values()
+            .flat_map(|view| &view.tabs)
+            .flat_map(|tab| &tab.panes)
+            .find(|pane| pane.surface.surface_id == surface)
+            .and_then(|pane| pane.surface.session.clone())
+    }
+
+    pub(crate) fn wanted_file(&self, surface: u64, path: &str) -> Option<Wanted> {
+        Some(Wanted {
+            link: self.control.clone()?,
+            session: self.session_of(surface)?,
+            surface,
+            host: self.host.id.clone(),
+            label: self.host.label.clone(),
+            cwd: String::new(),
+            path: path.to_owned(),
+        })
     }
 
     pub(crate) fn body_height(&self) -> BodyHeight {
@@ -251,6 +289,7 @@ impl RemoteHost {
     }
 
     fn reset(&mut self) {
+        self.end_the_forwards();
         self.stop_asking();
         self.drop_the_actions_due(view::Dropped::ConnectionLost);
         self.dial = None;
@@ -278,6 +317,7 @@ impl RemoteHost {
         self.drop_the_actions_due(view::Dropped::ConnectionLost);
         self.questions = None;
         self.opening = None;
+        self.forwards.route.lead_to(None);
         if self.declined.load(Ordering::Acquire) {
             self.stop_dialing(REFUSED);
             return;
@@ -300,6 +340,7 @@ impl RemoteHost {
     }
 
     fn stop_dialing(&mut self, reason: &str) {
+        self.end_the_forwards();
         self.drop_the_actions_due(view::Dropped::ConnectionLost);
         self.stop_asking();
         self.dial = None;
@@ -324,12 +365,14 @@ impl RemoteHost {
             }
             self.control = Some(link);
         }
+        self.lead_the_forwards();
         self.server = server;
     }
 
     fn receive(&mut self, incoming: Incoming) -> Received {
         if let Incoming::Connected(connected) = &incoming {
             self.follow_the_new_link(connected.server.clone());
+            self.machine.clone_from(&connected.machine);
         }
         let sync = &mut self.sync;
         match incoming {
@@ -419,10 +462,12 @@ impl RemoteHost {
                 sync.list_wanted = true;
             }
             Incoming::SessionNotOpened(message) => return Received::NotOpened(message),
+            Incoming::PageAsked(page) => return Received::PageAsked(page),
             Incoming::Ports { session, ports } => {
                 sync.absorb_the_ports_read(&session, &ports);
             }
             Incoming::Surface(event) => {
+                self.forwards.note_event(&event);
                 if sync.absorb_port_event(&event).is_none() {
                     self.note_lifecycle(&event);
                     self.page.note_launch(&event);
@@ -457,6 +502,10 @@ impl RemoteHosts {
         self.refusals
             .extend(view::dropped_message(&std::mem::take(&mut self.unsaid)));
         std::mem::take(&mut self.refusals)
+    }
+
+    pub(crate) fn take_asked_pages(&mut self) -> Vec<(String, AskedPage)> {
+        std::mem::take(&mut self.asked_pages)
     }
 
     pub(super) fn action_timer_ended(&mut self) {
@@ -501,6 +550,7 @@ impl RemoteHosts {
             crate::window_state::record_disconnected_host(&item.host.id, false);
             crate::window_state::record_collapsed_host(&item.host.id, false);
             crate::window_state::keep_folded_sessions(&item.host.id, |_| false);
+            item.end_the_forwards();
             item.drop_the_actions_due(view::Dropped::ConnectionLost);
             self.unsaid.append(&mut item.unsaid);
         }
@@ -781,6 +831,10 @@ impl RemoteHosts {
                         changed = true;
                         self.refusals.push(message);
                     }
+                    Received::PageAsked(page) => {
+                        changed = true;
+                        self.asked_pages.push((item.host.id.clone(), page));
+                    }
                     Received::CloseAsked(workspace) => {
                         changed = true;
                         self.close_asked = Some(RemoteWorkspace {
@@ -810,7 +864,7 @@ impl RemoteHosts {
         }
         self.show_the_opened_sessions();
         self.reopen_the_last_host();
-        changed
+        self.read_the_forwards() | changed
     }
 }
 
