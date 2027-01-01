@@ -2,8 +2,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, Context, IntoElement, KeyDownEvent, Modifiers, Pixels, Point, Styled,
-    Window, canvas, point,
+    AnyElement, Bounds, Context, Focusable as _, IntoElement, KeyDownEvent, Modifiers, Pixels,
+    Point, Styled, Window, canvas, point,
 };
 
 use crate::app::drag::TabDrag;
@@ -101,7 +101,11 @@ impl PaneFlowApp {
                 .focus_handle
                 .is_focused(window);
         self.toggle_workspaces_sidebar(cx);
-        if sidebar_held_focus && !self.primary_sidebar_visible() {
+        if self.primary_sidebar_visible() {
+            self.place_cursor_on_the_current_workspace();
+            self.sidebar_selection.reveal_cursor_ring();
+            self.sidebar_focus.focus(window, cx);
+        } else if sidebar_held_focus {
             self.return_focus_to_active_pane(window, cx);
         }
     }
@@ -126,14 +130,18 @@ impl PaneFlowApp {
             self.toggle_primary_sidebar(cx);
         }
         if self.sidebar_cursor_row(cx).is_none() {
-            let compact = sidebar_is_compact(self.sidebar_width());
-            self.sidebar_cursor = self.local_workspace().map(|ws| SidebarCursor::Tree {
-                workspace_id: ws.id,
-                tab_id: compact.then(|| ws.active_tab().id),
-            });
+            self.place_cursor_on_the_current_workspace();
         }
         self.sidebar_focus.focus(window, cx);
         cx.notify();
+    }
+
+    fn place_cursor_on_the_current_workspace(&mut self) {
+        let compact = sidebar_is_compact(self.sidebar_width());
+        self.sidebar_cursor = self.local_workspace().map(|ws| SidebarCursor::Tree {
+            workspace_id: ws.id,
+            tab_id: compact.then(|| ws.active_tab().id),
+        });
     }
 
     pub(super) fn sidebar_cursor_matches(&self, row: SidebarRow) -> bool {
@@ -263,15 +271,25 @@ impl PaneFlowApp {
         rows.get(index).copied()
     }
 
-    pub(super) fn return_focus_to_active_pane(
+    pub(crate) fn return_focus_to_active_pane(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ws) = self.shown_workspace() {
+        let in_use = self
+            .focused_layout_pane()
+            .filter(|pane| self.shown_tab().is_some_and(|tab| tab.shows_pane(pane)));
+        if let Some(pane) = in_use {
+            pane.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(ws) = self.shown_workspace() {
             ws.focus_first(window, cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn leave_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_strip.close_sidebar();
+        self.return_focus_to_active_pane(window, cx);
     }
 
     fn sidebar_menu_open(&self) -> bool {
@@ -354,7 +372,7 @@ impl PaneFlowApp {
             if self.sidebar_menu_open() {
                 self.dismiss_transient_surfaces();
             }
-            self.return_focus_to_active_pane(window, cx);
+            self.leave_sidebar(window, cx);
             cx.stop_propagation();
             return;
         }

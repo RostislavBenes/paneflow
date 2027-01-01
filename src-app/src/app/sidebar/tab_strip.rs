@@ -227,10 +227,8 @@ impl PaneFlowApp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    this.tab_strip.close_sidebar();
-                    this.return_focus_to_active_pane(window, cx);
+                    this.leave_sidebar(window, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }
             }))
             .child(
@@ -252,11 +250,10 @@ impl PaneFlowApp {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                    .on_any_mouse_down(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
                         this.commit_rename(cx);
-                        this.tab_strip.close_sidebar();
-                        cx.notify();
+                        this.leave_sidebar(window, cx);
                     })),
             )
             .child(crate::ui_primitives::menu_reveal(

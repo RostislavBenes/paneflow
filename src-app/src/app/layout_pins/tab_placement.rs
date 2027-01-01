@@ -194,6 +194,11 @@ impl<'a> Shell<'a> {
         })
     }
 
+    fn toggle_sidebar(&mut self) {
+        self.rig.cx.dispatch_action(crate::ToggleWorkspacesSidebar);
+        self.settle();
+    }
+
     fn click(&mut self, at: Point<Pixels>) {
         self.rig.cx.simulate_click(at, Modifiers::none());
         self.settle();
@@ -571,6 +576,91 @@ fn pin_the_sidebar_opens_over_the_panes_on_demand_beside_the_tab_bar(cx: &mut Te
             shell.find("tab-strip-sidebar").is_none(),
             "picking a tab closes it: {placement:?}"
         );
+    }
+}
+
+#[gpui::test]
+fn pin_the_sidebar_shortcut_takes_the_keyboard_and_escape_gives_it_back(cx: &mut TestAppContext) {
+    if super::ran_in_its_own_home(
+        pin_the_sidebar_shortcut_takes_the_keyboard_and_escape_gives_it_back,
+    ) {
+        return;
+    }
+    let mut shell = Shell::mount(cx, 1);
+    shell.rig.workspace("beta");
+    shell.rig.focus("b");
+    shell
+        .rig
+        .act(|app, window, cx| app.handle_split_v(&crate::SplitVertically, window, cx));
+    shell.settle();
+    let origin = shell
+        .rig
+        .focused()
+        .expect("the split pane has the keyboard");
+    for placement in [
+        TabPlacement::Above,
+        TabPlacement::Below,
+        TabPlacement::Left,
+        TabPlacement::Right,
+    ] {
+        shell.place(placement, InterfaceStyle::Rounded);
+        let horizontal = placement.is_horizontal();
+        let list_has_keyboard = |shell: &mut Shell| {
+            shell
+                .rig
+                .act(|app, window, _| app.sidebar_focus.is_focused(window))
+        };
+        let visible = |shell: &mut Shell| shell.rig.act(|app, _, _| app.primary_sidebar_visible());
+        if visible(&mut shell) {
+            shell.toggle_sidebar();
+        }
+        assert!(!visible(&mut shell), "{placement:?}");
+        assert_eq!(shell.rig.focused().as_ref(), Some(&origin));
+
+        shell.toggle_sidebar();
+        assert!(visible(&mut shell), "{placement:?}");
+        assert!(list_has_keyboard(&mut shell), "{placement:?}");
+        let current = shell.bounds("sidebar-cursor-row");
+        shell.rig.cx.simulate_keystrokes("up");
+        shell.settle();
+        assert_ne!(shell.bounds("sidebar-cursor-row"), current, "{placement:?}");
+
+        shell.rig.cx.simulate_keystrokes("escape");
+        shell.settle();
+        assert_eq!(visible(&mut shell), !horizontal, "{placement:?}");
+        assert_eq!(
+            shell.rig.focused().as_ref(),
+            Some(&origin),
+            "Escape returns to the pane in use: {placement:?}"
+        );
+
+        if !horizontal {
+            shell.toggle_sidebar();
+        }
+        shell.toggle_sidebar();
+        assert_eq!(
+            shell.bounds("sidebar-cursor-row"),
+            current,
+            "opening starts at the current workspace: {placement:?}"
+        );
+        shell.toggle_sidebar();
+        assert!(!visible(&mut shell), "{placement:?}");
+        assert_eq!(shell.rig.focused().as_ref(), Some(&origin), "{placement:?}");
+
+        if horizontal {
+            shell.toggle_sidebar();
+            shell.click(point(px(1200.), px(450.)));
+            assert!(!visible(&mut shell), "{placement:?}");
+            assert_eq!(shell.rig.focused().as_ref(), Some(&origin), "{placement:?}");
+
+            shell.toggle_sidebar();
+            let filter = shell.bounds("sidebar-filter").center();
+            shell.click(filter);
+            shell.rig.cx.simulate_keystrokes("escape");
+            shell.settle();
+            assert!(!visible(&mut shell), "{placement:?}");
+            assert_eq!(shell.rig.focused().as_ref(), Some(&origin), "{placement:?}");
+        }
     }
 }
 

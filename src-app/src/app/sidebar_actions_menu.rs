@@ -99,14 +99,12 @@ impl PaneFlowApp {
     }
 
     fn hand_sidebar_filter_focus_to_workspace(
-        &self,
+        &mut self,
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
         window.blur(cx);
-        if let Some(ws) = self.shown_workspace() {
-            ws.focus_first(window, cx);
-        }
+        self.return_focus_to_active_pane(window, cx);
     }
 
     pub(crate) fn render_sidebar_footer(
@@ -161,6 +159,7 @@ impl PaneFlowApp {
                 this.sidebar_filter_input
                     .update(cx, |input, cx| input.clear(cx));
                 this.hand_sidebar_filter_focus_to_workspace(window, cx);
+                this.tab_strip.close_sidebar();
                 cx.stop_propagation();
             } else if event.keystroke.key == "tab"
                 && !event.keystroke.modifiers.shift
